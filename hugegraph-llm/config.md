@@ -190,7 +190,7 @@ OpenAI 类型也可连接提供兼容接口的模型服务；服务商必须支�
 | `MILVUS_PORT`    | Integer          | 19530 | Milvus 服务器端口           |
 | `MILVUS_USER`    | String           | ""    | Milvus 用户名              |
 | `MILVUS_PASSWORD`| String           | ""    | Milvus 密码               |
-| `CUR_VECTOR_INDEX` | Literal["Faiss", "Milvus", "Qdrant"] | Faiss | 当前使用的向量库。选 Milvus 或 Qdrant 前需先执行 `uv sync --extra vectordb` |
+| `CUR_VECTOR_INDEX` | String | Faiss | 当前使用的向量库：`Faiss`、`Milvus` 或 `Qdrant`，其他值按 Faiss 处理。选 Milvus 或 Qdrant 前需先执行 `uv sync --extra vectordb` |
 
 ### 管理员配置
 

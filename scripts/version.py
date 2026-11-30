@@ -41,6 +41,7 @@ DOCS = (
     "docs/quality/hugegraph-integration.md",
     "docs/quality/test-taxonomy.md",
     "hugegraph-llm-sdk/README.md",
+    "hugegraph-llm-sdk/README.zh-CN.md",
 )
 DEPLOYMENT = ("docker/docker-compose-network.yml",)
 VERSION_PATTERN = r"\d+\.\d+\.\d+"

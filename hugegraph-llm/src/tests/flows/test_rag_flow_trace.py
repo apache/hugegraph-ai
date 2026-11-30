@@ -99,6 +99,42 @@ def test_graph_only_post_deal_keeps_answer_contract_by_default():
     assert flow.post_deal(_Pipeline(dict(ANSWERS, **TRACE))) == ANSWERS
 
 
+def test_generated_gremlin_is_kept_and_reset_on_the_workflow_state(monkeypatch):
+    # BaseNode.run copies operator_schedule's dict through assign_from_json.
+    # A missing state field drops gremlin before the trace can see it.
+    from unittest.mock import Mock
+
+    from hugegraph_llm.nodes.hugegraph_node import graph_query_node as gqn
+
+    client = Mock()
+    client.gremlin.return_value.exec.return_value = {"data": [{"id": 1}]}
+    monkeypatch.setattr(gqn, "PyHugeClient", Mock(return_value=client))
+    synthesize = Mock()
+    synthesize.run.return_value = {"result": "g.V().limit(1)", "raw_result": "g.V()"}
+    operator_list = Mock()
+    operator_list.gremlin_generate_synthesize.return_value = synthesize
+    monkeypatch.setattr(gqn, "OperatorList", Mock(return_value=operator_list))
+
+    state = WkFlowState()
+    state.setup()
+    state.query = "who"
+    state.simple_schema = "schema"
+    state.match_vids = []
+    wk_input = WkFlowInput()
+    wk_input.gremlin_tmpl_num = 1
+    wk_input.gremlin_prompt = "prompt"
+
+    node = gqn.GraphQueryNode()
+    node.wk_input = wk_input
+    node.context = state
+    status = node.run()
+
+    assert not status.isErr()
+    assert state.gremlin == "g.V().limit(1)"
+    state.setup()
+    assert state.gremlin is None
+
+
 def test_graph_only_recall_only_mode_still_returns_the_state():
     # Existing behaviour used by the text2gremlin recall path must survive.
     payload = dict(ANSWERS, **TRACE, is_graph_rag_recall=True)

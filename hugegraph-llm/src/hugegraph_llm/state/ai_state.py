@@ -162,6 +162,9 @@ class WkFlowState(GParam):
     generated_extract_prompt: Optional[str] = None
     # Fields for Text2Gremlin results
     match_result: Optional[List[dict]] = None
+    # Generated query. GraphQueryNode writes this into the schedule result;
+    # assign_from_json drops keys that are not declared here.
+    gremlin: Optional[str] = None
     result: Optional[str] = None
     raw_result: Optional[str] = None
     template_exec_res: Optional[Any] = None
@@ -223,6 +226,7 @@ class WkFlowState(GParam):
         self.generated_extract_prompt = None
         # Text2Gremlin results reset
         self.match_result = None
+        self.gremlin = None
         self.result = None
         self.raw_result = None
         self.template_exec_res = None

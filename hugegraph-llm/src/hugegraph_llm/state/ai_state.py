@@ -80,6 +80,8 @@ class WkFlowInput(GParam):
     # used for rag_recall api
     is_graph_rag_recall: bool = False
     is_vector_only: bool = False
+    # opt-in: return the graph-recall trace from the RAG flows
+    include_trace: bool = False
 
     # used for build text2gremin index
     examples: Optional[List[Dict[str, str]]] = None
@@ -138,6 +140,7 @@ class WkFlowInput(GParam):
         self.examples = None
         self.is_graph_rag_recall = False
         self.is_vector_only = False
+        self.include_trace = None
 
 
 class WkFlowState(GParam):
@@ -159,6 +162,9 @@ class WkFlowState(GParam):
     generated_extract_prompt: Optional[str] = None
     # Fields for Text2Gremlin results
     match_result: Optional[List[dict]] = None
+    # Generated query. GraphQueryNode writes this into the schedule result;
+    # assign_from_json drops keys that are not declared here.
+    gremlin: Optional[str] = None
     result: Optional[str] = None
     raw_result: Optional[str] = None
     template_exec_res: Optional[Any] = None
@@ -199,6 +205,7 @@ class WkFlowState(GParam):
 
     embed_dim: Optional[int] = None
     is_graph_rag_recall: Optional[bool] = None
+    include_trace: Optional[bool] = None
 
     def setup(self) -> CStatus:
         self.schema = None
@@ -219,6 +226,7 @@ class WkFlowState(GParam):
         self.generated_extract_prompt = None
         # Text2Gremlin results reset
         self.match_result = None
+        self.gremlin = None
         self.result = None
         self.raw_result = None
         self.template_exec_res = None
@@ -259,6 +267,7 @@ class WkFlowState(GParam):
 
         self.embed_dim = None
         self.is_graph_rag_recall = None
+        self.include_trace = None
         return CStatus()
 
     def to_json(self):

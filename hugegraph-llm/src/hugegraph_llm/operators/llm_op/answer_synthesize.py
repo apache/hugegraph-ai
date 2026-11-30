@@ -24,6 +24,7 @@ prompt.extract_graph_prompt changes after the system loads, this does not seem t
 # pylint: disable=W0621
 
 import asyncio
+from contextlib import aclosing
 from typing import Any, AsyncGenerator, Dict, Optional
 
 from hugegraph_llm.config import prompt
@@ -123,10 +124,13 @@ class AnswerSynthesize:
 
         graph_result_context, vector_result_context = self.handle_vector_graph(context)
 
-        async for context in self.async_streaming_generate(
-            context, context_head_str, context_tail_str, vector_result_context, graph_result_context
-        ):
-            yield context
+        async with aclosing(
+            self.async_streaming_generate(
+                context, context_head_str, context_tail_str, vector_result_context, graph_result_context
+            )
+        ) as stream:
+            async for updated_context in stream:
+                yield updated_context
 
     async def async_generate(
         self,
@@ -233,32 +237,54 @@ class AnswerSynthesize:
             )
             auto_id += 1
 
-        ops = sum(
-            [
-                self._raw_answer,
-                self._vector_only_answer,
-                self._graph_only_answer,
-                self._graph_vector_answer,
-            ]
-        )
+        ops = len(async_generators)
         context["call_count"] = context.get("call_count", 0) + ops
+        if not async_generators:
+            return
 
-        async_tasks = [asyncio.create_task(anext(gen)) for gen in async_generators]
-        while True:
-            done, _ = await asyncio.wait(async_tasks, return_when=asyncio.FIRST_COMPLETED)
-            stop_task_num = 0
-            for task in done:
-                try:
-                    task_id, target_key, token = task.result()
+        pending: Dict[asyncio.Task[tuple[int, str, str]], AsyncGenerator[tuple[int, str, str], None]] = {}
+        try:
+            for gen in async_generators:
+                pending[asyncio.create_task(anext(gen))] = gen
+
+            while pending:
+                done, _ = await asyncio.wait(pending.keys(), return_when=asyncio.FIRST_COMPLETED)
+                yielded_token = False
+                for task in done:
+                    gen = pending.pop(task)
+                    try:
+                        _, target_key, token = task.result()
+                    except StopAsyncIteration:
+                        await gen.aclose()
+                        continue
                     context[target_key] = context.get(target_key, "") + token
-                    gen = async_generators[task_id]
-                    async_tasks[task_id] = asyncio.create_task(anext(gen))
-                except StopAsyncIteration:
-                    stop_task_num += 1
-            if stop_task_num == len(async_tasks):
-                break
-            yield context
+                    yielded_token = True
+                    pending[asyncio.create_task(anext(gen))] = gen
+                if yielded_token:
+                    yield context
+        finally:
+            for task in pending:
+                if not task.done():
+                    task.cancel()
+            if pending:
+                await asyncio.gather(*pending.keys(), return_exceptions=True)
+            close_results = await asyncio.gather(
+                *(gen.aclose() for gen in async_generators),
+                return_exceptions=True,
+            )
+            for close_result in close_results:
+                if isinstance(close_result, BaseException) and not isinstance(close_result, asyncio.CancelledError):
+                    log.warning("Failed to close streaming generator cleanly: %s", close_result)
 
-    async def __llm_generate_with_meta_info(self, task_id: int, target_key: str, prompt: str):
-        async for token in self._llm.agenerate_streaming(prompt=prompt):
-            yield task_id, target_key, token
+    async def __llm_generate_with_meta_info(
+        self, task_id: int, target_key: str, prompt: Optional[str]
+    ) -> AsyncGenerator[tuple[int, str, str], None]:
+        assert self._llm is not None, "LLM client must be initialized before streaming."
+        stream = self._llm.agenerate_streaming(prompt=prompt)
+        try:
+            async for token in stream:
+                yield task_id, target_key, token
+        finally:
+            aclose = getattr(stream, "aclose", None)
+            if callable(aclose):
+                await aclose()

@@ -17,7 +17,8 @@
 
 
 import os
-from typing import Any, Dict, List, Literal, Tuple
+import re
+from typing import Any, Dict, Iterable, List, Literal, Tuple
 
 from pyhugegraph.client import PyHugeClient
 
@@ -29,6 +30,9 @@ from hugegraph_llm.utils.log import log
 
 class SemanticIdQuery:
     ID_QUERY_TEMPL = "g.V({vids_str}).limit(8)"
+    # a vid stored in the vector index is text; only a pure integer literal can be turned
+    # back into the numeric id a LongId label uses
+    _INT_VID = re.compile(r"[+-]?\d+")
 
     def __init__(
         self,
@@ -55,6 +59,22 @@ class SemanticIdQuery:
             pwd=huge_settings.graph_pwd,
             graphspace=huge_settings.graph_space,
         )
+
+    @classmethod
+    def _decode_vid(cls, vid: Any) -> Any:
+        """Restore the id type of a vid read from the vector index.
+
+        Vids reach the index as text (`"123"` for a LongId label, `"1:alice"` for a
+        StringId one). Sending the text form to `g.V([...])` makes HugeGraph look for a
+        StringId that never matches the LongId vertex, so numeric vids are decoded here.
+        """
+        if isinstance(vid, str) and cls._INT_VID.fullmatch(vid):
+            return int(vid)
+        return vid
+
+    @classmethod
+    def _decode_vids(cls, vids: Iterable[Any]) -> List[Any]:
+        return [cls._decode_vid(vid) for vid in vids]
 
     def _exact_match_vids(self, keywords: List[str]) -> Tuple[List[str], List[str]]:
         assert keywords, "keywords can't be empty, please check the logic"
@@ -96,7 +116,7 @@ class SemanticIdQuery:
             query_vector = self.embedding.get_text_embedding(query)
             results = self.vector_index.search(query_vector, top_k=self.topk_per_query)
             if results:
-                graph_query_list.update(results[: self.topk_per_query])
+                graph_query_list.update(self._decode_vids(results[: self.topk_per_query]))
         else:  # by keywords
             keywords = context.get("keywords", [])
             if not keywords:
@@ -107,6 +127,6 @@ class SemanticIdQuery:
             graph_query_list.update(exact_match_vids)
             fuzzy_match_vids = self._fuzzy_match_vids(unmatched_vids)
             log.debug("Fuzzy match vids: %s", fuzzy_match_vids)
-            graph_query_list.update(fuzzy_match_vids)
+            graph_query_list.update(self._decode_vids(fuzzy_match_vids))
         context["match_vids"] = list(graph_query_list)
         return context

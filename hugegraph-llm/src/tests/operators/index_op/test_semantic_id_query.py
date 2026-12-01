@@ -119,6 +119,30 @@ class TestSemanticIdQuery(unittest.TestCase):
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.resource_path")
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.huge_settings")
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient)
+    def test_numeric_vid_round_trips_out_of_the_index(self, mock_settings, mock_resource_path):
+        """A LongId vid is text inside the vector index, but it must reach Gremlin as a number."""
+        mock_settings.graph_name = "test_graph"
+        mock_settings.topk_per_keyword = 5
+        mock_settings.vector_dis_threshold = 1.5
+
+        with patch("os.path.join", return_value=self.test_dir):
+            query = SemanticIdQuery(self.embedding, self.mock_vector_store_class, by="query", topk_per_query=2)
+
+            # what the store returns for `add([123, "1:alice"])`: both are stored as text
+            query.vector_index.search.return_value = ["123", "1:alice"]
+
+            result_context = query.run({"query": "who is alice?"})
+
+        # match_vids is a set: assert membership, not order
+        vids = result_context["match_vids"]
+        self.assertEqual(len(vids), 2)
+        self.assertIn(123, vids)
+        self.assertIn("1:alice", vids)
+        self.assertNotIn("123", vids)  # the text form would be searched as a StringId
+
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.resource_path")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.huge_settings")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient)
     def test_run_by_keywords_with_exact_match(self, mock_settings, mock_resource_path):
         mock_settings.graph_name = "test_graph"
         mock_settings.topk_per_keyword = 2

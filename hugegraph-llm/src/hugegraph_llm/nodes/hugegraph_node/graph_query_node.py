@@ -164,7 +164,7 @@ class GraphQueryNode(BaseNode):
             context["graph_result"] = []
         return context
 
-    def _limit_property_query(self, value: Optional[str], item_type: str) -> Optional[str]:
+    def _limit_property_query(self, value: Any, item_type: str) -> Any:
         # NOTE: we skip the filter for list/set type (e.g., list of string, add it if needed)
         if not self._limit_property or not isinstance(value, str):
             return value
@@ -182,6 +182,7 @@ class GraphQueryNode(BaseNode):
         nodes_with_degree: List[str],
         use_id_to_match: bool,
         v_cache: Set[str],
+        covered: Dict[str, str],
     ) -> Tuple[str, int, int]:
         matched_str = item["id"] if use_id_to_match else item["props"][self._prop_to_match]
         if matched_str in node_cache:
@@ -200,6 +201,9 @@ class GraphQueryNode(BaseNode):
 
         flat_rel += node_str
         nodes_with_degree.append(node_str)
+        # record the identity as well: the same vertex may render differently in the other
+        # query template, and `setdefault` keeps the richest rendering for the rerank bucket
+        covered.setdefault(item["id"], node_str)
         depth += 1
         return flat_rel, prior_edge_str_len, depth
 
@@ -236,6 +240,7 @@ class GraphQueryNode(BaseNode):
         use_id_to_match: bool,
         v_cache: Set[str],
         e_cache: Set[Tuple[str, str, str]],
+        covered: Dict[str, str],
     ) -> Tuple[str, List[str]]:
         flat_rel = ""
         raw_flat_rel = path["objects"]
@@ -258,6 +263,7 @@ class GraphQueryNode(BaseNode):
                     nodes_with_degree,
                     use_id_to_match,
                     v_cache,
+                    covered,
                 )
             else:
                 # Process each edge
@@ -273,23 +279,27 @@ class GraphQueryNode(BaseNode):
                 vertex_degree_list.append(set())
             vertex_degree_list[depth].add(node_str)
 
-    def _format_graph_query_result(self, query_paths) -> Tuple[Set[str], List[Set[str]], Dict[str, List[str]]]:
+    def _format_graph_query_result(
+        self, query_paths
+    ) -> Tuple[Set[str], List[Set[str]], Dict[str, List[str]], Dict[str, str]]:
         use_id_to_match = self._prop_to_match is None
         subgraph = set()
         subgraph_with_degree = {}
         vertex_degree_list: List[Set[str]] = []
         v_cache: Set[str] = set()
         e_cache: Set[Tuple[str, str, str]] = set()
+        # vertex id -> the node string it got in some path, used to dedup across query templates
+        covered: Dict[str, str] = {}
 
         for path in query_paths:
             # 1. Process each path
-            path_str, vertex_with_degree = self._process_path(path, use_id_to_match, v_cache, e_cache)
+            path_str, vertex_with_degree = self._process_path(path, use_id_to_match, v_cache, e_cache, covered)
             subgraph.add(path_str)
             subgraph_with_degree[path_str] = vertex_with_degree
             # 2. Update vertex degree list
             self._update_vertex_degree_list(vertex_degree_list, vertex_with_degree)
 
-        return subgraph, vertex_degree_list, subgraph_with_degree
+        return subgraph, vertex_degree_list, subgraph_with_degree, covered
 
     def _get_graph_schema(self, refresh: bool = False) -> str:
         if self._schema and not refresh:
@@ -326,39 +336,65 @@ class GraphQueryNode(BaseNode):
         edge_labels = self._extract_label_names(edge_props_str)
         return vertex_labels, edge_labels
 
+    @staticmethod
+    def _has_value(value: Any) -> bool:
+        """Absent values (None, "", empty sequence) are skipped; 0 and False are data, not padding."""
+        if value is None or value == "":
+            return False
+        return not (isinstance(value, (list, tuple, set, frozenset)) and len(value) == 0)
+
+    def _render_prop_value(self, value: Any, item_type: str) -> str:
+        """Render one property value; a multi-cardinality value is a sequence, not a Python repr."""
+        if isinstance(value, (list, tuple, set, frozenset)):
+            # sets have no order, so sort them to keep the rendering stable
+            values = sorted(value, key=str) if isinstance(value, (set, frozenset)) else list(value)
+            return "[" + ", ".join(str(self._limit_property_query(v, item_type)) for v in values) + "]"
+        return str(self._limit_property_query(value, item_type))
+
     def _format_props_str(self, props: Any, item_type: str) -> str:
-        """Canonical property rendering so the same element always formats to the same string."""
-        # skip only absent values: 0 and False are data, not padding
+        """Canonical property rendering: sorted keys, absent values skipped.
+
+        Neither query template guarantees a property order, and this string is what the LLM
+        reads, so the same properties must always render the same way.
+        """
         return ", ".join(
-            f"{k}: {self._limit_property_query(v, item_type)}" for k, v in props.items() if v is not None and v != ""
+            f"{k}: {self._render_prop_value(v, item_type)}" for k, v in sorted(props.items()) if self._has_value(v)
         )
 
-    def _format_graph_from_vertex(self, query_result: List[Any]) -> Set[str]:
-        knowledge = set()
+    def _format_graph_from_vertex(self, query_result: List[Any]) -> Dict[str, str]:
+        """Render matched vertices as `{vid}{props}`, keyed by vertex id.
+
+        The key is the identity, not the rendered string: the two query templates do not
+        serialize every property identically, so deduplication compares ids.
+        """
+        knowledge: Dict[str, str] = {}
         for item in query_result:
-            props_str = self._format_props_str(item["properties"], "v")
-            node_str = f"{item['id']}{{{props_str}}}"
-            knowledge.add(node_str)
+            knowledge[item["id"]] = f"{item['id']}{{{self._format_props_str(item['properties'], 'v')}}}"
         return knowledge
 
     def _merge_vertex_knowledge(
         self,
-        vertex_knowledge: Set[str],
+        vertex_knowledge: Dict[str, str],
+        covered: Dict[str, str],
         graph_chain_knowledge: Set[str],
         vertex_degree_list: List[Set[str]],
     ) -> None:
         """Fold matched-vertex knowledge into the path results without losing single vertices.
 
-        Node strings are canonical, so set membership dedups globally: a matched vertex that
-        no path reached stays as standalone knowledge, while one already represented in the
-        paths keeps only its path representation.
+        A matched vertex that no path reached stays as standalone knowledge; one already
+        represented in the paths keeps only its path representation. Coverage is decided by
+        vertex id (`covered`), because `valueMap().by(unfold())` unfolds multi-cardinality
+        properties in the path template while the vertex query returns the whole list - the
+        same vertex can therefore render two different strings.
         """
-        covered = {node for bucket in vertex_degree_list for node in bucket}
-        graph_chain_knowledge.update(vertex_knowledge - covered)
+        graph_chain_knowledge.update(node for vid, node in vertex_knowledge.items() if vid not in covered)
+        # reuse the path rendering for covered vertices so the rerank buckets hold strings
+        # that actually occur in the knowledge
+        anchors = [covered.get(vid, node) for vid, node in vertex_knowledge.items()]
         if vertex_degree_list:
-            vertex_degree_list[0].update(vertex_knowledge)
+            vertex_degree_list[0].update(anchors)
         else:
-            vertex_degree_list.append(set(vertex_knowledge))
+            vertex_degree_list.append(set(anchors))
 
     def _subgraph_query(self, context: Dict[str, Any]) -> Dict[str, Any]:
         # 1. Extract params from context
@@ -403,9 +439,10 @@ class GraphQueryNode(BaseNode):
                 graph_chain_knowledge,
                 vertex_degree_list,
                 knowledge_with_degree,
+                covered,
             ) = self._format_graph_query_result(query_paths=paths)
 
-            self._merge_vertex_knowledge(vertex_knowledge, graph_chain_knowledge, vertex_degree_list)
+            self._merge_vertex_knowledge(vertex_knowledge, covered, graph_chain_knowledge, vertex_degree_list)
         else:
             # WARN: When will the query enter here?
             keywords = context.get("keywords")
@@ -426,6 +463,7 @@ class GraphQueryNode(BaseNode):
                 graph_chain_knowledge,
                 vertex_degree_list,
                 knowledge_with_degree,
+                _,
             ) = self._format_graph_query_result(query_paths=paths)
 
         context["graph_result"] = list(graph_chain_knowledge)

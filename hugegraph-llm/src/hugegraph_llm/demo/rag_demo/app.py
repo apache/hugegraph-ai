@@ -81,7 +81,9 @@ def init_rag_ui() -> gr.Interface:
     with gr.Blocks(
         title="HugeGraph RAG Platform",
     ) as hugegraph_llm_ui:
-        gr.HTML(value=get_header_with_language_indicator(prompt.llm_settings.language), padding=True)
+        # kept as a component so the load handler can update the indicator when the
+        # persisted language changes; the markup itself is built once, here
+        language_header = gr.HTML(value=get_header_with_language_indicator(prompt.llm_settings.language), padding=True)
 
         textbox_array_graph_config, ui_controls = create_configs_block()
 
@@ -127,7 +129,11 @@ def init_rag_ui() -> gr.Interface:
                     huge_settings.graph_name,
                     prompt.gremlin_generate_prompt,
                 )
-                return (*graph_and_prompt, *ui_control_values())
+                # The indicator describes the prompts that were just resolved, so it has
+                # to follow the refreshed language instead of the startup one baked into
+                # the static header markup.
+                language_header_html = get_header_with_language_indicator(prompt.llm_settings.language)
+                return (*graph_and_prompt, *ui_control_values(), language_header_html)
 
         hugegraph_llm_ui.load(  # pylint: disable=E1101
             fn=refresh_ui_config_prompt,
@@ -148,6 +154,7 @@ def init_rag_ui() -> gr.Interface:
                 textbox_gremlin_schema,
                 textbox_gremlin_prompt,
                 *ui_controls,
+                language_header,
             ],
         )
 

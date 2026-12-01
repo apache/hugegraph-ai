@@ -271,7 +271,8 @@ def test_ui_load_handler_refreshes_model_controls(saved_config, monkeypatch):
     try:
         result, outputs = _run_ui_load(ui)
         assert len(result) == len(outputs)
-        assert result[-8:] == (
+        # the last element is the language indicator, refreshed separately
+        assert result[-9:-1] == (
             "ollama/local",
             False,
             "ollama/local",
@@ -344,6 +345,29 @@ def test_ui_load_handler_resolves_prompts_with_the_refreshed_language(saved_conf
     assert result[10] == PromptConfig.keywords_extract_prompt_CN
     assert result[14] == PromptConfig.gremlin_generate_prompt_CN
     assert prompt.answer_prompt == PromptConfig.answer_prompt_CN
+
+
+def test_ui_load_handler_refreshes_the_language_indicator(saved_config, monkeypatch, tmp_path):
+    """The header is built once at startup; a language change must still reach the indicator."""
+    _prompt_yaml_generated_for_english(tmp_path, monkeypatch)
+    _out_of_band_language("CN")
+
+    monkeypatch.setenv("GRADIO_ANALYTICS_ENABLED", "false")
+    monkeypatch.setattr(app.admin_settings, "enable_login", "false")
+    monkeypatch.setattr(app, "huge_settings", HugeGraphConfig())
+    ui = app.init_rag_ui()
+    try:
+        result, outputs = _run_ui_load(ui)
+    finally:
+        ui.close()
+
+    assert len(result) == len(outputs)
+    indicator = result[-1]
+    # the markup was rendered once, with the language the server started with
+    assert "English (EN)" in outputs[-1].value
+    # ...but the load handler replaces it with the refreshed one
+    assert "中文 (CN)" in indicator
+    assert "English (EN)" not in indicator
 
 
 def test_form_render_reloading_a_changed_language_keeps_prompts_in_sync(saved_config, monkeypatch, tmp_path):

@@ -181,3 +181,24 @@ class TestInfoExtractIdLengthLimit(unittest.TestCase):
         for bad in (0, -1):
             with self.assertRaisesRegex(ValueError, "max_element_id_length must be a positive integer"):
                 HugeGraphConfig(max_element_id_length=bad)
+
+    @patch("hugegraph_llm.operators.llm_op.info_extract.huge_settings")
+    def test_length_limit_is_exclusive(self, mock_settings):
+        """The limit is a strict upper bound: an id of exactly `limit` bytes is already too long."""
+        mock_settings.max_element_id_length = 3
+        extractor = InfoExtract(None)
+        self.assertTrue(extractor.valid("ab"))
+        self.assertFalse(extractor.valid("abc"))
+        # the comparison is on UTF-8 bytes, not characters
+        mock_settings.max_element_id_length = 7
+        multi_byte = InfoExtract(None)
+        self.assertFalse(multi_byte.valid("中文a"))  # 3 + 3 + 1 = 7 bytes
+        self.assertTrue(multi_byte.valid("中文"))  # 6 bytes
+
+    @patch("hugegraph_llm.operators.llm_op.info_extract.huge_settings")
+    def test_default_limit_leaves_255_bytes(self, mock_settings):
+        """Default 256 with an exclusive comparison: 255 bytes pass, 256 are dropped."""
+        mock_settings.max_element_id_length = 256
+        extractor = InfoExtract(None)
+        self.assertTrue(extractor.valid("x" * 255))
+        self.assertFalse(extractor.valid("x" * 256))

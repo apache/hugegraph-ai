@@ -195,7 +195,12 @@ class InfoExtract:
         return self.llm.generate(prompt=prompt)
 
     def valid(self, element_id: str, max_length: Optional[int] = None) -> bool:
-        """Check an element id against the length limit in UTF-8 bytes (settings by default)."""
+        """Check an element id against the length limit in UTF-8 bytes (settings by default).
+
+        The limit is exclusive: an id must be *strictly shorter* than `max_length` bytes,
+        so the default 256 allows at most 255 bytes. Kept as-is to preserve the historical
+        comparison; `config.md` documents it next to the setting.
+        """
         limit = self.max_length if max_length is None else max_length
         if len(element_id.encode("utf-8")) >= limit:
             log.warning("Filter out GraphElementID too long: %s", element_id)

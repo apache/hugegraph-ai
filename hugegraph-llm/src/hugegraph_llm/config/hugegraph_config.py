@@ -64,6 +64,7 @@ class HugeGraphConfig(BaseConfig):
     edge_limit_pre_label: int = 8
 
     # graph element config
+    # exclusive bound: ids must be strictly shorter than this in UTF-8 bytes
     max_element_id_length: int = 256
 
     # vector config

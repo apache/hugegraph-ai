@@ -23,7 +23,7 @@ from typing import List
 
 import pytest
 
-from hugegraph_llm.models.embeddings.base import BaseEmbedding
+from hugegraph_llm.models.embeddings.base import BaseEmbedding, EmbeddingCancelled
 from hugegraph_llm.utils.embedding_utils import get_embeddings_parallel
 
 pytestmark = pytest.mark.unit
@@ -113,6 +113,67 @@ class TestGetEmbeddingsParallel(unittest.TestCase):
         self.assertEqual(asyncio.run(get_embeddings_parallel(embedding, ["1", "2"])), [[1.0], [2.0]])
         self.assertEqual(embedding.batch_sizes, [2])
         self.assertEqual(embedding.async_batch_sizes, [])
+
+    def test_failure_stops_batches_that_have_not_started(self):
+        # 12 batches with at most 10 in flight: the two still queued when a batch fails
+        # must not start issuing requests behind the failed operation.
+        all_in_flight = threading.Barrier(10, timeout=10)
+
+        class _FailingEmbedding(_TrackingEmbedding):
+            def get_texts_embeddings(self, texts: List[str], batch_size: int = 32) -> List[List[float]]:
+                with self._lock:
+                    self.batch_sizes.append(len(texts))
+                all_in_flight.wait()  # only fails once every in-flight batch has started
+                raise RuntimeError("embedding failed")
+
+        embedding = _FailingEmbedding()
+
+        with self.assertRaisesRegex(RuntimeError, "embedding failed"):
+            asyncio.run(get_embeddings_parallel(embedding, [str(i) for i in range(6000)]))
+
+        self.assertEqual(len(embedding.batch_sizes), 10)
+
+    def test_stop_hook_aborts_requests_left_inside_a_running_batch(self):
+        # A 500-text batch is up to 50 provider requests. Once a sibling batch fails, the
+        # remaining requests of a running batch must stop instead of finishing the work.
+        class _StoppableEmbedding(_TrackingEmbedding):
+            def __init__(self) -> None:
+                super().__init__()
+                self.requests = 0
+
+            def get_texts_embeddings(
+                self,
+                texts: List[str],
+                batch_size: int = 10,
+                should_stop=None,
+            ) -> List[List[float]]:
+                if "boom" in texts:
+                    raise RuntimeError("primary failure")
+                for i in range(0, len(texts), batch_size):
+                    if should_stop is not None and should_stop():
+                        raise EmbeddingCancelled(f"cancelled after {i} texts")
+                    with self._lock:
+                        self.requests += 1
+                    time.sleep(0.01)
+                return [[float(text)] for text in texts]
+
+        embedding = _StoppableEmbedding()
+        texts = ["boom"] + [str(i) for i in range(999)]
+
+        with self.assertRaisesRegex(RuntimeError, "primary failure"):
+            asyncio.run(get_embeddings_parallel(embedding, texts))
+
+        # 50 requests per batch without the hook; the sibling failure cuts it short
+        self.assertGreater(embedding.requests, 0)
+        self.assertLess(embedding.requests, 10)
+
+    def test_embeddings_without_the_stop_hook_still_work(self):
+        # Third-party embeddings may keep the old signature; the hook is only passed to
+        # implementations that declare it, so those keep working (just not stoppable).
+        embedding = _TrackingEmbedding()
+
+        self.assertEqual(asyncio.run(get_embeddings_parallel(embedding, ["1"])), [[1.0]])
+        self.assertFalse(hasattr(embedding.get_texts_embeddings, "should_stop"))
 
 
 if __name__ == "__main__":

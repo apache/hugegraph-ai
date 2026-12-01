@@ -189,14 +189,13 @@ def test_async_streaming_error_cancels_and_closes_sibling_streams():
     context: Dict[str, object] = {"query": "test?", "vector_result": ["fact"]}
 
     async def _run():
-        async for _ in op.run_streaming(context):
-            pass
+        with pytest.raises(RuntimeError, match="stream failure"):
+            async for _ in op.run_streaming(context):
+                pass
+        assert "vector_cancelled" in events
+        assert "vector_closed" in events
 
-    with pytest.raises(RuntimeError, match="stream failure"):
-        asyncio.run(asyncio.wait_for(_run(), timeout=2.0))
-
-    assert "vector_cancelled" in events
-    assert "vector_closed" in events
+    asyncio.run(asyncio.wait_for(_run(), timeout=2.0))
 
 
 def test_async_streaming_early_close_cancels_pending_and_closes_generators():
@@ -235,14 +234,14 @@ def test_async_streaming_early_close_cancels_pending_and_closes_generators():
             async for item in stream:
                 received.append(item.get("raw_answer"))
                 break
+        assert "raw_closed" in events
+        assert "vector_cancelled" in events
+        assert "vector_closed" in events
         return received
 
     received = asyncio.run(asyncio.wait_for(_consume_one(), timeout=2.0))
 
     assert received == ["R1"]
-    assert "raw_closed" in events
-    assert "vector_cancelled" in events
-    assert "vector_closed" in events
 
 
 def test_async_streaming_supports_bare_async_iterator_without_aclose():

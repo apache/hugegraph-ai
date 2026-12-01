@@ -140,6 +140,12 @@ class Scheduler:
             manager.release(pipeline)
         return res
 
+    @staticmethod
+    async def _close_stream(stream) -> None:
+        aclose = getattr(stream, "aclose", None)
+        if callable(aclose):
+            await aclose()
+
     async def schedule_stream_flow(self, flow_name: str, *args, **kwargs):
         if flow_name not in self.pipeline_pool:
             raise ValueError(f"Unsupported workflow {flow_name}")
@@ -161,9 +167,15 @@ class Scheduler:
                 error_msg = f"Error in flow execution: {status.getInfo()}"
                 log.error(error_msg)
                 raise RuntimeError(error_msg)
-            async for res in flow.post_deal_stream(pipeline):
-                yield res
-            manager.add(pipeline)
+            try:
+                stream = flow.post_deal_stream(pipeline)
+                try:
+                    async for res in stream:
+                        yield res
+                finally:
+                    await self._close_stream(stream)
+            finally:
+                manager.add(pipeline)
             # Stop here: the build/run/stream path is complete. Without this
             # return, execution falls through into the reuse `try` block below
             # and runs the same pipeline a second time (duplicate LLM calls /
@@ -179,8 +191,12 @@ class Scheduler:
             status = pipeline.run()
             if status.isErr():
                 raise RuntimeError(f"Error in flow execution {status.getInfo()}")
-            async for res in flow.post_deal_stream(pipeline):
-                yield res
+            stream = flow.post_deal_stream(pipeline)
+            try:
+                async for res in stream:
+                    yield res
+            finally:
+                await self._close_stream(stream)
         finally:
             manager.release(pipeline)
 

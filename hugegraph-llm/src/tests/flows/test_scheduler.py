@@ -24,11 +24,17 @@ second time (duplicate LLM calls, doubled streaming output).
 """
 
 import asyncio
+from contextlib import aclosing
+from typing import cast
 from unittest.mock import MagicMock
 
 import pytest
 
+from hugegraph_llm.flows.common import BaseFlow
 from hugegraph_llm.flows.scheduler import Scheduler
+from hugegraph_llm.models.llms.base import BaseLLM
+from hugegraph_llm.operators.llm_op.answer_synthesize import AnswerSynthesize
+from hugegraph_llm.state.ai_state import WkFlowInput, WkFlowState
 
 pytestmark = pytest.mark.unit
 
@@ -123,3 +129,88 @@ def test_stream_flow_rejects_unknown_flow_name():
 
     with pytest.raises(ValueError):
         _drain(scheduler, flow_name="does-not-exist")
+
+
+@pytest.mark.parametrize("reuse_pipeline", [False, True])
+def test_schedule_stream_flow_early_close_propagates_to_retained_generator(reuse_pipeline: bool):
+    """Closing the outer scheduled stream closes BaseFlow.post_deal_stream,
+    the retained wkflow_state.stream_generator, and its pending LLM tasks."""
+    events = []
+
+    class _SlowSiblingLLM:
+        async def agenerate_streaming(self, prompt: str):
+            kind = "vector" if "Phrases related to the query:" in prompt else "raw"
+            try:
+                if kind == "raw":
+                    yield "R1"
+                    await asyncio.sleep(10)
+                    yield "R2"
+                else:
+                    await asyncio.sleep(10)
+                    yield "V1"
+            except asyncio.CancelledError:
+                events.append(f"{kind}_cancelled")
+                raise
+            finally:
+                events.append(f"{kind}_closed")
+
+    op = AnswerSynthesize(
+        llm=cast(BaseLLM, _SlowSiblingLLM()),
+        question="test?",
+        raw_answer=True,
+        vector_only_answer=True,
+        graph_only_answer=False,
+        graph_vector_answer=False,
+    )
+    wk_input = WkFlowInput()
+    wk_state = WkFlowState()
+    wk_state.setup()
+
+    pipeline = MagicMock()
+    pipeline.init.return_value = _ok_status()
+
+    def _run_pipeline():
+        wk_state.stream_generator = op.run_streaming({"query": "test?", "vector_result": ["fact"]})
+        return _ok_status()
+
+    pipeline.run.side_effect = _run_pipeline
+    pipeline.getGParamWithNoEmpty.side_effect = lambda name: wk_input if name == "wkflow_input" else wk_state
+
+    class _StreamingTestFlow(BaseFlow):
+        def prepare(self, prepared_input: WkFlowInput, **kwargs):
+            pass
+
+        def build_flow(self, **kwargs):
+            return pipeline
+
+        def post_deal(self, **kwargs):
+            return {}
+
+    manager = MagicMock()
+    manager.fetch.return_value = pipeline if reuse_pipeline else None
+
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.pipeline_pool = {FLOW_NAME: {"manager": manager, "flow": _StreamingTestFlow()}}
+    scheduler.max_pipeline = 10
+
+    async def _consume_one_and_close():
+        received = []
+        async with aclosing(scheduler.schedule_stream_flow(FLOW_NAME)) as stream:
+            async for chunk in stream:
+                received.append(chunk.get("raw_answer"))
+                break
+        # Verify cleanup happened inside the active loop before asyncio.run() teardown.
+        assert received == ["R1"]
+        assert "raw_closed" in events
+        assert "vector_cancelled" in events
+        assert "vector_closed" in events
+        assert wk_state.stream_generator is None
+
+    asyncio.run(asyncio.wait_for(_consume_one_and_close(), timeout=2.0))
+
+    if reuse_pipeline:
+        manager.release.assert_called_once_with(pipeline)
+        assert manager.add.call_count == 0
+    else:
+        manager.add.assert_called_once_with(pipeline)
+        assert manager.release.call_count == 0

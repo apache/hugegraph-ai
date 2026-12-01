@@ -35,10 +35,12 @@ class VectorStoreBase(ABC):
         Non-string values are stored in a backend-defined form and read back
         in that form: the file-backed store keeps the original Python values
         (pickle), server-backed JSON-payload stores keep JSON-representable
-        values, and text-column backends store JSON text and return that text.
-        Input APIs (add, remove) take the original values; read APIs (search,
-        get_all_properties) return the stored form. Pass string properties to
-        avoid these per-backend differences.
+        values, and text-column backends store JSON text. Do not rely on the
+        read form of a non-string value: `MilvusVectorStore.search` decodes
+        JSON on the way out, so a stored `{"k": 1}` comes back as a dict and a
+        stored `"123"` as `123` — a string that parses as JSON is affected too.
+        Treat the read form as backend-defined and check it against the backend
+        you use instead of assuming you get back what you passed to add().
 
         Args:
             vectors (List[List[float]]): List of embedding vectors.
@@ -62,6 +64,9 @@ class VectorStoreBase(ABC):
 
         Args:
             props (Union[Set[Any], List[Any]]): Properties of vectors to remove.
+                The elements must be hashable: backends turn a list into a set
+                before processing it, so `remove([{"k": 1}])` raises `TypeError`
+                instead of deleting that value, even though `add()` accepted it.
 
         Returns:
             int: Number of vectors removed.

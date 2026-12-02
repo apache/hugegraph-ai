@@ -59,7 +59,13 @@ class FaissVectorIndex(VectorStoreBase):
         remove_num = 0
 
         for i, p in enumerate(self.properties):
-            if p in props:
+            try:
+                matched = p in props
+            except TypeError:
+                # add() accepts dicts and lists; a stored unhashable property must
+                # not stop a valid string from being removed. Compare by equality.
+                matched = any(p == candidate for candidate in props)
+            if matched:
                 indices.append(i)
                 remove_num += 1
         self.index.remove_ids(np.array(indices))

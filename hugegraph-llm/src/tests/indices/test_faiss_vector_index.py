@@ -124,6 +124,17 @@ class TestVectorIndex(unittest.TestCase):
         self.assertEqual(index.index.ntotal, 4)
         self.assertEqual(len(index.properties), 4)
 
+    def test_remove_skips_stored_unhashable_properties(self):
+        """A dict added earlier must not abort removal of a valid string property."""
+        index = FaissVectorIndex(self.embed_dim)
+        index.add(self.vectors, ["doc1", {"k": 1}, "doc3", ["a", "b"]])
+
+        removed = index.remove(["doc1", "doc3"])
+
+        self.assertEqual(removed, 2)
+        self.assertEqual(index.index.ntotal, 2)
+        self.assertEqual(index.properties, [{"k": 1}, ["a", "b"]])
+
     def test_save_load(self):
         """Test saving and loading the index"""
         # Create and populate an index

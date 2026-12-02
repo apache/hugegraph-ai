@@ -19,6 +19,7 @@ import asyncio
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from typing import List
 
 import pytest
@@ -75,7 +76,9 @@ class TestGetEmbeddingsParallel(unittest.TestCase):
         embeddings = asyncio.run(get_embeddings_parallel(embedding, texts))
 
         self.assertEqual(embeddings, [[float(i)] for i in range(1200)])
-        self.assertEqual(embedding.batch_sizes, [500, 500, 200])
+        # Executor threads enter the batches in an arbitrary order; the result above
+        # already pins the ordering the helper guarantees.
+        self.assertEqual(sorted(embedding.batch_sizes), [200, 500, 500])
 
     def test_bounds_concurrent_batches(self):
         embedding = _TrackingEmbedding(batch_delay=0.01)
@@ -116,7 +119,10 @@ class TestGetEmbeddingsParallel(unittest.TestCase):
 
     def test_failure_stops_batches_that_have_not_started(self):
         # 12 batches with at most 10 in flight: the two still queued when a batch fails
-        # must not start issuing requests behind the failed operation.
+        # must not start issuing requests behind the failed operation. The helper binds
+        # its concurrency to the loop's default executor, so give it a fixed 10-worker
+        # pool: the default pool has only min(32, cpu_count + 4) workers and a barrier
+        # sized for 10 would deadlock on a small CI runner.
         all_in_flight = threading.Barrier(10, timeout=10)
 
         class _FailingEmbedding(_TrackingEmbedding):
@@ -127,15 +133,22 @@ class TestGetEmbeddingsParallel(unittest.TestCase):
                 raise RuntimeError("embedding failed")
 
         embedding = _FailingEmbedding()
-
-        with self.assertRaisesRegex(RuntimeError, "embedding failed"):
-            asyncio.run(get_embeddings_parallel(embedding, [str(i) for i in range(6000)]))
+        loop = asyncio.new_event_loop()
+        try:
+            loop.set_default_executor(ThreadPoolExecutor(max_workers=10))
+            with self.assertRaisesRegex(RuntimeError, "embedding failed"):
+                loop.run_until_complete(get_embeddings_parallel(embedding, [str(i) for i in range(6000)]))
+            loop.run_until_complete(loop.shutdown_default_executor())
+        finally:
+            loop.close()
 
         self.assertEqual(len(embedding.batch_sizes), 10)
 
     def test_stop_hook_aborts_requests_left_inside_a_running_batch(self):
         # A 500-text batch is up to 50 provider requests. Once a sibling batch fails, the
         # remaining requests of a running batch must stop instead of finishing the work.
+        sibling_started = threading.Event()
+
         class _StoppableEmbedding(_TrackingEmbedding):
             def __init__(self) -> None:
                 super().__init__()
@@ -148,12 +161,17 @@ class TestGetEmbeddingsParallel(unittest.TestCase):
                 should_stop=None,
             ) -> List[List[float]]:
                 if "boom" in texts:
+                    # Hold the failure until the sibling is inside its first request;
+                    # otherwise it can stop before issuing any request at all.
+                    if not sibling_started.wait(5):
+                        raise AssertionError("the sibling batch never started")
                     raise RuntimeError("primary failure")
                 for i in range(0, len(texts), batch_size):
                     if should_stop is not None and should_stop():
                         raise EmbeddingCancelled(f"cancelled after {i} texts")
                     with self._lock:
                         self.requests += 1
+                    sibling_started.set()
                     time.sleep(0.01)
                 return [[float(text)] for text in texts]
 

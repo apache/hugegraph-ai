@@ -62,19 +62,21 @@ class SemanticIdQuery:
 
     @classmethod
     def _decode_vid(cls, vid: Any) -> Any:
-        """Restore the id type of a vid read from the vector index.
+        """Restore a LongId that a text-storing backend turned into a string.
 
-        Vids reach the index as text (`"123"` for a LongId label, `"1:alice"` for a
-        StringId one). Sending the text form to `g.V([...])` makes HugeGraph look for a
-        StringId that never matches the LongId vertex, so numeric vids are decoded here.
+        Only decode here: `MilvusVectorIndex` textifies non-string properties on add,
+        so a LongId `123` comes back as `"123"` and `g.V(['123'])` would look for a
+        StringId that never matches. Faiss and Qdrant keep the original type, where a
+        digit-only `CUSTOMIZE_STRING` vid `"1001"` would be wrongly turned into `1001`.
         """
         if isinstance(vid, str) and cls._INT_VID.fullmatch(vid):
             return int(vid)
         return vid
 
-    @classmethod
-    def _decode_vids(cls, vids: Iterable[Any]) -> List[Any]:
-        return [cls._decode_vid(vid) for vid in vids]
+    def _decode_vids(self, vids: Iterable[Any]) -> List[Any]:
+        if not getattr(self.vector_index, "returns_vids_as_text", False):
+            return list(vids)
+        return [self._decode_vid(vid) for vid in vids]
 
     def _exact_match_vids(self, keywords: List[str]) -> Tuple[List[str], List[str]]:
         assert keywords, "keywords can't be empty, please check the logic"

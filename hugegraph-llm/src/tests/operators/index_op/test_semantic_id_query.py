@@ -27,7 +27,9 @@ from tests.utils.mock import MockEmbedding
 
 
 class MockVectorStore:
-    """Mock VectorStore for testing"""
+    """Mock VectorStore for testing; preserves the added property type (Faiss/Qdrant)."""
+
+    returns_vids_as_text = False
 
     def __init__(self):
         self.search = MagicMock()
@@ -35,6 +37,12 @@ class MockVectorStore:
     @classmethod
     def from_name(cls, dim, graph_name, index_name):
         return cls()
+
+
+class MockMilvusVectorStore(MockVectorStore):
+    """Milvus textifies non-string properties on add."""
+
+    returns_vids_as_text = True
 
 
 class MockPyHugeClient:
@@ -126,9 +134,9 @@ class TestSemanticIdQuery(unittest.TestCase):
         mock_settings.vector_dis_threshold = 1.5
 
         with patch("os.path.join", return_value=self.test_dir):
-            query = SemanticIdQuery(self.embedding, self.mock_vector_store_class, by="query", topk_per_query=2)
+            query = SemanticIdQuery(self.embedding, MockMilvusVectorStore, by="query", topk_per_query=2)
 
-            # what the store returns for `add([123, "1:alice"])`: both are stored as text
+            # what Milvus returns for `add([123, "1:alice"])`: both are stored as text
             query.vector_index.search.return_value = ["123", "1:alice"]
 
             result_context = query.run({"query": "who is alice?"})
@@ -139,6 +147,25 @@ class TestSemanticIdQuery(unittest.TestCase):
         self.assertIn(123, vids)
         self.assertIn("1:alice", vids)
         self.assertNotIn("123", vids)  # the text form would be searched as a StringId
+
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.resource_path")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.huge_settings")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient)
+    def test_digit_only_string_vid_stays_a_string_on_faiss(self, mock_settings, mock_resource_path):
+        """A CUSTOMIZE_STRING vid must not be decoded just because it looks numeric."""
+        mock_settings.graph_name = "test_graph"
+        mock_settings.topk_per_keyword = 5
+        mock_settings.vector_dis_threshold = 1.5
+
+        with patch("os.path.join", return_value=self.test_dir):
+            query = SemanticIdQuery(self.embedding, MockVectorStore, by="query", topk_per_query=2)
+            # Faiss deep-copies the added property, so the original string survives
+            query.vector_index.search.return_value = ["1001", "1:alice"]
+            result_context = query.run({"query": "who is alice?"})
+
+        vids = result_context["match_vids"]
+        self.assertIn("1001", vids)
+        self.assertNotIn(1001, vids)  # g.V([1001]) would look for a LongId that does not exist
 
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.resource_path")
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.huge_settings")

@@ -35,6 +35,9 @@ COLLECTION_NAME_PREFIX = "hugegraph_llm_"
 
 
 class MilvusVectorIndex(VectorStoreBase):
+    # `add()` textifies non-string properties, so a LongId `123` comes back as `"123"`.
+    returns_vids_as_text = True
+
     def __init__(
         self,
         name: str,

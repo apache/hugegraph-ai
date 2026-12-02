@@ -27,6 +27,12 @@ class VectorStoreBase(ABC):
     saving/loading from disk, and cleaning up resources.
     """
 
+    # Whether `search()` returns stored properties as text, even when the caller
+    # added a non-string. Milvus stores a textified copy (e.g. a LongId `123` becomes
+    # `"123"`); the file-backed stores keep the original Python value. Consumers that
+    # must reconstruct a typed graph id need this to decide whether to decode.
+    returns_vids_as_text = False
+
     @abstractmethod
     def add(self, vectors: List[List[float]], props: List[Any]):
         """

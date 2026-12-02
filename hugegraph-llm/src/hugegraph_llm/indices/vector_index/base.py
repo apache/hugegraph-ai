@@ -27,6 +27,12 @@ class VectorStoreBase(ABC):
     saving/loading from disk, and cleaning up resources.
     """
 
+    # Whether `search()` returns stored properties as text, even when the caller
+    # added a non-string. Milvus stores a textified copy (e.g. a LongId `123` becomes
+    # `"123"`); the file-backed stores keep the original Python value. Consumers that
+    # must reconstruct a typed graph id need this to decide whether to decode.
+    returns_vids_as_text = False
+
     @abstractmethod
     def add(self, vectors: List[List[float]], props: List[Any]):
         """
@@ -63,7 +69,9 @@ class VectorStoreBase(ABC):
         Args:
             query_vector (List[float]): The vector to query against the index.
             top_k (int): Number of top results to return.
-            dis_threshold (float): Distance threshold below which results are considered relevant.
+            dis_threshold (float): Maximum distance for a result to count as relevant.
+                A hit is kept when its distance is at or below this value, so ``0``
+                keeps exact matches only.
 
         Returns:
             List[Any]: List of properties of the matched vectors.

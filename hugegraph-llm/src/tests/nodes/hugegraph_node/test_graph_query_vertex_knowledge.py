@@ -155,6 +155,31 @@ def test_property_order_does_not_change_the_rendering():
     assert first == second == {"V": "V{age: 30, name: x}"}
 
 
+def test_reversed_property_order_dedups_by_id(monkeypatch):
+    """imbajin's case: the two templates can render the same vertex in different orders."""
+    node = GraphQueryNode()
+    # Force backend-style rendering instead of the canonical one, so the vertex
+    # query and the path really do produce two different strings for vertex A.
+    monkeypatch.setattr(
+        node,
+        "_format_props_str",
+        lambda props, item_type: ", ".join(f"{k}: {v}" for k, v in props.items() if v is not None and v != ""),
+    )
+    vertex_knowledge = node._format_graph_from_vertex([{"id": "A", "properties": {"name": "alice", "age": 30}}])
+    assert vertex_knowledge == {"A": "A{name: alice, age: 30}"}
+
+    subgraph, vertex_degree_list, _, covered = node._format_graph_query_result(
+        [_path(_vertex("A", age=30, name="alice"), _edge("A", "B"), _vertex("B", name="bob"))]
+    )
+    assert vertex_degree_list[0] == {"A{age: 30, name: alice}"}
+    assert vertex_degree_list[1] == {"B{name: bob}"}
+
+    node._merge_vertex_knowledge(vertex_knowledge, covered, subgraph, vertex_degree_list)
+
+    # Only the path entry remains; the reversed standalone rendering is not resurrected.
+    assert subgraph == {"A{age: 30, name: alice}--[knows]-->B{name: bob}"}
+
+
 def test_empty_property_values_render_as_absent():
     node = GraphQueryNode()
     vertex_knowledge = node._format_graph_from_vertex(

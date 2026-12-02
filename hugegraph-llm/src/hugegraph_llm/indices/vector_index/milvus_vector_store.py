@@ -16,7 +16,7 @@
 # under the License.
 
 import json
-from typing import Any, List, Set, Union
+from typing import Any, List, NamedTuple, Optional, Set, Union
 
 from pymilvus import (  # pylint: disable=import-error
     Collection,
@@ -27,11 +27,24 @@ from pymilvus import (  # pylint: disable=import-error
     utility,
 )
 
-from hugegraph_llm.config import index_settings
+from hugegraph_llm.config import snapshot_index_settings
 from hugegraph_llm.indices.vector_index.base import VectorStoreBase
 from hugegraph_llm.utils.log import log
 
 COLLECTION_NAME_PREFIX = "hugegraph_llm_"
+
+
+class _MilvusConnection(NamedTuple):
+    host: Optional[str]
+    port: int
+    user: str
+    password: str
+
+
+def _connection_settings() -> _MilvusConnection:
+    """One locked snapshot: a refresh must not split endpoint and credentials."""
+    settings = snapshot_index_settings()
+    return _MilvusConnection(settings.milvus_host, settings.milvus_port, settings.milvus_user, settings.milvus_password)
 
 
 class MilvusVectorIndex(VectorStoreBase):
@@ -226,35 +239,28 @@ class MilvusVectorIndex(VectorStoreBase):
     @staticmethod
     def clean(*name: str):
         name_str = "_".join(name)
-        connections.connect(
-            host=index_settings.milvus_host,
-            port=index_settings.milvus_port,
-            user=index_settings.milvus_user,
-            password=index_settings.milvus_password,
-        )
+        host, port, user, password = _connection_settings()
+        connections.connect(host=host, port=port, user=user, password=password)
         if utility.has_collection(COLLECTION_NAME_PREFIX + name_str):
             utility.drop_collection(COLLECTION_NAME_PREFIX + name_str)
 
     @staticmethod
     def from_name(embed_dim: int, *name: str) -> "MilvusVectorIndex":
         name_str = "_".join(name)
-        assert index_settings.milvus_host, "Milvus host is not configured"
+        host, port, user, password = _connection_settings()
+        assert host, "Milvus host is not configured"
         return MilvusVectorIndex(
             name_str,
-            host=index_settings.milvus_host,
-            port=index_settings.milvus_port,
-            user=index_settings.milvus_user,
-            password=index_settings.milvus_password,
+            host=host,
+            port=port,
+            user=user,
+            password=password,
             embed_dim=embed_dim,
         )
 
     @staticmethod
     def exist(*name: str) -> bool:
         name_str = "_".join(name)
-        connections.connect(
-            host=index_settings.milvus_host,
-            port=index_settings.milvus_port,
-            user=index_settings.milvus_user,
-            password=index_settings.milvus_password,
-        )
+        host, port, user, password = _connection_settings()
+        connections.connect(host=host, port=port, user=user, password=password)
         return utility.has_collection(COLLECTION_NAME_PREFIX + name_str)

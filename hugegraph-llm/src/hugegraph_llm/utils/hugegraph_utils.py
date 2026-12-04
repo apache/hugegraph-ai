@@ -29,6 +29,7 @@ from pyhugegraph.client import PyHugeClient
 from requests.auth import HTTPBasicAuth
 
 from hugegraph_llm.config import huge_settings, resource_path
+from hugegraph_llm.utils.gremlin_guard import gremlin_readonly_rejection_reason
 from hugegraph_llm.utils.log import log
 
 MAX_BACKUP_DIRS = 7
@@ -38,6 +39,10 @@ BACKUP_DIR = str(os.path.join(resource_path, "backup-graph-data-4020", huge_sett
 
 
 def run_gremlin_query(query, fmt=True, connection=None):
+    if huge_settings.graph_gremlin_read_only:
+        rejection_reason = gremlin_readonly_rejection_reason(query)
+        if rejection_reason is not None:
+            raise ValueError(f"Refusing to execute non-read-only Gremlin: {rejection_reason}")
     res = get_hg_client(connection=connection).gremlin().exec(query)
     return json.dumps(res, indent=4, ensure_ascii=False) if fmt else res
 

@@ -21,6 +21,7 @@ from pyhugegraph.client import PyHugeClient
 from hugegraph_llm.config import huge_settings, prompt
 from hugegraph_llm.nodes.base_node import BaseNode
 from hugegraph_llm.operators.operator_list import OperatorList
+from hugegraph_llm.utils.gremlin_guard import gremlin_readonly_rejection_reason
 from hugegraph_llm.utils.log import log
 
 # TODO: remove 'as('subj)' step
@@ -149,6 +150,13 @@ class GraphQueryNode(BaseNode):
             gremlin = gremlin_response["raw_result"]
         log.info("Generated gremlin: %s", gremlin)
         context["gremlin"] = gremlin
+        if huge_settings.graph_gremlin_read_only:
+            rejection_reason = gremlin_readonly_rejection_reason(gremlin)
+            if rejection_reason is not None:
+                log.error("Refusing to execute non-read-only generated Gremlin: %s", rejection_reason)
+                context["graph_result"] = []
+                context["graph_result_flag"] = -1
+                return context
         try:
             result = self._client.gremlin().exec(gremlin=gremlin)["data"]
             if result == [None]:

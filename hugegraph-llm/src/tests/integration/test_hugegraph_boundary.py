@@ -172,9 +172,12 @@ def test_fetch_graph_data_returns_counts_and_samples(hugegraph_client):
     assert isinstance(result["edges"], list)
 
 
-def test_gremlin_execute_surfaces_invalid_query(hugegraph_client):
+def test_gremlin_execute_surfaces_invalid_query(hugegraph_client, monkeypatch):
+    from hugegraph_llm.config import huge_settings
     from hugegraph_llm.nodes.hugegraph_node.gremlin_execute import GremlinExecuteNode
 
+    # This test exercises server-side error surfacing, not the read-only guard.
+    monkeypatch.setattr(huge_settings, "graph_gremlin_read_only", False)
     node = GremlinExecuteNode()
     node.wk_input = type("Input", (), {"requested_outputs": ["raw_execution_result"]})()
     result = node.operator_schedule({"raw_result": "g.V2()"})

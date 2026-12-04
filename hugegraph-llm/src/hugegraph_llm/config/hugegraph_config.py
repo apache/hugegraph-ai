@@ -50,6 +50,8 @@ class HugeGraphConfig(BaseConfig):
     graph_space: Optional[str] = None
 
     # graph query config
+    # Refuse model-generated Gremlin that is not a known read-only traversal.
+    graph_gremlin_read_only: bool = True
     limit_property: str = "False"
     max_graph_path: int = 10
     max_graph_items: int = 30

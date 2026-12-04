@@ -110,7 +110,7 @@ Windows PowerShell：
 | `execute_gremlin_write_tool` | legacy、core | 为兼容保留注册；公开 Raw Gremlin 执行当前返回 `FEATURE_DISABLED` |
 | `inspect_schema_tool` | core | 查看并筛选 schema 对象及关系 |
 | `query_graph_data_tool` | core | 执行类型化、有界的点边读取 |
-| `graph_rag_query_tool` | core | 通过 HugeGraph-AI GraphRAG 召回图上下文；需要 `HUGEGRAPH_MCP_ALLOW_AI=true` |
+| `graph_rag_query_tool` | core | 通过 HugeGraph-AI GraphRAG 召回图上下文；需要 `HUGEGRAPH_MCP_ALLOW_AI=true` 和 `HUGEGRAPH_MCP_AI_GRAPH_READONLY=true` |
 | `mutate_graph_properties_tool` | core | 预览属性变更；缺少原子 CAS 时禁止确认 |
 | `confirm_write_tool` | core | 仅通过 `plan_id` 确认一个持久化计划 |
 | `get_write_status_tool` | core | 仅通过 `plan_id` 查询计划及操作的持久化结果 |
@@ -210,6 +210,7 @@ Schema 和图数据 dry-run 在操作数超过 200 或 payload 超过 1 MiB 时�
 | `HUGEGRAPH_MCP_TOOLSET` | `core` | `core` 或 `legacy`；空白或未知值导致启动失败 |
 | `HUGEGRAPH_MCP_READONLY` | `true` | 为 true 时禁止全部受控写入 |
 | `HUGEGRAPH_MCP_ALLOW_AI` | `false` | 是否允许调用 HugeGraph-AI |
+| `HUGEGRAPH_MCP_AI_GRAPH_READONLY` | `false` | 是否声明 HugeGraph-AI 使用只读 HugeGraph principal；启用 GraphRAG 执行工具前必须设置 |
 | `HUGEGRAPH_MCP_ADMIN_MODE` | `false` | 是否启用符合条件的管理/调试工具 |
 | `HUGEGRAPH_AI_URL` | `http://127.0.0.1:8001` | HugeGraph-AI URL |
 | `HUGEGRAPH_AI_TOKEN` | 未设置 | 可选的 HugeGraph-AI bearer token |
@@ -228,7 +229,7 @@ Schema 和图数据 dry-run 在操作数超过 200 或 payload 超过 1 MiB 时�
 
 布尔值不区分大小写，支持 `1/true/yes/on` 和 `0/false/no/off`。非法值采用安全默认值；非法、非有限或越界的数值采用文档默认值。
 
-推荐默认配置为 `HUGEGRAPH_MCP_READONLY=true`、`HUGEGRAPH_MCP_ALLOW_AI=false`、`HUGEGRAPH_MCP_ADMIN_MODE=false`。
+推荐默认配置为 `HUGEGRAPH_MCP_READONLY=true`、`HUGEGRAPH_MCP_ALLOW_AI=false`、`HUGEGRAPH_MCP_AI_GRAPH_READONLY=false`、`HUGEGRAPH_MCP_ADMIN_MODE=false`。
 
 ### AI 服务配置
 

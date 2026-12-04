@@ -15,15 +15,21 @@
 
 The tool is read-only with respect to HugeGraph: it asks HugeGraph-AI to recall
 graph context for a natural-language query and returns the recall payload in the
-standard MCP envelope. AI access stays behind HUGEGRAPH_MCP_ALLOW_AI.
+standard MCP envelope. AI access stays behind HUGEGRAPH_MCP_ALLOW_AI, and the
+generated-Gremlin execution path stays behind the explicit
+HUGEGRAPH_MCP_AI_GRAPH_READONLY assertion.
 """
 
+import math
 from typing import Any
 
+from hugegraph_mcp.config import MCPConfig
 from hugegraph_mcp.envelope import ErrorType, envelope_err
+from hugegraph_mcp.gremlin_tools import _gremlin_output_guard_error
 from hugegraph_mcp.hugegraph_ai_client import post
 
 _RERANK_METHODS = frozenset({"bleu", "reranker"})
+MAX_LIMIT = 500
 
 
 def graph_rag_query(
@@ -63,12 +69,33 @@ def graph_rag_query(
     if validation_error is not None:
         return validation_error
 
+    cfg = MCPConfig.from_env()
+    if not cfg.ai_graph_readonly:
+        return _readonly_boundary_error()
+
+    bounded_max_graph_items, max_graph_warning = _bounded_limit(
+        "max_graph_items",
+        max_graph_items,
+        cfg,
+    )
+    bounded_topk_return_results, topk_warning = _bounded_limit(
+        "topk_return_results",
+        topk_return_results,
+        cfg,
+    )
+    bounded_topk_per_keyword, keyword_warning = _bounded_limit(
+        "topk_per_keyword",
+        topk_per_keyword,
+        cfg,
+    )
+    warnings = [warning for warning in (max_graph_warning, topk_warning, keyword_warning) if warning]
+
     payload: dict[str, Any] = {
         "query": query,
-        "max_graph_items": max_graph_items,
-        "topk_return_results": topk_return_results,
+        "max_graph_items": bounded_max_graph_items,
+        "topk_return_results": bounded_topk_return_results,
         "vector_dis_threshold": vector_dis_threshold,
-        "topk_per_keyword": topk_per_keyword,
+        "topk_per_keyword": bounded_topk_per_keyword,
         "gremlin_tmpl_num": gremlin_tmpl_num,
         "rerank_method": rerank_method,
         "near_neighbor_first": near_neighbor_first,
@@ -89,6 +116,23 @@ def graph_rag_query(
             "HugeGraph-AI returned an invalid GraphRAG response.",
             details={"response": data},
         )
+
+    recall = data.get("graph_recall")
+    result_count = _recall_result_count(recall)
+    guard_error = _gremlin_output_guard_error(
+        data,
+        result_count,
+        0.0,
+        max_items=bounded_max_graph_items,
+        result_name="GraphRAG recall",
+        source="graph_rag_query_tool",
+    )
+    if guard_error is not None:
+        return guard_error
+
+    if warnings:
+        ai_result = dict(ai_result)
+        ai_result["warnings"] = [*ai_result.get("warnings", []), *warnings]
     return ai_result
 
 
@@ -117,6 +161,8 @@ def _validate_parameters(
     for name, value, minimum in integer_fields:
         if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
             return _validation_error(f"{name} must be an integer >= {minimum}.", name)
+        if value > MAX_LIMIT:
+            return _validation_error(f"{name} exceeds maximum {MAX_LIMIT}.", name)
 
     # HugeGraph-AI treats gremlin_tmpl_num <= 0 as "no template".
     if isinstance(gremlin_tmpl_num, bool) or not isinstance(gremlin_tmpl_num, int):
@@ -125,9 +171,13 @@ def _validate_parameters(
     if (
         isinstance(vector_dis_threshold, bool)
         or not isinstance(vector_dis_threshold, (int, float))
-        or not 0 <= vector_dis_threshold <= 1
+        or not math.isfinite(float(vector_dis_threshold))
+        or vector_dis_threshold < 0
     ):
-        return _validation_error("vector_dis_threshold must be between 0 and 1.", "vector_dis_threshold")
+        return _validation_error(
+            "vector_dis_threshold must be a finite number >= 0.",
+            "vector_dis_threshold",
+        )
 
     if not isinstance(rerank_method, str) or rerank_method not in _RERANK_METHODS:
         return _validation_error(
@@ -150,6 +200,42 @@ def _validate_parameters(
         return _validation_error("gremlin_prompt must be a string or null.", "gremlin_prompt")
 
     return None
+
+
+def _bounded_limit(name: str, value: int, cfg: MCPConfig) -> tuple[int, str | None]:
+    if value > cfg.max_result_items:
+        return (
+            cfg.max_result_items,
+            f"{name} was capped from {value} to {cfg.max_result_items} by HUGEGRAPH_MCP_MAX_RESULT_ITEMS.",
+        )
+    return value, None
+
+
+def _recall_result_count(recall: Any) -> int:
+    if not isinstance(recall, dict):
+        return 0
+    counts = []
+    for key in ("graph_result", "match_vids", "vertex_degree_list"):
+        value = recall.get(key)
+        if isinstance(value, list):
+            counts.append(len(value))
+    return max(counts, default=0)
+
+
+def _readonly_boundary_error() -> dict[str, Any]:
+    return envelope_err(
+        ErrorType.FEATURE_DISABLED,
+        "GraphRAG execution requires an AI-side read-only graph principal.",
+        suggestion=(
+            "Configure HugeGraph-AI with a HugeGraph principal that has read-only permissions, "
+            "then set HUGEGRAPH_MCP_AI_GRAPH_READONLY=true. Do not enable this assertion for a "
+            "writable principal."
+        ),
+        details={
+            "required_env": {"HUGEGRAPH_MCP_AI_GRAPH_READONLY": "true"},
+            "reason": "ai_graph_readonly_assertion_missing",
+        },
+    )
 
 
 def _validation_error(message: str, field: str) -> dict[str, Any]:

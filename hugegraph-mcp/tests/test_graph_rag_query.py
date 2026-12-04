@@ -15,8 +15,17 @@ from unittest.mock import Mock
 
 import pytest
 
+from hugegraph_mcp import config as config_module
 from hugegraph_mcp.envelope import ErrorType, envelope_err, envelope_ok
 from hugegraph_mcp.tools import graph_rag_query as graph_rag_query_module
+
+
+@pytest.fixture(autouse=True)
+def _allow_ai_graph_readonly(monkeypatch):
+    monkeypatch.setenv("HUGEGRAPH_MCP_AI_GRAPH_READONLY", "true")
+    monkeypatch.setattr(config_module, "_CONFIG_CACHE", None)
+    yield
+    monkeypatch.setattr(config_module, "_CONFIG_CACHE", None)
 
 
 def _recall_ok() -> dict:
@@ -114,8 +123,9 @@ def test_graph_rag_query_rejects_invalid_query(monkeypatch, query):
         ({"topk_return_results": 0}, "topk_return_results"),
         ({"topk_per_keyword": 0}, "topk_per_keyword"),
         ({"max_graph_items": True}, "max_graph_items"),
-        ({"vector_dis_threshold": 1.1}, "vector_dis_threshold"),
         ({"vector_dis_threshold": -0.1}, "vector_dis_threshold"),
+        ({"vector_dis_threshold": float("nan")}, "vector_dis_threshold"),
+        ({"vector_dis_threshold": float("inf")}, "vector_dis_threshold"),
         ({"rerank_method": "unknown"}, "rerank_method"),
         ({"near_neighbor_first": "true"}, "near_neighbor_first"),
         ({"get_vertex_only": 1}, "get_vertex_only"),
@@ -176,3 +186,71 @@ def test_graph_rag_query_rejects_malformed_ai_response(monkeypatch):
     assert result["ok"] is False
     assert result["error"]["type"] == ErrorType.FLOW_EXECUTION_FAILED.value
     assert "invalid GraphRAG response" in result["error"]["message"]
+
+
+def test_graph_rag_query_accepts_distance_threshold_above_one(monkeypatch):
+    post = Mock(return_value=_recall_ok())
+    monkeypatch.setattr(graph_rag_query_module, "post", post)
+
+    result = graph_rag_query_module.graph_rag_query("query", vector_dis_threshold=1.5)
+
+    assert result["ok"] is True
+    post.assert_called_once_with("/rag/graph", json=_default_payload(query="query", vector_dis_threshold=1.5))
+
+
+def test_graph_rag_query_caps_size_parameters_to_configured_limit(monkeypatch):
+    post = Mock(return_value=_recall_ok())
+    monkeypatch.setattr(graph_rag_query_module, "post", post)
+
+    result = graph_rag_query_module.graph_rag_query(
+        "query",
+        max_graph_items=200,
+        topk_return_results=200,
+        topk_per_keyword=200,
+    )
+
+    assert result["ok"] is True
+    post.assert_called_once_with(
+        "/rag/graph",
+        json=_default_payload(
+            query="query",
+            max_graph_items=100,
+            topk_return_results=100,
+            topk_per_keyword=100,
+        ),
+    )
+    assert any("capped" in warning for warning in result["warnings"])
+
+
+def test_graph_rag_query_rejects_oversized_recall(monkeypatch):
+    post = Mock(
+        return_value=envelope_ok(
+            {
+                "graph_recall": {
+                    "query": "query",
+                    "graph_result": ["a", "b", "c"],
+                }
+            }
+        )
+    )
+    monkeypatch.setattr(graph_rag_query_module, "post", post)
+
+    result = graph_rag_query_module.graph_rag_query("query", max_graph_items=1)
+
+    assert result["ok"] is False
+    assert result["error"]["type"] == ErrorType.VALIDATION_ERROR.value
+    assert "max_result_items" in result["error"]["details"]["exceeded"]
+
+
+def test_graph_rag_query_requires_ai_graph_readonly_assertion(monkeypatch):
+    monkeypatch.delenv("HUGEGRAPH_MCP_AI_GRAPH_READONLY", raising=False)
+    monkeypatch.setattr(config_module, "_CONFIG_CACHE", None)
+    post = Mock()
+    monkeypatch.setattr(graph_rag_query_module, "post", post)
+
+    result = graph_rag_query_module.graph_rag_query("query")
+
+    assert result["ok"] is False
+    assert result["error"]["type"] == ErrorType.FEATURE_DISABLED.value
+    assert result["error"]["details"]["reason"] == "ai_graph_readonly_assertion_missing"
+    post.assert_not_called()

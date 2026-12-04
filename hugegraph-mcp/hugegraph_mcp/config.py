@@ -38,6 +38,7 @@ CONFIG_ENV_NAMES = (
     "HUGEGRAPH_AI_TOKEN",
     "HUGEGRAPH_AI_GRAPH_URL",
     "HUGEGRAPH_MCP_ALLOW_AI",
+    "HUGEGRAPH_MCP_AI_GRAPH_READONLY",
     "HUGEGRAPH_MCP_ADMIN_MODE",
     "HUGEGRAPH_MCP_TIMEOUT_SECONDS",
     "HUGEGRAPH_AI_TIMEOUT_SECONDS",
@@ -89,6 +90,7 @@ class MCPConfig:
     ai_token: str | None = None
     ai_graph_url: str | None = None
     allow_ai: bool = False
+    ai_graph_readonly: bool = False
     admin_mode: bool = False
     connect_timeout_seconds: float = 0.5
     read_timeout_seconds: float = 15.0
@@ -150,6 +152,12 @@ class MCPConfig:
             False,
             warnings,
         )
+        ai_graph_readonly = _parse_bool(
+            env.get("HUGEGRAPH_MCP_AI_GRAPH_READONLY"),
+            "HUGEGRAPH_MCP_AI_GRAPH_READONLY",
+            False,
+            warnings,
+        )
         admin_mode = _parse_bool(
             env.get("HUGEGRAPH_MCP_ADMIN_MODE"),
             "HUGEGRAPH_MCP_ADMIN_MODE",
@@ -168,6 +176,7 @@ class MCPConfig:
             ai_token=_optional_non_empty(env.get("HUGEGRAPH_AI_TOKEN")),
             ai_graph_url=_optional_non_empty(env.get("HUGEGRAPH_AI_GRAPH_URL")),
             allow_ai=allow_ai,
+            ai_graph_readonly=ai_graph_readonly,
             admin_mode=admin_mode,
             connect_timeout_seconds=_parse_numeric_field(
                 env.get("HUGEGRAPH_CONNECT_TIMEOUT_SECONDS"),

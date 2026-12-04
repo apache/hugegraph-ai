@@ -406,8 +406,9 @@ def graph_rag_query_tool(
 
     Calls the HugeGraph-AI ``/rag/graph`` endpoint and returns its
     ``graph_recall`` payload in the standard MCP envelope. Requires
-    HUGEGRAPH_MCP_ALLOW_AI=true and a reachable HugeGraph-AI service; no
-    HugeGraph writes are performed.
+    HUGEGRAPH_MCP_ALLOW_AI=true, HUGEGRAPH_MCP_AI_GRAPH_READONLY=true (the
+    AI service must use a read-only HugeGraph principal), and a reachable
+    HugeGraph-AI service. No HugeGraph writes are performed by MCP itself.
     """
     return _call_public_tool(
         "graph_rag_query_tool",

@@ -94,7 +94,7 @@ Windows PowerShell：
 
 ## 对外工具面
 
-默认 `core` 工具集注册 16 个工具。`legacy` 兼容工具集注册 10 个工具，不包含六个 core 专属工具。工具已注册不代表其所有操作都已启用。
+默认 `core` 工具集注册 17 个工具。`legacy` 兼容工具集注册 10 个工具，不包含七个 core 专属工具。工具已注册不代表其所有操作都已启用。
 
 | 工具 | 工具集 | 说明 |
 |------|------|------|
@@ -110,6 +110,7 @@ Windows PowerShell：
 | `execute_gremlin_write_tool` | legacy、core | 为兼容保留注册；公开 Raw Gremlin 执行当前返回 `FEATURE_DISABLED` |
 | `inspect_schema_tool` | core | 查看并筛选 schema 对象及关系 |
 | `query_graph_data_tool` | core | 执行类型化、有界的点边读取 |
+| `graph_rag_query_tool` | core | 通过 HugeGraph-AI GraphRAG 召回图上下文；需要 `HUGEGRAPH_MCP_ALLOW_AI=true` |
 | `mutate_graph_properties_tool` | core | 预览属性变更；缺少原子 CAS 时禁止确认 |
 | `confirm_write_tool` | core | 仅通过 `plan_id` 确认一个持久化计划 |
 | `get_write_status_tool` | core | 仅通过 `plan_id` 查询计划及操作的持久化结果 |

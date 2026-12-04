@@ -68,7 +68,7 @@ rm -rf -- /tmp/hg-mcp-plan-store
 }
 ```
 
-Require `ok=true`, `data.readonly=false`, `data.toolset="core"`, and `data.mcp_tool_contract_version="2.0"`. Confirm that the MCP client lists all 16 core tools, including `confirm_write_tool`, `get_write_status_tool`, and `reconcile_write_tool`.
+Require `ok=true`, `data.readonly=false`, `data.toolset="core"`, and `data.mcp_tool_contract_version="2.0"`. Confirm that the MCP client lists all 17 core tools, including `confirm_write_tool`, `get_write_status_tool`, and `reconcile_write_tool`.
 
 ## 3. Create Schema One Object Per Plan
 

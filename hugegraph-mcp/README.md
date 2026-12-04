@@ -95,7 +95,7 @@ Structured query `limit` defaults to `100` and must be an integer in `1–500`; 
 
 ## Public Tool Surface
 
-The default `core` toolset registers 16 tools. The `legacy` compatibility toolset registers 10 tools and omits the six core-only tools. Registration does not imply that every operation is enabled.
+The default `core` toolset registers 17 tools. The `legacy` compatibility toolset registers 10 tools and omits the seven core-only tools. Registration does not imply that every operation is enabled.
 
 | Tool | Toolset | Description |
 |------|----------|-------------|
@@ -111,6 +111,7 @@ The default `core` toolset registers 16 tools. The `legacy` compatibility toolse
 | `execute_gremlin_write_tool` | legacy, core | Registered for compatibility; public raw execution currently returns `FEATURE_DISABLED` |
 | `inspect_schema_tool` | core | Inspect and filter schema objects and relations |
 | `query_graph_data_tool` | core | Perform typed, bounded vertex and edge reads |
+| `graph_rag_query_tool` | core | Recall graph context through HugeGraph-AI GraphRAG; requires `HUGEGRAPH_MCP_ALLOW_AI=true` |
 | `mutate_graph_properties_tool` | core | Preview property changes; confirmation is disabled without atomic CAS |
 | `confirm_write_tool` | core | Confirm one persisted plan by `plan_id` |
 | `get_write_status_tool` | core | Read the durable plan and operation outcome by `plan_id` |

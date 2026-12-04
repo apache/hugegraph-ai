@@ -15,8 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from types import SimpleNamespace
 from unittest.mock import patch
+
+import pytest
 
 from hugegraph_llm.operators.document_op.textrank_word_extract import MultiLingualTextRank
 
@@ -76,14 +77,14 @@ def test_extract_keywords_preserves_window_size_edges():
     assert tr.graph["Apache"]["HugeGraph"]["weight"] == 1
 
 
-def test_multi_preprocess_segments_cjk_regardless_of_nltk_pos_tag():
+@pytest.mark.parametrize("nltk_tag", ["JJ", "NN"])
+def test_multi_preprocess_segments_cjk_without_unsegmented_duplication(nltk_tag):
     tr = MultiLingualTextRank(keyword_num=5, window_size=3)
-    fake_pseg = [SimpleNamespace(word="\u56fe", flag="n"), SimpleNamespace(word="\u6570\u636e\u5e93", flag="n")]
     with (
         patch.object(
             MultiLingualTextRank,
             "_get_valid_tokens",
-            return_value=[("\u56fe\u6570\u636e\u5e93", "JJ"), ("graph", "NN")],
+            return_value=[("\u56fe\u6570\u636e\u5e93", nltk_tag), ("graph", "NN")],
         ),
         patch(
             "hugegraph_llm.operators.document_op.textrank_word_extract.NLTKHelper.stopwords",
@@ -91,12 +92,34 @@ def test_multi_preprocess_segments_cjk_regardless_of_nltk_pos_tag():
         ),
         patch(
             "hugegraph_llm.operators.document_op.textrank_word_extract.pseg.cut",
-            return_value=[(item.word, item.flag) for item in fake_pseg],
+            return_value=[("\u56fe", "n"), ("\u6570\u636e\u5e93", "n")],
         ),
     ):
         words = tr._multi_preprocess("\u56fe\u6570\u636e\u5e93 graph")
 
     assert words == ["\u56fe", "\u6570\u636e\u5e93", "graph"]
+
+
+def test_multi_preprocess_filters_english_stopwords_inside_mixed_cjk_tokens():
+    tr = MultiLingualTextRank(keyword_num=5, window_size=3)
+    with (
+        patch.object(
+            MultiLingualTextRank,
+            "_get_valid_tokens",
+            return_value=[("the\u56fe\u6570\u636e\u5e93", "NN")],
+        ),
+        patch(
+            "hugegraph_llm.operators.document_op.textrank_word_extract.NLTKHelper.stopwords",
+            side_effect=lambda lang="english": {"the"} if lang == "english" else set(),
+        ),
+        patch(
+            "hugegraph_llm.operators.document_op.textrank_word_extract.pseg.cut",
+            return_value=[("the", "eng"), ("\u56fe", "n"), ("\u6570\u636e\u5e93", "n")],
+        ),
+    ):
+        words = tr._multi_preprocess("the\u56fe\u6570\u636e\u5e93")
+
+    assert words == ["\u56fe", "\u6570\u636e\u5e93"]
 
 
 def test_multi_preprocess_restores_placeholders_once():

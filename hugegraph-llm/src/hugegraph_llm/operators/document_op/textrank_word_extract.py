@@ -91,7 +91,11 @@ class MultiLingualTextRank:
 
             if cjk_pattern.search(word):
                 for ch_word, ch_flag in pseg.cut(word):
-                    if ch_word and ch_flag in self.pos_filter["chinese"] and ch_word not in ch_stop_words:
+                    if not ch_word or ch_flag not in self.pos_filter["chinese"]:
+                        continue
+                    if ch_flag == "eng" and ch_word.lower() in en_stop_words:
+                        continue
+                    if ch_word not in ch_stop_words:
                         words.append(ch_word)
             elif word and flag in self.pos_filter["english"] and word.lower() not in en_stop_words:
                 words.append(word)

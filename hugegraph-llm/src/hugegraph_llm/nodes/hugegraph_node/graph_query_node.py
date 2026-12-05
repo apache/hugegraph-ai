@@ -51,8 +51,34 @@ g.V({keywords})
 .toList()
 """
 
+
+def _gremlin_literal(value: Any) -> str:
+    """Encode a vertex ID or keyword as a safe Gremlin literal.
+
+    Fallback queries are built by string formatting, so values read from the
+    graph (or earlier model steps) must not be able to close the literal and
+    inject Groovy statements.  Single-quoted Gremlin strings do not interpolate,
+    so escaping backslash/quote/line breaks is sufficient.
+    """
+
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        escaped = value.replace("\\", "\\\\").replace("'", "\\'").replace("\r", "\\r").replace("\n", "\\n")
+        return f"'{escaped}'"
+    raise ValueError(f"Unsupported Gremlin literal type: {type(value).__name__}")
+
+
+def _gremlin_literal_list(values: Any) -> str:
+    if not isinstance(values, (list, tuple)):
+        raise ValueError("Gremlin list values must be a list or tuple")
+    return "[" + ",".join(_gremlin_literal(value) for value in values) + "]"
+
+
 PROPERTY_QUERY_NEIGHBOR_TPL = """\
-g.V().has('{prop}', within({keywords}))
+g.V().has({prop}, within({keywords}))
 .repeat(
    bothE({edge_labels}).limit({edge_limit}).otherV().dedup()
 ).times({max_deep}).emit()
@@ -64,8 +90,8 @@ g.V().has('{prop}', within({keywords}))
 )
 .by(project('label', 'inV', 'outV', 'props')
    .by(label())
-   .by(inV().values('{prop}'))
-   .by(outV().values('{prop}'))
+   .by(inV().values({prop}))
+   .by(outV().values({prop}))
    .by(valueMap().by(unfold()))
 )
 .limit({max_items})
@@ -363,7 +389,7 @@ class GraphQueryNode(BaseNode):
             if not matched_vids:
                 return context
 
-            gremlin_query = VERTEX_QUERY_TPL.format(keywords=matched_vids)
+            gremlin_query = VERTEX_QUERY_TPL.format(keywords=_gremlin_literal_list(matched_vids))
             vertexes = self._client.gremlin().exec(gremlin=gremlin_query)["data"]
             log.debug("Vids gremlin query: %s", gremlin_query)
 
@@ -372,7 +398,7 @@ class GraphQueryNode(BaseNode):
             # TODO: use generator or asyncio to speed up the query logic
             for matched_vid in matched_vids:
                 gremlin_query = VID_QUERY_NEIGHBOR_TPL.format(
-                    keywords=f"'{matched_vid}'",
+                    keywords=_gremlin_literal(matched_vid),
                     max_deep=self._max_deep,
                     edge_labels=edge_labels_str,
                     edge_limit=edge_limit_amount,
@@ -398,9 +424,11 @@ class GraphQueryNode(BaseNode):
             # WARN: When will the query enter here?
             keywords = context.get("keywords")
             assert keywords, "No related property(keywords) for graph query."
-            keywords_str = ",".join("'" + kw + "'" for kw in keywords)
+            if not isinstance(keywords, (list, tuple)):
+                raise ValueError("Graph query keywords must be a list or tuple")
+            keywords_str = ",".join(_gremlin_literal(kw) for kw in keywords)
             gremlin_query = PROPERTY_QUERY_NEIGHBOR_TPL.format(
-                prop=self._prop_to_match,
+                prop=_gremlin_literal(self._prop_to_match),
                 keywords=keywords_str,
                 edge_labels=edge_labels_str,
                 edge_limit=edge_limit_amount,

@@ -13,11 +13,19 @@
 
 """Tests for GremlinPolicy (Milestone 3)."""
 
+import csv
+from pathlib import Path
+
+import pytest
+
 from hugegraph_llm.utils.gremlin_policy import (
     GremlinDecision,
     GremlinPolicy,
     check_gremlin_read,
+    classify_gremlin_read_safety,
 )
+
+_TEXT2GREMLIN_CSV = Path(__file__).resolve().parents[2] / "hugegraph_llm" / "resources" / "demo" / "text2gremlin.csv"
 
 
 def test_safe_query_returns_allowed():
@@ -178,7 +186,6 @@ def test_incomplete_or_unexplained_lexical_structure_is_uncertain():
         "g.V().has('name', true,)",
         "g.V().has('name', [1:])",
         "g.V().dr/**/op()",
-        "g.V().where(out())",
     ]:
         decision = check_gremlin_read(query)
 
@@ -196,3 +203,56 @@ def test_interpolated_strings_are_not_treated_as_static_literals():
 
         assert decision.allowed is False, query
         assert decision.classification == "uncertain", query
+
+
+def test_bundled_text2gremlin_examples_are_all_read_only():
+    with _TEXT2GREMLIN_CSV.open(encoding="utf-8", newline="") as handle:
+        queries = [row["gremlin"] for row in csv.DictReader(handle)]
+
+    assert queries
+    rejected = [
+        (query, classify_gremlin_read_safety(query))
+        for query in queries
+        if classify_gremlin_read_safety(query) != "safe"
+    ]
+    assert rejected == []
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        'g.V().has("name", "$name")',
+        'g.V().has("name", "$a.b")',
+        'g.V().hasLabel("$System.env.HOME")',
+        'g.V().has("name", """$dynamic""")',
+    ],
+)
+def test_bare_dollar_interpolation_in_gstrings_is_uncertain(query):
+    decision = check_gremlin_read(query)
+
+    assert decision.allowed is False
+    assert decision.classification == "uncertain"
+
+
+def test_dollar_in_single_quoted_string_is_not_interpolated():
+    decision = check_gremlin_read("g.V().has('name', '$literal')")
+
+    assert decision.allowed is True
+    assert decision.classification == "safe"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "g.V().where(out())",
+        "g.V().match(__.as('a').out('knows').as('b')).select('a', 'b')",
+        "g.V().project('name', 'degree').by(values('name')).by(both().count())",
+        "g.V().has('age', lt(30)).has('name', containing('li')).fold()",
+        "g.V().order().by('age', desc).hasNext()",
+    ],
+)
+def test_read_only_shaping_steps_and_anonymous_traversals_are_safe(query):
+    decision = check_gremlin_read(query)
+
+    assert decision.allowed is True, decision.reason
+    assert decision.classification == "safe"

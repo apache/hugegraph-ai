@@ -52,6 +52,17 @@ def test_request_connection_passes_canonical_validated_url(monkeypatch):
     assert factory.call_args.kwargs["url"] == "http://127.0.0.1:8080"
 
 
+def test_run_gremlin_query_rejects_write_before_client_creation(monkeypatch):
+    monkeypatch.setattr(huge_settings, "graph_gremlin_read_only", True)
+    factory = Mock()
+    monkeypatch.setattr("hugegraph_llm.utils.hugegraph_utils.PyHugeClient", factory)
+
+    with pytest.raises(ValueError, match="non-read-only"):
+        hugegraph_utils.run_gremlin_query("g.V().drop()")
+
+    factory.assert_not_called()
+
+
 @pytest.mark.parametrize("url", ["http://:80", "http://user@127.0.0.1:8080", "http://[::1"])
 def test_request_connection_rejects_invalid_url_before_client_construction(monkeypatch, url):
     monkeypatch.setattr(huge_settings, "graph_url", "http://127.0.0.1:8080")

@@ -31,7 +31,7 @@ GremlinSafety = GremlinClassification  # Compatibility alias.
 # ========== Classifier constants ==========
 
 _DYNAMIC_MARKERS = ("${", "#{", "->")
-_ALLOWED_ARG_TOKENS = {"true", "false", "null"}
+_ALLOWED_ARG_TOKENS = {"true", "false", "null", "asc", "desc"}
 _WRITE_METHODS = {
     "addv",
     "adde",
@@ -99,8 +99,38 @@ _READ_METHODS = {
     "toset",
     "explain",
     "profile",
+    # Read-only projection, aggregation, and pattern-match steps.  The bundled
+    # text2gremlin examples use these for shaping recall results.
+    "project",
+    "fold",
+    "match",
+    "constant",
+    "hasnext",
+    "identity",
+    # Predicates are pure value filters and only appear as call arguments.
+    "containing",
+    "lt",
+    "lte",
+    "gt",
+    "gte",
+    "eq",
+    "neq",
+    "within",
+    "without",
+    "between",
+    "inside",
+    "outside",
+    "startingwith",
+    "endingwith",
+    "textcontains",
+    "textstartswith",
+    "textendswith",
+    "regex",
 }
-_ANONYMOUS_READ_METHODS = {"outv", "inv", "bothv", "otherv"}
+# Anonymous traversals may start with any read-only step, e.g.
+# ``__.out().hasLabel(...)`` inside ``where``/``match``.  All entries are
+# already constrained to ``_READ_METHODS`` by the classifier.
+_ANONYMOUS_READ_METHODS = frozenset(_READ_METHODS)
 
 
 @dataclass(frozen=True)
@@ -396,11 +426,18 @@ def _analyze_tokens(lexed: _GremlinLexResult) -> _GremlinTokenAnalysis:
             uncertain = True
             continue
 
-        if token.kind == "string" and any(marker in token.value for marker in _DYNAMIC_MARKERS):
-            # GStrings can interpolate arbitrary Groovy expressions.  Treat
-            # them as ambiguous even though their contents are not code tokens.
-            uncertain = True
-            continue
+        if token.kind == "string":
+            # GStrings can interpolate arbitrary Groovy expressions.  Besides
+            # ``${...}`` Groovy also interpolates bare ``$name``/``$a.b`` in
+            # double-quoted strings, so any dollar sign there is ambiguous.
+            # Single-quoted strings do not interpolate, but existing dynamic
+            # markers remain rejected there for compatibility.
+            if token.value.startswith('"') and "$" in token.value:
+                uncertain = True
+                continue
+            if any(marker in token.value for marker in _DYNAMIC_MARKERS):
+                uncertain = True
+                continue
 
         if token.kind == "punctuation":
             if token.value in _OPEN_TO_CLOSE:
@@ -420,6 +457,14 @@ def _analyze_tokens(lexed: _GremlinLexResult) -> _GremlinTokenAnalysis:
         following = tokens[index + 1] if index + 1 < len(tokens) else None
         is_member = previous is not None and previous.value == "."
         is_call = following is not None and following.value == "("
+
+        if lowered == "__":
+            # The anonymous traversal root is only meaningful when it starts a
+            # chain (``__.out()``).  A bare ``__`` value is not explainable.
+            if following is not None and following.value == ".":
+                continue
+            uncertain = True
+            continue
 
         if is_member:
             # A member must be a call.  This closes the old gap where a bare

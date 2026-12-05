@@ -32,6 +32,12 @@ def _make_node() -> SimpleNamespace:
         operator_list=Mock(),
     )
     node.operator_list.gremlin_generate_synthesize.return_value.run.return_value = {"result": "g.V().drop()"}
+    node._format_graph_from_vertex = lambda query_result: module.GraphQueryNode._format_graph_from_vertex(
+        node, query_result
+    )
+    node._format_graph_query_result = lambda query_paths: module.GraphQueryNode._format_graph_query_result(
+        node, query_paths
+    )
     return node
 
 

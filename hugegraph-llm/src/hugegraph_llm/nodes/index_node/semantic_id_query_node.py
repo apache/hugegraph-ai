@@ -40,7 +40,8 @@ class SemanticIdQueryNode(BaseNode):
             # pylint: disable=import-outside-toplevel
             from hugegraph_llm.utils.vector_index_utils import get_vector_index_class
 
-            graph_name = huge_settings.graph_name
+            graph_connection = getattr(self.wk_input, "graph_client_config", None)
+            graph_name = (graph_connection.get("graph") if graph_connection else None) or huge_settings.graph_name
             if not graph_name:
                 return CStatus(-1, "graph_name is required in wk_input")
 

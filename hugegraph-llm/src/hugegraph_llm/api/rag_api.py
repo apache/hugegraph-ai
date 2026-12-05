@@ -210,7 +210,7 @@ def rag_http_api(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Query must not be empty.",
                 )
-            _request_graph_connection(req)
+            graph_connection = _request_graph_connection(req)
 
             result = graph_rag_recall_func(
                 query=req.query,
@@ -224,13 +224,20 @@ def rag_http_api(
                 custom_related_information=req.custom_priority_info,
                 gremlin_prompt=req.gremlin_prompt or prompt.gremlin_generate_prompt,
                 get_vertex_only=req.get_vertex_only,
+                graph_client_config=graph_connection,
             )
 
             if req.get_vertex_only:
-                vertex_details = get_vertex_details(result["match_vids"], result)
+                vertex_context = dict(result)
+                vertex_context.update(graph_connection)
+                vertex_details = get_vertex_details(result["match_vids"], vertex_context)
                 if vertex_details:
                     result["match_vids"] = vertex_details
 
+            graph_target = {
+                "graph": graph_connection["graph"],
+                "graphspace": graph_connection["graphspace"],
+            }
             if isinstance(result, dict):
                 params = [
                     "query",
@@ -242,8 +249,8 @@ def rag_http_api(
                     "vertex_degree_list",
                 ]
                 user_result = {key: result[key] for key in params if key in result}
-                return {"graph_recall": user_result}
-            return {"graph_recall": json.dumps(result)}
+                return {"graph_recall": user_result, "graph_target": graph_target}
+            return {"graph_recall": json.dumps(result), "graph_target": graph_target}
 
         except HTTPException as e:
             raise e

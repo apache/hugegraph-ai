@@ -93,13 +93,26 @@ class GraphQueryNode(BaseNode):
         """
         Initialize the graph query operator.
         """
-        self._client: PyHugeClient = PyHugeClient(
-            url=huge_settings.graph_url,
-            graph=huge_settings.graph_name,
-            user=huge_settings.graph_user,
-            pwd=huge_settings.graph_pwd,
-            graphspace=huge_settings.graph_space,
-        )
+        graph_connection = getattr(self.wk_input, "graph_client_config", None)
+        if graph_connection:
+            # Request-scoped snapshot validated by the API layer.  Do not read
+            # huge_settings again here: a concurrent config update must not
+            # switch this recall to a different graph.
+            self._client: PyHugeClient = PyHugeClient(
+                url=graph_connection["url"],
+                graph=graph_connection["graph"],
+                user=graph_connection["user"],
+                pwd=graph_connection["pwd"],
+                graphspace=graph_connection.get("graphspace"),
+            )
+        else:
+            self._client: PyHugeClient = PyHugeClient(
+                url=huge_settings.graph_url,
+                graph=huge_settings.graph_name,
+                user=huge_settings.graph_user,
+                pwd=huge_settings.graph_pwd,
+                graphspace=huge_settings.graph_space,
+            )
         self._max_deep = self.wk_input.max_deep or 2
         self._max_items = self.wk_input.max_graph_items or huge_settings.max_graph_items
         self._prop_to_match = self.wk_input.prop_to_match

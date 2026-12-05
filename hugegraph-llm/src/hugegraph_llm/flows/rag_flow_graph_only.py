@@ -71,6 +71,7 @@ class RAGGraphOnlyFlow(BaseFlow):
         topk_per_keyword: Optional[int] = None,
         is_graph_rag_recall: bool = False,
         is_vector_only: bool = False,
+        graph_client_config: Optional[dict] = None,
         **kwargs,
     ):
         prepared_input.query = query
@@ -93,7 +94,12 @@ class RAGGraphOnlyFlow(BaseFlow):
         prepared_input.vector_dis_threshold = (
             vector_dis_threshold if vector_dis_threshold is not None else huge_settings.vector_dis_threshold
         )
-        prepared_input.schema = huge_settings.graph_name
+        prepared_input.graph_client_config = graph_client_config
+        prepared_input.schema = (
+            graph_client_config["graph"]
+            if graph_client_config and graph_client_config.get("graph")
+            else huge_settings.graph_name
+        )
 
         prepared_input.is_graph_rag_recall = is_graph_rag_recall
         prepared_input.is_vector_only = is_vector_only

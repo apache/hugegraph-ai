@@ -28,14 +28,15 @@ def _allow_ai_graph_readonly(monkeypatch):
     monkeypatch.setattr(config_module, "_CONFIG_CACHE", None)
 
 
-def _recall_ok() -> dict:
+def _recall_ok(graph: str = "hugegraph", graphspace: str | None = "DEFAULT") -> dict:
     return envelope_ok(
         {
             "graph_recall": {
                 "query": "Who works on GraphRAG?",
                 "keywords": ["GraphRAG"],
                 "match_vids": ["person:1"],
-            }
+            },
+            "graph_target": {"graph": graph, "graphspace": graphspace},
         }
     )
 
@@ -232,7 +233,8 @@ def test_graph_rag_query_rejects_oversized_recall(monkeypatch):
                 "graph_recall": {
                     "query": "query",
                     "graph_result": ["a", "b", "c"],
-                }
+                },
+                "graph_target": {"graph": "hugegraph", "graphspace": "DEFAULT"},
             }
         )
     )
@@ -254,7 +256,8 @@ def test_graph_rag_query_allows_recall_larger_than_max_graph_items(monkeypatch):
                 "graph_recall": {
                     "query": "query",
                     "graph_result": [f"path-{index}" for index in range(15)],
-                }
+                },
+                "graph_target": {"graph": "hugegraph", "graphspace": "DEFAULT"},
             }
         )
     )
@@ -274,7 +277,7 @@ def test_graph_rag_query_binds_request_to_configured_graph(monkeypatch):
     monkeypatch.setenv("HUGEGRAPH_GRAPH", "target_graph")
     monkeypatch.setenv("HUGEGRAPH_GRAPHSPACE", "target_space")
     monkeypatch.setattr(config_module, "_CONFIG_CACHE", None)
-    post = Mock(return_value=_recall_ok())
+    post = Mock(return_value=_recall_ok("target_graph", "target_space"))
     monkeypatch.setattr(graph_rag_query_module, "post", post)
 
     result = graph_rag_query_module.graph_rag_query("query")
@@ -287,6 +290,37 @@ def test_graph_rag_query_binds_request_to_configured_graph(monkeypatch):
             client_config={"graph": "target_graph", "gs": "target_space"},
         ),
     )
+
+
+def test_graph_rag_query_rejects_missing_ai_target_attestation(monkeypatch):
+    post = Mock(
+        return_value=envelope_ok(
+            {
+                "graph_recall": {
+                    "query": "query",
+                    "match_vids": ["person:1"],
+                }
+            }
+        )
+    )
+    monkeypatch.setattr(graph_rag_query_module, "post", post)
+
+    result = graph_rag_query_module.graph_rag_query("query")
+
+    assert result["ok"] is False
+    assert result["error"]["type"] == ErrorType.FLOW_EXECUTION_FAILED.value
+    assert result["error"]["details"]["reason"] == "graph_target_missing"
+
+
+def test_graph_rag_query_rejects_mismatched_ai_target(monkeypatch):
+    post = Mock(return_value=_recall_ok("other_graph", "DEFAULT"))
+    monkeypatch.setattr(graph_rag_query_module, "post", post)
+
+    result = graph_rag_query_module.graph_rag_query("query")
+
+    assert result["ok"] is False
+    assert result["error"]["type"] == ErrorType.VALIDATION_ERROR.value
+    assert result["error"]["details"]["actual"]["graph"] == "other_graph"
 
 
 def test_graph_rag_query_requires_ai_graph_readonly_assertion(monkeypatch):

@@ -152,6 +152,17 @@ def test_graph_rag_accepts_matching_client_config_without_mutating_globals(monke
 
     assert response.status_code == status.HTTP_200_OK
     callbacks["graph_rag_recall_func"].assert_called_once()
+    assert response.json()["graph_target"] == {
+        "graph": "original_graph",
+        "graphspace": "original_space",
+    }
+    assert callbacks["graph_rag_recall_func"].call_args.kwargs["graph_client_config"] == {
+        "url": "http://original:8080",
+        "graph": "original_graph",
+        "user": "original_user",
+        "pwd": "original_pwd",
+        "graphspace": "original_space",
+    }
     assert huge_settings.graph_url == "http://original:8080"
     assert huge_settings.graph_name == "original_graph"
     assert huge_settings.graph_user == "original_user"

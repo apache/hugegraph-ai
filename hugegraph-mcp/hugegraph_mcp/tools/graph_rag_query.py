@@ -124,6 +124,10 @@ def graph_rag_query(
             details={"response": data},
         )
 
+    target_error = _graph_target_error(data, cfg)
+    if target_error is not None:
+        return target_error
+
     recall = data.get("graph_recall")
     result_count = _recall_result_count(recall)
     guard_error = _gremlin_output_guard_error(
@@ -226,6 +230,41 @@ def _recall_result_count(recall: Any) -> int:
         if isinstance(value, list):
             counts.append(len(value))
     return max(counts, default=0)
+
+
+def _normalize_graph_space(value: Any) -> str:
+    if value is None:
+        return "DEFAULT"
+    value = str(value).strip()
+    return "DEFAULT" if value in {"", "DEFAULT"} else value
+
+
+def _graph_target_error(data: dict[str, Any], cfg: MCPConfig) -> dict[str, Any] | None:
+    """Require HugeGraph-AI to attest the target it actually queried."""
+
+    target = data.get("graph_target")
+    if not isinstance(target, dict):
+        return envelope_err(
+            ErrorType.FLOW_EXECUTION_FAILED,
+            "HugeGraph-AI did not attest the GraphRAG target.",
+            suggestion=(
+                "Upgrade HugeGraph-AI so /rag/graph returns graph_target, or use a "
+                "deployment that validates the graph and graphspace server-side."
+            ),
+            details={"reason": "graph_target_missing"},
+        )
+    target_graph = target.get("graph")
+    target_graphspace = target.get("graphspace")
+    if target_graph != cfg.graph or _normalize_graph_space(target_graphspace) != _normalize_graph_space(cfg.graphspace):
+        return envelope_err(
+            ErrorType.VALIDATION_ERROR,
+            "GraphRAG recall target does not match the MCP target.",
+            details={
+                "expected": {"graph": cfg.graph, "graphspace": cfg.graphspace},
+                "actual": {"graph": target_graph, "graphspace": target_graphspace},
+            },
+        )
+    return None
 
 
 def _readonly_boundary_error() -> dict[str, Any]:

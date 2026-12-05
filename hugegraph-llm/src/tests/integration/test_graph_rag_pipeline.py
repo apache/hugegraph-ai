@@ -20,6 +20,18 @@ import pytest
 pytestmark = [pytest.mark.smoke, pytest.mark.integration]
 
 
+def test_graph_only_rag_flow_preserves_zero_distance_threshold():
+    from hugegraph_llm.flows.rag_flow_graph_only import RAGGraphOnlyFlow
+
+    pipeline = RAGGraphOnlyFlow().build_flow(
+        query="Who created lop?",
+        vector_dis_threshold=0.0,
+    )
+    prepared = pipeline.getGParamWithNoEmpty("wkflow_input")
+
+    assert prepared.vector_dis_threshold == 0.0
+
+
 def test_vector_only_rag_flow_builds_production_pipeline():
     from hugegraph_llm.flows.rag_flow_vector_only import RAGVectorOnlyFlow
 

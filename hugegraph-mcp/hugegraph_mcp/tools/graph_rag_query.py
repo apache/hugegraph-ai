@@ -101,6 +101,13 @@ def graph_rag_query(
         "near_neighbor_first": near_neighbor_first,
         "custom_priority_info": custom_priority_info,
         "get_vertex_only": get_vertex_only,
+        # HugeGraph-AI validates these against its own configured target and
+        # fails closed on a mismatch, so a recall cannot silently read a
+        # different graph than the MCP target.
+        "client_config": {
+            "graph": cfg.graph,
+            "gs": cfg.graphspace,
+        },
     }
     if gremlin_prompt is not None:
         payload["gremlin_prompt"] = gremlin_prompt
@@ -123,7 +130,6 @@ def graph_rag_query(
         data,
         result_count,
         0.0,
-        max_items=bounded_max_graph_items,
         result_name="GraphRAG recall",
         source="graph_rag_query_tool",
     )

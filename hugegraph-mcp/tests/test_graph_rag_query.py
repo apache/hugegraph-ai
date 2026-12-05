@@ -52,6 +52,7 @@ def _default_payload(**overrides):
         "near_neighbor_first": False,
         "custom_priority_info": "",
         "get_vertex_only": False,
+        "client_config": {"graph": "hugegraph", "gs": "DEFAULT"},
     }
     payload.update(overrides)
     return payload
@@ -223,6 +224,8 @@ def test_graph_rag_query_caps_size_parameters_to_configured_limit(monkeypatch):
 
 
 def test_graph_rag_query_rejects_oversized_recall(monkeypatch):
+    monkeypatch.setenv("HUGEGRAPH_MCP_MAX_RESULT_ITEMS", "2")
+    monkeypatch.setattr(config_module, "_CONFIG_CACHE", None)
     post = Mock(
         return_value=envelope_ok(
             {
@@ -235,11 +238,55 @@ def test_graph_rag_query_rejects_oversized_recall(monkeypatch):
     )
     monkeypatch.setattr(graph_rag_query_module, "post", post)
 
-    result = graph_rag_query_module.graph_rag_query("query", max_graph_items=1)
+    result = graph_rag_query_module.graph_rag_query("query")
 
     assert result["ok"] is False
     assert result["error"]["type"] == ErrorType.VALIDATION_ERROR.value
     assert "max_result_items" in result["error"]["details"]["exceeded"]
+
+
+def test_graph_rag_query_allows_recall_larger_than_max_graph_items(monkeypatch):
+    # max_graph_items limits each matched vertex's neighbour query; it must not
+    # cap the aggregate recall that topk_return_results already bounds.
+    post = Mock(
+        return_value=envelope_ok(
+            {
+                "graph_recall": {
+                    "query": "query",
+                    "graph_result": [f"path-{index}" for index in range(15)],
+                }
+            }
+        )
+    )
+    monkeypatch.setattr(graph_rag_query_module, "post", post)
+
+    result = graph_rag_query_module.graph_rag_query(
+        "query",
+        max_graph_items=10,
+        topk_return_results=20,
+    )
+
+    assert result["ok"] is True
+    assert len(result["data"]["graph_recall"]["graph_result"]) == 15
+
+
+def test_graph_rag_query_binds_request_to_configured_graph(monkeypatch):
+    monkeypatch.setenv("HUGEGRAPH_GRAPH", "target_graph")
+    monkeypatch.setenv("HUGEGRAPH_GRAPHSPACE", "target_space")
+    monkeypatch.setattr(config_module, "_CONFIG_CACHE", None)
+    post = Mock(return_value=_recall_ok())
+    monkeypatch.setattr(graph_rag_query_module, "post", post)
+
+    result = graph_rag_query_module.graph_rag_query("query")
+
+    assert result["ok"] is True
+    post.assert_called_once_with(
+        "/rag/graph",
+        json=_default_payload(
+            query="query",
+            client_config={"graph": "target_graph", "gs": "target_space"},
+        ),
+    )
 
 
 def test_graph_rag_query_requires_ai_graph_readonly_assertion(monkeypatch):

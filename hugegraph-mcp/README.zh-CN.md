@@ -241,6 +241,10 @@ AI 服务访问，例如 Docker 内的 `http://server:8080`；图名与 graphspa
 目标校验将 AI 侧未设置、null、空字符串或全空白的 graphspace 视为 `GRAPH_SPACE=DEFAULT`；
 该比较不修改保存的配置，也不改变现有向量索引路径约定。
 
+GraphRAG 会在 AI 服务内执行模型生成的 Gremlin，因此只有在 AI 服务使用只读权限的 HugeGraph 账号、并设置
+`HUGEGRAPH_MCP_AI_GRAPH_READONLY=true` 后才启用。AI 服务使用可写凭据时绝不要设置该断言。GraphRAG 请求会携带
+MCP 目标的 graph 与 graphspace，AI 服务在执行 recall 前会校验并在不匹配时拒绝。
+
 刷新需要 MCP 允许写入、启用管理模式、启用 AI，并在调用时设置 `confirm=true`。当前 AI 源码还要求服务侧
 `ENABLE_LOGIN=true`、`HUGEGRAPH_LLM_ENABLE_THIN_WRITES=true`，配置强 `USER_TOKEN`，并通过 MCP 的
 `HUGEGRAPH_AI_TOKEN` 传入。上述 AI 写入门禁适用于当前实现；旧部署可能没有这些门禁，必须核对实际服务版本，

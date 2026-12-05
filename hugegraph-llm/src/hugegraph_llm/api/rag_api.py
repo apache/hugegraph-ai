@@ -44,6 +44,15 @@ _GRAPH_CONFIG_FIELD_MAP = {
 }
 
 
+def _normalize_graph_space(value):
+    """Treat an unset/default graphspace as HugeGraph's ``DEFAULT`` space."""
+
+    if value is None:
+        return "DEFAULT"
+    value = str(value).strip()
+    return "DEFAULT" if value in {"", "DEFAULT"} else value
+
+
 def _request_graph_connection(req):
     client_config = getattr(req, "client_config", None)
     values = {
@@ -66,10 +75,14 @@ def _request_graph_connection(req):
         "gs": values["graphspace"],
     }
     for request_field, configured_value in configured_targets.items():
-        if (
-            request_field in client_config.model_fields_set
-            and getattr(client_config, request_field) != configured_value
-        ):
+        if request_field not in client_config.model_fields_set:
+            continue
+        requested_value = getattr(client_config, request_field)
+        if request_field == "gs":
+            target_matches = _normalize_graph_space(requested_value) == _normalize_graph_space(configured_value)
+        else:
+            target_matches = requested_value == configured_value
+        if not target_matches:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Request {request_field} must match the configured HugeGraph target.",
@@ -187,14 +200,17 @@ def rag_http_api(
     @router.post("/rag/graph", status_code=status.HTTP_200_OK)
     def graph_rag_recall_api(req: GraphRAGRequest):
         try:
-            # client_config on /rag/graph is accepted for request compatibility
-            # but ignored here. Do not reject the field or mutate huge_settings.
+            # GraphRAG executes against the AI service's configured target.
+            # Validate request-scoped target fields so a caller cannot believe
+            # it is reading a different graph/graphspace than the one queried.
+            # Matching fields do not mutate process-global huge_settings.
             # Basic parameter validation: empty query => 400
             if not req.query or not str(req.query).strip():
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Query must not be empty.",
                 )
+            _request_graph_connection(req)
 
             result = graph_rag_recall_func(
                 query=req.query,

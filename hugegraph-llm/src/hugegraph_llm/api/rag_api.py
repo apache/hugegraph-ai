@@ -31,7 +31,7 @@ from hugegraph_llm.api.models.rag_requests import (
     RerankerConfigRequest,
 )
 from hugegraph_llm.api.models.rag_response import RAGResponse
-from hugegraph_llm.config import huge_settings, prompt
+from hugegraph_llm.config import huge_settings, prompt, runtime_config_lock
 from hugegraph_llm.utils.graph_index_utils import get_vertex_details
 from hugegraph_llm.utils.log import log
 
@@ -55,13 +55,17 @@ def _normalize_graph_space(value):
 
 def _request_graph_connection(req):
     client_config = getattr(req, "client_config", None)
-    values = {
-        "url": huge_settings.graph_url,
-        "graph": huge_settings.graph_name,
-        "user": huge_settings.graph_user,
-        "pwd": huge_settings.graph_pwd,
-        "graphspace": huge_settings.graph_space,
-    }
+    # Configuration updates hold the same lock, so this snapshot cannot mix
+    # fields from two different graph targets.  The snapshot (not the global
+    # settings) is then propagated through the recall.
+    with runtime_config_lock:
+        values = {
+            "url": huge_settings.graph_url,
+            "graph": huge_settings.graph_name,
+            "user": huge_settings.graph_user,
+            "pwd": huge_settings.graph_pwd,
+            "graphspace": huge_settings.graph_space,
+        }
     if client_config is None:
         return values
     if "url" in client_config.model_fields_set:

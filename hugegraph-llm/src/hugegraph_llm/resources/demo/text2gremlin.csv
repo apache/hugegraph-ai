@@ -46,7 +46,7 @@ query,gremlin
 腾讯的主要负责人,"g.V().has('company', 'name', '腾讯').inE('legalPerson','actualControllerPerson','serve').as('a').outV().project('label','name').by(select('a').label()).by(values('name'))"
 腾讯的实际控制人对其股权比例为多少,"g.V().has('company', 'name', '腾讯').match(__.as('a').in('actualControllerPerson').as('b'),__.as('a').inE('personInvest').as('c').outV().as('d'),where('b', eq('d')).by('name')).project('name', 'info').by(select('d').values('name')).by(select('c').valueMap())"
 腾讯都控股了哪些公司，其认缴出资额分别是多少？,"g.V().has('company', 'name', '腾讯').outE('controllingShareholderCompany').as('e').inV().as('v').project('name','info').by(select('v').values('name')).by(select('e').valueMap())"
-腾讯的马化腾还在其他哪些公司任职？,"g.V().has('company', 'name', '腾讯').as('a').in().has('person','name', '马化腾').out('serve')where(neq('a')).values('name')"
+腾讯的马化腾还在其他哪些公司任职？,"g.V().has('company', 'name', '腾讯').as('a').in().has('person','name', '马化腾').out('serve').where(neq('a')).values('name')"
 腾讯的老板信息,"g.V().has('company', 'name', '腾讯').inE().hasLabel('legalPerson','actualControllerPerson', 'actualControllerCompany').as('a').outV().as('b').project('label', 'name').by(select('a').label()).by(select('b').values('name'))"
 腾讯和美团的关系,"g.V().has('company', 'name', '腾讯').bothE().where(otherV().has('company', 'name', '美团')).label()"
 腾讯的法定代表人马化腾有几家公司,"g.V().has('company', 'name', '腾讯').in('actualControllerPerson', 'legalPerson').has('person', 'name', '马化腾').outE('legalPerson','actualControllerPerson','personInvest','serve').as('a').limit(20).inV().as('b').project('edge', 'name').by(select('a').label()).by(select('b').values('name'))"

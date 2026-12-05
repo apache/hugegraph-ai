@@ -171,6 +171,7 @@ OpenAI 类型也可连接提供兼容接口的模型服务；服务商必须支�
 | `GRAPH_USER`           | Optional[String]  | admin          | 数据库用户名             |
 | `GRAPH_PWD`            | Optional[String]  | xxx            | 数据库密码              |
 | `GRAPH_SPACE`          | Optional[String]  | -              | 图空间名称（可选）          |
+| `GRAPH_GREMLIN_READ_ONLY` | Optional[Boolean] | True | 是否拒绝执行非只读的模型/调用方生成 Gremlin |
 | `LIMIT_PROPERTY`       | Optional[String]  | "False"        | 是否限制属性（注意：这是字符串类型） |
 | `MAX_GRAPH_PATH`       | Optional[Integer] | 10             | 最大图路径长度            |
 | `MAX_GRAPH_ITEMS`      | Optional[Integer] | 30             | 最大图项目数             |
@@ -230,6 +231,7 @@ GRAPH_URL=127.0.0.1:8080
 GRAPH_NAME=hugegraph
 GRAPH_USER=admin
 GRAPH_PWD=your-password
+GRAPH_GREMLIN_READ_ONLY=true
 ```
 
 ### 2. 使用 Ollama 的配置示例

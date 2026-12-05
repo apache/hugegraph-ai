@@ -32,6 +32,7 @@ from hugegraph_mcp.guard import Capability
 from hugegraph_mcp.reconciler import reconcile_write
 from hugegraph_mcp.tools.extract_graph_data import extract_graph_data
 from hugegraph_mcp.tools.generate_gremlin import generate_gremlin
+from hugegraph_mcp.tools.graph_rag_query import graph_rag_query
 from hugegraph_mcp.tools.inspect_graph import inspect_graph
 from hugegraph_mcp.tools.inspect_schema import inspect_schema
 from hugegraph_mcp.tools.manage_graph_data import manage_graph_data
@@ -384,6 +385,45 @@ def generate_gremlin_tool(
         execute=execute,
         output_types=output_types,
         limit_policy=limit_policy,
+    )
+
+
+@_register_core_tool
+def graph_rag_query_tool(
+    query: str,
+    max_graph_items: int = 30,
+    topk_return_results: int = 20,
+    vector_dis_threshold: float = 0.9,
+    topk_per_keyword: int = 1,
+    gremlin_tmpl_num: int = 1,
+    rerank_method: str = "bleu",
+    near_neighbor_first: bool = False,
+    custom_priority_info: str = "",
+    get_vertex_only: bool = False,
+    gremlin_prompt: str | None = None,
+) -> dict:
+    """Recall graph context through HugeGraph-AI GraphRAG. Capability: READ.
+
+    Calls the HugeGraph-AI ``/rag/graph`` endpoint and returns its
+    ``graph_recall`` payload in the standard MCP envelope. Requires
+    HUGEGRAPH_MCP_ALLOW_AI=true, HUGEGRAPH_MCP_AI_GRAPH_READONLY=true (the
+    AI service must use a read-only HugeGraph principal), and a reachable
+    HugeGraph-AI service. No HugeGraph writes are performed by MCP itself.
+    """
+    return _call_public_tool(
+        "graph_rag_query_tool",
+        graph_rag_query,
+        query=query,
+        max_graph_items=max_graph_items,
+        topk_return_results=topk_return_results,
+        vector_dis_threshold=vector_dis_threshold,
+        topk_per_keyword=topk_per_keyword,
+        gremlin_tmpl_num=gremlin_tmpl_num,
+        rerank_method=rerank_method,
+        near_neighbor_first=near_neighbor_first,
+        custom_priority_info=custom_priority_info,
+        get_vertex_only=get_vertex_only,
+        gremlin_prompt=gremlin_prompt,
     )
 
 

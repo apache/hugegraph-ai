@@ -31,7 +31,7 @@ from hugegraph_llm.api.models.rag_requests import (
     RerankerConfigRequest,
 )
 from hugegraph_llm.api.models.rag_response import RAGResponse
-from hugegraph_llm.config import huge_settings, prompt
+from hugegraph_llm.config import huge_settings, prompt, runtime_config_lock
 from hugegraph_llm.utils.graph_index_utils import get_vertex_details
 from hugegraph_llm.utils.log import log
 
@@ -44,15 +44,28 @@ _GRAPH_CONFIG_FIELD_MAP = {
 }
 
 
+def _normalize_graph_space(value):
+    """Treat an unset/default graphspace as HugeGraph's ``DEFAULT`` space."""
+
+    if value is None:
+        return "DEFAULT"
+    value = str(value).strip()
+    return "DEFAULT" if value in {"", "DEFAULT"} else value
+
+
 def _request_graph_connection(req):
     client_config = getattr(req, "client_config", None)
-    values = {
-        "url": huge_settings.graph_url,
-        "graph": huge_settings.graph_name,
-        "user": huge_settings.graph_user,
-        "pwd": huge_settings.graph_pwd,
-        "graphspace": huge_settings.graph_space,
-    }
+    # Configuration updates hold the same lock, so this snapshot cannot mix
+    # fields from two different graph targets.  The snapshot (not the global
+    # settings) is then propagated through the recall.
+    with runtime_config_lock:
+        values = {
+            "url": huge_settings.graph_url,
+            "graph": huge_settings.graph_name,
+            "user": huge_settings.graph_user,
+            "pwd": huge_settings.graph_pwd,
+            "graphspace": huge_settings.graph_space,
+        }
     if client_config is None:
         return values
     if "url" in client_config.model_fields_set:
@@ -66,10 +79,14 @@ def _request_graph_connection(req):
         "gs": values["graphspace"],
     }
     for request_field, configured_value in configured_targets.items():
-        if (
-            request_field in client_config.model_fields_set
-            and getattr(client_config, request_field) != configured_value
-        ):
+        if request_field not in client_config.model_fields_set:
+            continue
+        requested_value = getattr(client_config, request_field)
+        if request_field == "gs":
+            target_matches = _normalize_graph_space(requested_value) == _normalize_graph_space(configured_value)
+        else:
+            target_matches = requested_value == configured_value
+        if not target_matches:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Request {request_field} must match the configured HugeGraph target.",
@@ -187,14 +204,17 @@ def rag_http_api(
     @router.post("/rag/graph", status_code=status.HTTP_200_OK)
     def graph_rag_recall_api(req: GraphRAGRequest):
         try:
-            # client_config on /rag/graph is accepted for request compatibility
-            # but ignored here. Do not reject the field or mutate huge_settings.
+            # GraphRAG executes against the AI service's configured target.
+            # Validate request-scoped target fields so a caller cannot believe
+            # it is reading a different graph/graphspace than the one queried.
+            # Matching fields do not mutate process-global huge_settings.
             # Basic parameter validation: empty query => 400
             if not req.query or not str(req.query).strip():
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Query must not be empty.",
                 )
+            graph_connection = _request_graph_connection(req)
 
             result = graph_rag_recall_func(
                 query=req.query,
@@ -208,13 +228,20 @@ def rag_http_api(
                 custom_related_information=req.custom_priority_info,
                 gremlin_prompt=req.gremlin_prompt or prompt.gremlin_generate_prompt,
                 get_vertex_only=req.get_vertex_only,
+                graph_client_config=graph_connection,
             )
 
             if req.get_vertex_only:
-                vertex_details = get_vertex_details(result["match_vids"], result)
+                vertex_context = dict(result)
+                vertex_context.update(graph_connection)
+                vertex_details = get_vertex_details(result["match_vids"], vertex_context)
                 if vertex_details:
                     result["match_vids"] = vertex_details
 
+            graph_target = {
+                "graph": graph_connection["graph"],
+                "graphspace": graph_connection["graphspace"],
+            }
             if isinstance(result, dict):
                 params = [
                     "query",
@@ -226,8 +253,8 @@ def rag_http_api(
                     "vertex_degree_list",
                 ]
                 user_result = {key: result[key] for key in params if key in result}
-                return {"graph_recall": user_result}
-            return {"graph_recall": json.dumps(result)}
+                return {"graph_recall": user_result, "graph_target": graph_target}
+            return {"graph_recall": json.dumps(result), "graph_target": graph_target}
 
         except HTTPException as e:
             raise e

@@ -93,13 +93,26 @@ class GraphQueryNode(BaseNode):
         """
         Initialize the graph query operator.
         """
-        self._client: PyHugeClient = PyHugeClient(
-            url=huge_settings.graph_url,
-            graph=huge_settings.graph_name,
-            user=huge_settings.graph_user,
-            pwd=huge_settings.graph_pwd,
-            graphspace=huge_settings.graph_space,
-        )
+        graph_connection = getattr(self.wk_input, "graph_client_config", None)
+        if graph_connection:
+            # Request-scoped snapshot validated by the API layer.  Do not read
+            # huge_settings again here: a concurrent config update must not
+            # switch this recall to a different graph.
+            self._client: PyHugeClient = PyHugeClient(
+                url=graph_connection["url"],
+                graph=graph_connection["graph"],
+                user=graph_connection["user"],
+                pwd=graph_connection["pwd"],
+                graphspace=graph_connection.get("graphspace"),
+            )
+        else:
+            self._client: PyHugeClient = PyHugeClient(
+                url=huge_settings.graph_url,
+                graph=huge_settings.graph_name,
+                user=huge_settings.graph_user,
+                pwd=huge_settings.graph_pwd,
+                graphspace=huge_settings.graph_space,
+            )
         self._max_deep = self.wk_input.max_deep or 2
         self._max_items = self.wk_input.max_graph_items or huge_settings.max_graph_items
         self._prop_to_match = self.wk_input.prop_to_match
@@ -437,9 +450,16 @@ class GraphQueryNode(BaseNode):
 
             # initial flag: -1 means no result, 0 means subgraph query, 1 means gremlin query
             data_json["graph_result_flag"] = -1
-            # 1. Try to perform a query based on the generated gremlin
+            # 1. Try to perform a query based on the generated gremlin.  A
+            # failure here (missing index/LLM configuration, malformed model
+            # output, etc.) must not skip the safe subgraph fallback.
             if self._num_gremlin_generate_example >= 0:
-                data_json = self._gremlin_generate_query(data_json)
+                try:
+                    data_json = self._gremlin_generate_query(data_json)
+                except Exception as e:  # pylint: disable=broad-except,broad-exception-caught
+                    log.error("GraphRAG Gremlin generation failed; using subgraph fallback: %s", e)
+                    data_json["graph_result"] = []
+                    data_json["graph_result_flag"] = -1
             # 2. Try to perform a query based on subgraph-search if the previous query failed
             if not data_json.get("graph_result"):
                 data_json = self._subgraph_query(data_json)

@@ -131,7 +131,7 @@ def test_rag_accepts_client_config_without_mutating_globals(monkeypatch):
     assert huge_settings.graph_space == "original_space"
 
 
-def test_graph_rag_accepts_client_config_without_mutating_globals(monkeypatch):
+def test_graph_rag_accepts_matching_client_config_without_mutating_globals(monkeypatch):
     monkeypatch.setattr(huge_settings, "graph_url", "http://original:8080")
     monkeypatch.setattr(huge_settings, "graph_name", "original_graph")
     monkeypatch.setattr(huge_settings, "graph_user", "original_user")
@@ -143,18 +143,82 @@ def test_graph_rag_accepts_client_config_without_mutating_globals(monkeypatch):
         json={
             "query": "find vertices",
             "client_config": {
-                "url": "http://override:8080",
+                "url": "http://original:8080/",
+                "graph": "original_graph",
+                "gs": "original_space",
             },
         },
     )
 
     assert response.status_code == status.HTTP_200_OK
     callbacks["graph_rag_recall_func"].assert_called_once()
+    assert response.json()["graph_target"] == {
+        "graph": "original_graph",
+        "graphspace": "original_space",
+    }
+    assert callbacks["graph_rag_recall_func"].call_args.kwargs["graph_client_config"] == {
+        "url": "http://original:8080",
+        "graph": "original_graph",
+        "user": "original_user",
+        "pwd": "original_pwd",
+        "graphspace": "original_space",
+    }
     assert huge_settings.graph_url == "http://original:8080"
     assert huge_settings.graph_name == "original_graph"
     assert huge_settings.graph_user == "original_user"
     assert huge_settings.graph_pwd == "original_pwd"
     assert huge_settings.graph_space == "original_space"
+
+
+@pytest.mark.parametrize(
+    "client_config, expected_field",
+    [
+        ({"url": "http://override:8080"}, "URL"),
+        ({"graph": "other_graph"}, "graph"),
+        ({"gs": "other_space"}, "gs"),
+        ({"user": "other_user"}, "user"),
+        ({"pwd": "other_pwd"}, "pwd"),
+    ],
+)
+def test_graph_rag_rejects_changed_client_config_before_recall(monkeypatch, client_config, expected_field):
+    monkeypatch.setattr(huge_settings, "graph_url", "http://original:8080")
+    monkeypatch.setattr(huge_settings, "graph_name", "original_graph")
+    monkeypatch.setattr(huge_settings, "graph_user", "original_user")
+    monkeypatch.setattr(huge_settings, "graph_pwd", "original_pwd")
+    monkeypatch.setattr(huge_settings, "graph_space", "original_space")
+    client, callbacks = _make_test_client()
+
+    response = client.post(
+        "/rag/graph",
+        json={"query": "find vertices", "client_config": client_config},
+    )
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert expected_field in response.json()["detail"]
+    callbacks["graph_rag_recall_func"].assert_not_called()
+    assert huge_settings.graph_url == "http://original:8080"
+    assert huge_settings.graph_name == "original_graph"
+    assert huge_settings.graph_user == "original_user"
+    assert huge_settings.graph_pwd == "original_pwd"
+    assert huge_settings.graph_space == "original_space"
+
+
+def test_graph_rag_treats_unset_and_default_graphspace_as_equivalent(monkeypatch):
+    monkeypatch.setattr(huge_settings, "graph_name", "original_graph")
+    monkeypatch.setattr(huge_settings, "graph_space", None)
+    client, callbacks = _make_test_client()
+
+    response = client.post(
+        "/rag/graph",
+        json={
+            "query": "find vertices",
+            "client_config": {"graph": "original_graph", "gs": "DEFAULT"},
+        },
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    callbacks["graph_rag_recall_func"].assert_called_once()
+    assert huge_settings.graph_space is None
 
 
 def test_text2gremlin_passes_configured_graph_target_without_mutating_globals(monkeypatch):

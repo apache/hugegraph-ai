@@ -81,7 +81,16 @@ class OperatorList:
         return self
 
     def example_index_query(self, num_examples):
-        self.operators.append(GremlinExampleIndexQuery(self.embedding, num_examples))
+        # Lazy import to avoid a circular dependency between operators and
+        # flows.  GremlinExampleIndexQuery expects the vector-index *class* as
+        # its first argument; passing embedding here silently disabled the
+        # default GraphRAG Text2Gremlin path.
+        # pylint: disable=import-outside-toplevel
+        from hugegraph_llm.config import index_settings
+        from hugegraph_llm.utils.vector_index_utils import get_vector_index_class
+
+        vector_index = get_vector_index_class(index_settings.cur_vector_index)
+        self.operators.append(GremlinExampleIndexQuery(vector_index, self.embedding, num_examples))
         return self
 
     def gremlin_generate_synthesize(

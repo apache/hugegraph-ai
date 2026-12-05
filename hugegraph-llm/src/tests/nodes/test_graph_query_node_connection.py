@@ -20,6 +20,20 @@ from unittest.mock import Mock
 from hugegraph_llm.nodes.hugegraph_node import graph_query_node as module
 
 
+def test_generation_failure_still_runs_subgraph_fallback():
+    node = SimpleNamespace(
+        _num_gremlin_generate_example=1,
+        init_client=lambda context: None,
+        _gremlin_generate_query=Mock(side_effect=RuntimeError("generation failed")),
+        _subgraph_query=Mock(return_value={"graph_result": ["fallback"]}),
+    )
+
+    result = module.GraphQueryNode.operator_schedule(node, {"query": "find"})
+
+    node._subgraph_query.assert_called_once()
+    assert result["graph_result"] == ["fallback"]
+
+
 def test_node_init_uses_request_scoped_graph_connection(monkeypatch):
     node = module.GraphQueryNode("connection-test")
     node.context = SimpleNamespace()

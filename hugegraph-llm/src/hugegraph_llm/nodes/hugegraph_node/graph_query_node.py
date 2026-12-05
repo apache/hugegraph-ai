@@ -450,9 +450,16 @@ class GraphQueryNode(BaseNode):
 
             # initial flag: -1 means no result, 0 means subgraph query, 1 means gremlin query
             data_json["graph_result_flag"] = -1
-            # 1. Try to perform a query based on the generated gremlin
+            # 1. Try to perform a query based on the generated gremlin.  A
+            # failure here (missing index/LLM configuration, malformed model
+            # output, etc.) must not skip the safe subgraph fallback.
             if self._num_gremlin_generate_example >= 0:
-                data_json = self._gremlin_generate_query(data_json)
+                try:
+                    data_json = self._gremlin_generate_query(data_json)
+                except Exception as e:  # pylint: disable=broad-except,broad-exception-caught
+                    log.error("GraphRAG Gremlin generation failed; using subgraph fallback: %s", e)
+                    data_json["graph_result"] = []
+                    data_json["graph_result_flag"] = -1
             # 2. Try to perform a query based on subgraph-search if the previous query failed
             if not data_json.get("graph_result"):
                 data_json = self._subgraph_query(data_json)

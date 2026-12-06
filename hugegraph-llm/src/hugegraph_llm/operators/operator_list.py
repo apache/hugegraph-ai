@@ -81,6 +81,11 @@ class OperatorList:
         return self
 
     def example_index_query(self, num_examples):
+        # No examples requested: skip index loading/building entirely.  The
+        # constructor would otherwise touch the vector store or embedding
+        # service before its own zero-example check.
+        if num_examples <= 0:
+            return self
         # Lazy import to avoid a circular dependency between operators and
         # flows.  GremlinExampleIndexQuery expects the vector-index *class* as
         # its first argument; passing embedding here silently disabled the

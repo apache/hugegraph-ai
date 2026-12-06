@@ -218,6 +218,7 @@ def test_graph_rag_treats_unset_and_default_graphspace_as_equivalent(monkeypatch
 
     assert response.status_code == status.HTTP_200_OK
     callbacks["graph_rag_recall_func"].assert_called_once()
+    assert response.json()["graph_target"]["graphspace"] is None
     assert huge_settings.graph_space is None
 
 

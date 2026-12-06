@@ -43,3 +43,16 @@ def test_example_index_query_wires_vector_index_class(monkeypatch):
     assert operator.vector_index is vector_index_instance
     vector_index_class.exist.assert_called_once_with("gremlin_examples")
     vector_index_class.from_name.assert_called_once_with(4, "gremlin_examples")
+
+
+def test_example_index_query_skips_zero_examples(monkeypatch):
+    from hugegraph_llm.utils import vector_index_utils
+
+    vector_index_class = Mock()
+    monkeypatch.setattr(vector_index_utils, "get_vector_index_class", lambda name: vector_index_class)
+
+    operator_list = OperatorList(None, Mock())
+    operator_list.example_index_query(0)
+
+    assert operator_list.operators == []
+    vector_index_class.exist.assert_not_called()

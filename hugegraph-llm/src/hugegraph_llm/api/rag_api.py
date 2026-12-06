@@ -35,14 +35,6 @@ from hugegraph_llm.config import huge_settings, prompt, runtime_config_lock
 from hugegraph_llm.utils.graph_index_utils import get_vertex_details
 from hugegraph_llm.utils.log import log
 
-_GRAPH_CONFIG_FIELD_MAP = {
-    "url": "graph_url",
-    "graph": "graph_name",
-    "user": "graph_user",
-    "pwd": "graph_pwd",
-    "gs": "graph_space",
-}
-
 
 def _normalize_graph_space(value):
     """Treat an unset/default graphspace as HugeGraph's ``DEFAULT`` space."""
@@ -104,12 +96,10 @@ def _request_graph_connection(req):
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Request {request_field} must match the configured HugeGraph credentials.",
             )
-    for request_field in _GRAPH_CONFIG_FIELD_MAP:
-        if request_field == "url":
-            continue
-        if request_field in client_config.model_fields_set:
-            connection_field = "graphspace" if request_field == "gs" else request_field
-            values[connection_field] = getattr(client_config, request_field)
+    # Keep the validated configured values (not the request spelling).  In
+    # particular, an unset graphspace must stay None: PyHugeClient treats an
+    # explicit DEFAULT as graphspace-capable and skips legacy version
+    # detection.
     return values
 
 

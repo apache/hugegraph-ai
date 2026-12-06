@@ -188,5 +188,8 @@ def test_semantic_id_query_uses_request_scoped_connection(monkeypatch):
         pwd="pwd_a",
         graphspace="space_a",
     )
-    vector_store.from_name.assert_called_once_with(4, "graph_a", "graph_vids")
-    assert query.index_dir.replace("\\", "/").endswith("graph_a/graph_vids")
+    index_key = vector_store.from_name.call_args.args[1]
+    assert index_key.startswith("graph_a_")
+    assert vector_store.from_name.call_args.args[0] == 4
+    assert vector_store.from_name.call_args.args[2] == "graph_vids"
+    assert query.index_dir.replace("\\", "/").endswith(f"{index_key}/graph_vids")

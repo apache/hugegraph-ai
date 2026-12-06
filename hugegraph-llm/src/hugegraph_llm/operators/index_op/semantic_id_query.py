@@ -16,6 +16,7 @@
 # under the License.
 
 
+import hashlib
 import os
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
@@ -52,8 +53,9 @@ class SemanticIdQuery:
             user = huge_settings.graph_user
             pwd = huge_settings.graph_pwd
             graphspace = huge_settings.graph_space
-        self.index_dir = str(os.path.join(resource_path, graph_name, "graph_vids"))
-        self.vector_index = vector_index.from_name(embedding.get_embedding_dim(), graph_name, "graph_vids")
+        index_key = self._index_key(graph_name, graphspace, url)
+        self.index_dir = str(os.path.join(resource_path, index_key, "graph_vids"))
+        self.vector_index = vector_index.from_name(embedding.get_embedding_dim(), index_key, "graph_vids")
         self.embedding = embedding
         self.by = by
         self.topk_per_query = topk_per_query
@@ -66,6 +68,23 @@ class SemanticIdQuery:
             pwd=pwd,
             graphspace=graphspace,
         )
+
+    @staticmethod
+    def _index_key(graph_name: str, graphspace: Optional[str], url: str) -> str:
+        """Keep legacy indexes for the default target, scope others by target."""
+        space = (graphspace or "").strip() or "DEFAULT"
+        server = SemanticIdQuery._normalize_server(url)
+        if space == "DEFAULT" and server == SemanticIdQuery.normalizeServer(huge_settings.graph_url):
+            return graph_name
+        target = space + "|" + server
+        return f"{graph_name}_{hashlib.md5(target.encode()).hexdigest()[:8]}"
+
+    @staticmethod
+    def _normalize_server(url: str) -> str:
+        value = (url or "").strip().lower()
+        if "://" in value:
+            value = value.split("://", 1)[1]
+        return value.split("/", 1)[0]
 
     def _exact_match_vids(self, keywords: List[str]) -> Tuple[List[str], List[str]]:
         assert keywords, "keywords can't be empty, please check the logic"

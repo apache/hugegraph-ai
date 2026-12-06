@@ -133,6 +133,7 @@ def test_graph_rag_query_rejects_invalid_query(monkeypatch, query):
         ({"get_vertex_only": 1}, "get_vertex_only"),
         ({"custom_priority_info": 123}, "custom_priority_info"),
         ({"gremlin_prompt": 123}, "gremlin_prompt"),
+        ({"gremlin_tmpl_num": 501}, "gremlin_tmpl_num"),
     ],
 )
 def test_graph_rag_query_rejects_invalid_parameters(monkeypatch, overrides, field):

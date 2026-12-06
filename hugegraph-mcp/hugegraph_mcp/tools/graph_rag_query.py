@@ -177,6 +177,11 @@ def _validate_parameters(
     # HugeGraph-AI treats gremlin_tmpl_num <= 0 as "no template".
     if isinstance(gremlin_tmpl_num, bool) or not isinstance(gremlin_tmpl_num, int):
         return _validation_error("gremlin_tmpl_num must be an integer.", "gremlin_tmpl_num")
+    if gremlin_tmpl_num > MAX_LIMIT:
+        return _validation_error(
+            f"gremlin_tmpl_num exceeds maximum {MAX_LIMIT}.",
+            "gremlin_tmpl_num",
+        )
 
     if (
         isinstance(vector_dis_threshold, bool)

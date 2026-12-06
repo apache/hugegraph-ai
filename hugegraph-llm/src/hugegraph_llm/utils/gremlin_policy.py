@@ -16,8 +16,8 @@
 The classifier is conservative: ``safe`` means a known read-only traversal,
 ``unsafe`` means a write/mutation step was detected, and ``uncertain`` means the
 query cannot be confirmed as read-only. Callers should execute only ``safe``
-queries. This mirrors the MCP classifier so both execution surfaces apply the
-same rules.
+queries. This is the HugeGraph-AI execution policy; the MCP server keeps its
+own classifier.
 """
 
 from __future__ import annotations
@@ -27,7 +27,6 @@ from dataclasses import dataclass
 from typing import Literal
 
 GremlinClassification = Literal["safe", "unsafe", "uncertain"]
-GremlinSafety = GremlinClassification  # Compatibility alias.
 
 # ========== Classifier constants ==========
 
@@ -553,7 +552,7 @@ def _analyze_tokens(lexed: _GremlinLexResult) -> _GremlinTokenAnalysis:
 # ========== Classifier implementation ==========
 
 
-def classify_gremlin_read_safety(gremlin_query: str) -> GremlinSafety:
+def classify_gremlin_read_safety(gremlin_query: str) -> GremlinClassification:
     """Classify a Gremlin query for use by the read-only execution tool.
 
     The classifier intentionally rejects ambiguous queries. It is a conservative
@@ -576,39 +575,6 @@ def classify_gremlin_read_safety(gremlin_query: str) -> GremlinSafety:
         return "uncertain"
 
     return "safe"
-
-
-def is_safe_gremlin_read(gremlin_query: str) -> bool:
-    """Return True only when the query is confidently read-only."""
-    return classify_gremlin_read_safety(gremlin_query) == "safe"
-
-
-def _extract_method_names(query_without_strings: str) -> list[str]:
-    lexed = _lex_gremlin_query(query_without_strings)
-    return list(_analyze_tokens(lexed).method_names)
-
-
-def _has_unsafe_write_steps(query_without_strings: str, lowered_methods: list[str]) -> bool:
-    del lowered_methods  # The shared lexer is the source of truth.
-    return _analyze_tokens(_lex_gremlin_query(query_without_strings)).has_write_method
-
-
-def _has_dynamic_construction_markers(original_query: str, query_without_strings: str) -> bool:
-    del query_without_strings
-    # Analyze the original source so interpolation and dynamic member markers
-    # that occur inside a quoted literal are still visible to this compatibility
-    # helper.  The public classifier uses the same source directly.
-    return _analyze_tokens(_lex_gremlin_query(original_query)).uncertain
-
-
-def _has_bare_identifier_arguments(query_without_strings: str) -> bool:
-    return _analyze_tokens(_lex_gremlin_query(query_without_strings)).uncertain
-
-
-def _strip_string_literals(query: str) -> str:
-    """Replace strings/comments with masked text using the shared scanner."""
-
-    return _lex_gremlin_query(query).normalized
 
 
 # ========== Structured decision ==========

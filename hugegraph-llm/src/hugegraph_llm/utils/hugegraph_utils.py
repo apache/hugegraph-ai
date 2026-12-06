@@ -38,8 +38,14 @@ MAX_EDGES = 200000
 BACKUP_DIR = str(os.path.join(resource_path, "backup-graph-data-4020", huge_settings.graph_name))
 
 
-def run_gremlin_query(query, fmt=True, connection=None):
-    if huge_settings.graph_gremlin_read_only:
+def run_gremlin_query(query, fmt=True, connection=None, read_only=True):
+    """Execute Gremlin, guarding non-read-only queries by default.
+
+    ``read_only=False`` is reserved for the operator console; model-generated
+    execution paths must keep the default.
+    """
+
+    if read_only and huge_settings.graph_gremlin_read_only:
         rejection_reason = gremlin_readonly_rejection_reason(query)
         if rejection_reason is not None:
             raise ValueError(f"Refusing to execute non-read-only Gremlin: {rejection_reason}")

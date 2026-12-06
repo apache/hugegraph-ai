@@ -72,16 +72,17 @@ class SemanticIdQuery:
     @staticmethod
     def _index_key(graph_name: str, graphspace: Optional[str], url: str) -> str:
         """Keep legacy indexes for the default target, scope others by target."""
-        space = (graphspace or "").strip() or "DEFAULT"
-        server = SemanticIdQuery._normalize_server(url)
-        if space == "DEFAULT" and server == SemanticIdQuery.normalizeServer(huge_settings.graph_url):
+        space = str(graphspace or "").strip() or "DEFAULT"
+        server = SemanticIdQuery._normalize_server(str(url or ""))
+        global_server = SemanticIdQuery._normalize_server(str(huge_settings.graph_url or ""))
+        if space == "DEFAULT" and server == global_server:
             return graph_name
         target = space + "|" + server
         return f"{graph_name}_{hashlib.md5(target.encode()).hexdigest()[:8]}"
 
     @staticmethod
     def _normalize_server(url: str) -> str:
-        value = (url or "").strip().lower()
+        value = str(url or "").strip().lower()
         if "://" in value:
             value = value.split("://", 1)[1]
         return value.split("/", 1)[0]

@@ -68,6 +68,7 @@ class SemanticIdQueryNode(BaseNode):
                 topk_per_keyword=topk_per_keyword,
                 topk_per_query=topk_per_query,
                 vector_dis_threshold=vector_dis_threshold,
+                graph_client_config=graph_connection,
             )
 
             return super().node_init()

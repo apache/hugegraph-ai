@@ -17,7 +17,6 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from hugegraph_llm.config import huge_settings
 from hugegraph_llm.models.embeddings.init_embedding import Embeddings
 from hugegraph_llm.models.llms.init_llm import LLMs
 from hugegraph_llm.nodes.hugegraph_node import graph_query_node as module
@@ -43,7 +42,6 @@ class _FakeLLM:
 
 
 def test_default_gremlin_generation_path_reaches_execution(monkeypatch):
-    monkeypatch.setattr(huge_settings, "graph_gremlin_read_only", True)
     embedding = Mock()
     embedding.get_embedding_dim.return_value = 4
     embedding.get_texts_embeddings.return_value = [[0.0, 0.0, 0.0, 0.0]]

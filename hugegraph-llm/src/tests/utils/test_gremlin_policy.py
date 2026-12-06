@@ -256,3 +256,23 @@ def test_read_only_shaping_steps_and_anonymous_traversals_are_safe(query):
 
     assert decision.allowed is True, decision.reason
     assert decision.classification == "safe"
+
+
+_GROOVY_APOS = chr(92) + "u0027"
+_GROOVY_STAR = chr(92) + "u002a"
+_GROOVY_A = chr(92) + "u0041"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        f"g.V().has('name','x{_GROOVY_APOS}).drop()//')",
+        f"g.V() /* {_GROOVY_STAR}/.drop()// */",
+        f"g.V().has('name','{_GROOVY_A}')",
+    ],
+)
+def test_groovy_unicode_escapes_are_uncertain(query):
+    decision = check_gremlin_read(query)
+
+    assert decision.allowed is False
+    assert decision.classification == "uncertain"

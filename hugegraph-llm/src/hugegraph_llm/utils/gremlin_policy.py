@@ -22,6 +22,7 @@ same rules.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -31,6 +32,10 @@ GremlinSafety = GremlinClassification  # Compatibility alias.
 # ========== Classifier constants ==========
 
 _DYNAMIC_MARKERS = ("${", "#{", "->")
+# Groovy expands unicode escapes before lexing, so ``'`` can close a
+# string/comment and expose a following mutation to the server while the raw
+# token scanner still sees it as literal text.
+_UNICODE_ESCAPE = re.compile(r"\\u+[0-9a-fA-F]{4}")
 _ALLOWED_ARG_TOKENS = {"true", "false", "null", "asc", "desc"}
 _WRITE_METHODS = {
     "addv",
@@ -547,6 +552,8 @@ def classify_gremlin_read_safety(gremlin_query: str) -> GremlinSafety:
     """
 
     if not isinstance(gremlin_query, str) or not gremlin_query.strip():
+        return "uncertain"
+    if _UNICODE_ESCAPE.search(gremlin_query):
         return "uncertain"
 
     lexed = _lex_gremlin_query(gremlin_query)

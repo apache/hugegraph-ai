@@ -249,6 +249,14 @@ def test_dollar_in_single_quoted_string_is_not_interpolated():
         "g.V().project('name', 'degree').by(values('name')).by(both().count())",
         "g.V().has('age', lt(30)).has('name', containing('li')).fold()",
         "g.V().order().by('age', desc).hasNext()",
+        "g.V().hasLabel('person').values('age').max()",
+        "g.V().values('age').sum()",
+        "g.V().values('age').min()",
+        "g.V().values('age').mean()",
+        "g.V().values('age').is(30)",
+        "g.V().union(__.out(), __.in())",
+        "g.V().local(__.values('name'))",
+        "g.V().values('name').next()",
     ],
 )
 def test_read_only_shaping_steps_and_anonymous_traversals_are_safe(query):

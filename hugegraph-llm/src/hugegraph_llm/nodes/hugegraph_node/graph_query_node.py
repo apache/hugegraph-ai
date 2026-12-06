@@ -380,7 +380,7 @@ class GraphQueryNode(BaseNode):
 
         # 2. Extract edge_labels from graph schema
         _, edge_labels = self._extract_labels_from_schema()
-        edge_labels_str = ",".join("'" + label + "'" for label in edge_labels)
+        edge_labels_str = ",".join(_gremlin_literal(label) for label in edge_labels)
         # TODO: enhance the limit logic later
         edge_limit_amount = len(edge_labels) * huge_settings.edge_limit_pre_label
 

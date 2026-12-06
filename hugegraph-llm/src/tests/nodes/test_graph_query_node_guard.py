@@ -103,3 +103,21 @@ def test_property_fallback_escapes_keywords_and_property(monkeypatch):
 
     assert len(executed) == 1
     assert executed[0].startswith("g.V().has('na\\'me', within('a\\'b'))")
+
+
+def test_fallback_escapes_schema_edge_labels():
+    node = _make_node()
+    node._prop_to_match = None
+    node._extract_labels_from_schema = lambda: (["person"], ["k'nows"])
+    executed = []
+
+    def exec_gremlin(*, gremlin):
+        executed.append(gremlin)
+        return {"data": []}
+
+    node._client.gremlin.return_value.exec.side_effect = exec_gremlin
+
+    module.GraphQueryNode._subgraph_query(node, {"match_vids": ["1"]})
+
+    assert executed
+    assert "bothE('k\\'nows')" in executed[1]

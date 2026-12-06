@@ -112,6 +112,15 @@ _READ_METHODS = {
     "constant",
     "hasnext",
     "identity",
+    # Common read-only aggregation, branching, and terminal steps.
+    "sum",
+    "max",
+    "min",
+    "mean",
+    "is",
+    "union",
+    "local",
+    "next",
     # Predicates are pure value filters and only appear as call arguments.
     "containing",
     "lt",

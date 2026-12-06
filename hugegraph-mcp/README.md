@@ -252,9 +252,11 @@ For the default MCP target `DEFAULT/hugegraph`, set AI `GRAPH_NAME=hugegraph`.
 
 An unset, null, empty, or whitespace-only AI graphspace is equivalent to
 `GRAPH_SPACE=DEFAULT` for target validation. This comparison does not change
-stored configuration or the existing vector-index path convention.
+stored configuration. The `graph_vids` index is scoped by graphspace and server
+so two targets cannot reuse each other's vertex ids; indexes built before this
+scoping are still read as a fallback until they are rebuilt.
 
-GraphRAG execution calls model-generated Gremlin inside the AI service, so it is disabled unless you configure the AI service with a HugeGraph principal that has read-only permissions and then set `HUGEGRAPH_MCP_AI_GRAPH_READONLY=true`. Never set this assertion when the AI service uses writable credentials. GraphRAG requests send the MCP target's graph and graphspace, and the AI service rejects a mismatch before executing the recall.
+GraphRAG execution calls model-generated Gremlin inside the AI service, so it is disabled unless you configure the AI service with a HugeGraph principal that has read-only permissions and then set `HUGEGRAPH_MCP_AI_GRAPH_READONLY=true`. Never set this assertion when the AI service uses writable credentials. GraphRAG requests send the MCP target's graph, graphspace and server URL, and the AI service rejects a mismatch before executing the recall. `localhost`, `127.0.0.1` and `::1` are treated as the same server; any other alias must be spelled identically on both sides.
 
 Refresh requires MCP writes enabled, admin mode, AI enabled, and `confirm=true`.
 For the current AI source, also set `ENABLE_LOGIN=true` and

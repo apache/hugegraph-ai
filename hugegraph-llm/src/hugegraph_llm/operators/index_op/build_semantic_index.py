@@ -24,12 +24,18 @@ from hugegraph_llm.config import huge_settings
 from hugegraph_llm.indices.vector_index.base import VectorStoreBase
 from hugegraph_llm.models.embeddings.base import BaseEmbedding
 from hugegraph_llm.operators.hugegraph_op.schema_manager import SchemaManager
+from hugegraph_llm.utils.graph_index_naming import graph_vids_index_name
 from hugegraph_llm.utils.log import log
 
 
 class BuildSemanticIndex:
     def __init__(self, embedding: BaseEmbedding, vector_index: type[VectorStoreBase]):
-        self.vid_index = vector_index.from_name(embedding.get_embedding_dim(), huge_settings.graph_name, "graph_vids")
+        self.index_name = graph_vids_index_name(
+            huge_settings.graph_name,
+            huge_settings.graph_space,
+            huge_settings.graph_url,
+        )
+        self.vid_index = vector_index.from_name(embedding.get_embedding_dim(), self.index_name, "graph_vids")
         self.embedding = embedding
         self.sm = SchemaManager(huge_settings.graph_name)
 
@@ -73,7 +79,8 @@ class BuildSemanticIndex:
             self.vid_index.add(added_embeddings, added_vids)
 
         if removed_num or added_vids:
-            self.vid_index.save_index_by_name(huge_settings.graph_name, "graph_vids")
+            self.vid_index.save_index_by_name(self.index_name, "graph_vids")
+            self._remove_legacy_index()
         else:
             log.debug("No vertex index changes to save.")
         context.update(
@@ -83,3 +90,13 @@ class BuildSemanticIndex:
             }
         )
         return context
+
+    def _remove_legacy_index(self) -> None:
+        """Remove the pre-scoping index so it cannot serve another target."""
+
+        if self.index_name == huge_settings.graph_name:
+            return
+        try:
+            self.vid_index.clean(huge_settings.graph_name, "graph_vids")
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            log.warning("Unable to remove the legacy graph_vids index: %s", exc)

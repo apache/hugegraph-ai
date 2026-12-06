@@ -22,6 +22,7 @@ from hugegraph_llm.flows.common import BaseFlow
 from hugegraph_llm.models.embeddings.init_embedding import Embeddings
 from hugegraph_llm.nodes.hugegraph_node.fetch_graph_data import FetchGraphDataNode
 from hugegraph_llm.state.ai_state import WkFlowInput, WkFlowState
+from hugegraph_llm.utils.graph_index_naming import graph_vids_index_names
 
 
 # pylint: disable=arguments-differ,keyword-arg-before-vararg
@@ -53,10 +54,27 @@ class GetGraphIndexInfoFlow(BaseFlow):
         try:
             vector_index_class = get_vector_index_class(index_settings.cur_vector_index)
             embedding = Embeddings().get_embedding()
-            vector_index = vector_index_class.from_name(
-                embedding.get_embedding_dim(), huge_settings.graph_name, "graph_vids"
+            index_names = graph_vids_index_names(
+                huge_settings.graph_name,
+                huge_settings.graph_space,
+                huge_settings.graph_url,
             )
-            graph_summary_info["vid_index"] = vector_index.get_vector_index_info()
+            vector_index = vector_index_class.from_name(
+                embedding.get_embedding_dim(), index_names[0], "graph_vids"
+            )
+            vid_index = vector_index.get_vector_index_info()
+            if (
+                len(index_names) > 1
+                and not vid_index.get("vector_info", {}).get("graph_vid_vector_num", 0)
+                and vector_index_class.exist(index_names[1], "graph_vids")
+            ):
+                legacy_index = vector_index_class.from_name(
+                    embedding.get_embedding_dim(), index_names[1], "graph_vids"
+                )
+                legacy_info = legacy_index.get_vector_index_info()
+                if legacy_info.get("vector_info", {}).get("graph_vid_vector_num", 0):
+                    vid_index = legacy_info
+            graph_summary_info["vid_index"] = vid_index
         except Exception:  # pylint: disable=broad-except
             # If vector index doesn't exist or fails to load, just return graph summary
             pass

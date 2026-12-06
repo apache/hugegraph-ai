@@ -16,7 +16,6 @@
 # under the License.
 
 
-import hashlib
 import os
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
@@ -25,6 +24,7 @@ from pyhugegraph.client import PyHugeClient
 from hugegraph_llm.config import huge_settings, resource_path
 from hugegraph_llm.indices.vector_index.base import VectorStoreBase
 from hugegraph_llm.models.embeddings.base import BaseEmbedding
+from hugegraph_llm.utils.graph_index_naming import graph_vids_index_names
 from hugegraph_llm.utils.log import log
 
 
@@ -53,9 +53,15 @@ class SemanticIdQuery:
             user = huge_settings.graph_user
             pwd = huge_settings.graph_pwd
             graphspace = huge_settings.graph_space
-        index_key = self._index_key(graph_name, graphspace, url)
-        self.index_dir = str(os.path.join(resource_path, index_key, "graph_vids"))
-        self.vector_index = vector_index.from_name(embedding.get_embedding_dim(), index_key, "graph_vids")
+        index_names = graph_vids_index_names(graph_name, graphspace, url)
+        self.index_dir = str(os.path.join(resource_path, index_names[0], "graph_vids"))
+        self._vector_index_class = vector_index
+        self._embedding_dim = embedding.get_embedding_dim()
+        self.vector_index = vector_index.from_name(self._embedding_dim, index_names[0], "graph_vids")
+        # Indexes built before target scoping used the bare graph name.  Keep
+        # reading that name while deployments rebuild the scoped index.
+        self._legacy_index_name = index_names[1] if len(index_names) > 1 else None
+        self._legacy_vector_index: Optional[VectorStoreBase] = None
         self.embedding = embedding
         self.by = by
         self.topk_per_query = topk_per_query
@@ -69,23 +75,38 @@ class SemanticIdQuery:
             graphspace=graphspace,
         )
 
-    @staticmethod
-    def _index_key(graph_name: str, graphspace: Optional[str], url: str) -> str:
-        """Keep legacy indexes for the default target, scope others by target."""
-        space = str(graphspace or "").strip() or "DEFAULT"
-        server = SemanticIdQuery._normalize_server(str(url or ""))
-        global_server = SemanticIdQuery._normalize_server(str(huge_settings.graph_url or ""))
-        if space == "DEFAULT" and server == global_server:
-            return graph_name
-        target = space + "|" + server
-        return f"{graph_name}_{hashlib.md5(target.encode()).hexdigest()[:8]}"
+    def _legacy_index(self) -> Optional[VectorStoreBase]:
+        if self._legacy_index_name is None:
+            return None
+        if self._legacy_vector_index is None:
+            if not self._vector_index_class.exist(self._legacy_index_name, "graph_vids"):
+                return None
+            log.warning(
+                "Using the legacy graph_vids index %s; rebuild the index to scope it to the configured target.",
+                self._legacy_index_name,
+            )
+            self._legacy_vector_index = self._vector_index_class.from_name(
+                self._embedding_dim, self._legacy_index_name, "graph_vids"
+            )
+        return self._legacy_vector_index
 
-    @staticmethod
-    def _normalize_server(url: str) -> str:
-        value = str(url or "").strip().lower()
-        if "://" in value:
-            value = value.split("://", 1)[1]
-        return value.split("/", 1)[0]
+    def _search(self, query_vector, top_k: int, dis_threshold=None) -> List[Any]:
+        if dis_threshold is None:
+            results = self.vector_index.search(query_vector, top_k=top_k)
+        else:
+            results = self.vector_index.search(
+                query_vector,
+                top_k=top_k,
+                dis_threshold=float(dis_threshold),
+            )
+        if results:
+            return results
+        legacy_index = self._legacy_index()
+        if legacy_index is None:
+            return []
+        if dis_threshold is None:
+            return legacy_index.search(query_vector, top_k=top_k)
+        return legacy_index.search(query_vector, top_k=top_k, dis_threshold=float(dis_threshold))
 
     def _exact_match_vids(self, keywords: List[str]) -> Tuple[List[str], List[str]]:
         assert keywords, "keywords can't be empty, please check the logic"
@@ -111,10 +132,10 @@ class SemanticIdQuery:
         fuzzy_match_result = []
         for keyword in keywords:
             keyword_vector = self.embedding.get_text_embedding(keyword)
-            results = self.vector_index.search(
+            results = self._search(
                 keyword_vector,
                 top_k=self.topk_per_keyword,
-                dis_threshold=float(self.vector_dis_threshold),
+                dis_threshold=self.vector_dis_threshold,
             )
             if results:
                 fuzzy_match_result.extend(results[: self.topk_per_keyword])
@@ -125,7 +146,7 @@ class SemanticIdQuery:
         if self.by == "query":
             query = context["query"]
             query_vector = self.embedding.get_text_embedding(query)
-            results = self.vector_index.search(query_vector, top_k=self.topk_per_query)
+            results = self._search(query_vector, top_k=self.topk_per_query)
             if results:
                 graph_query_list.update(results[: self.topk_per_query])
         else:  # by keywords

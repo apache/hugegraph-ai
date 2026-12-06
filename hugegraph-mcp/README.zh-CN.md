@@ -239,11 +239,13 @@ AI 服务访问，例如 Docker 内的 `http://server:8080`；图名与 graphspa
 修改 MCP 的 `HUGEGRAPH_URL` 不会重新配置 AI 服务；`HUGEGRAPH_AI_GRAPH_URL` 不生效，不能用于覆盖 AI 目标。
 使用 MCP 默认目标 `DEFAULT/hugegraph` 时，请设置 AI 的 `GRAPH_NAME=hugegraph`。
 目标校验将 AI 侧未设置、null、空字符串或全空白的 graphspace 视为 `GRAPH_SPACE=DEFAULT`；
-该比较不修改保存的配置，也不改变现有向量索引路径约定。
+该比较不修改保存的配置。`graph_vids` 索引按 graphspace 与服务端隔离，避免两个目标复用彼此的顶点 ID；
+此隔离前构建的索引仍会作为回退读取，直到重新构建。
 
 GraphRAG 会在 AI 服务内执行模型生成的 Gremlin，因此只有在 AI 服务使用只读权限的 HugeGraph 账号、并设置
 `HUGEGRAPH_MCP_AI_GRAPH_READONLY=true` 后才启用。AI 服务使用可写凭据时绝不要设置该断言。GraphRAG 请求会携带
-MCP 目标的 graph 与 graphspace，AI 服务在执行 recall 前会校验并在不匹配时拒绝。
+MCP 目标的 graph、graphspace 与服务端地址，AI 服务在执行 recall 前会校验并在不匹配时拒绝。
+`localhost`、`127.0.0.1` 与 `::1` 视为同一服务端；其他别名必须在两边使用完全相同的写法。
 
 刷新需要 MCP 允许写入、启用管理模式、启用 AI，并在调用时设置 `confirm=true`。当前 AI 源码还要求服务侧
 `ENABLE_LOGIN=true`、`HUGEGRAPH_LLM_ENABLE_THIN_WRITES=true`，配置强 `USER_TOKEN`，并通过 MCP 的

@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import ipaddress
 import json
 from typing import Literal
 from urllib.parse import urlsplit
@@ -61,7 +62,7 @@ def _request_graph_connection(req):
     if client_config is None:
         return values
     if "url" in client_config.model_fields_set:
-        if _normalize_graph_url(client_config.url) != _normalize_graph_url(values["url"]):
+        if not _same_graph_server(client_config.url, values["url"]):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Request graph URL must match the configured HugeGraph URL.",
@@ -119,7 +120,7 @@ def _normalize_graph_url(url: str) -> str:
         ):
             raise ValueError("not an absolute HTTP(S) URL")
         port = parsed.port
-        hostname = (parsed.hostname or "").lower()
+        hostname = _canonical_server_hostname((parsed.hostname or "").lower())
         if not hostname:
             raise ValueError("missing hostname")
     except ValueError as exc:
@@ -132,6 +133,29 @@ def _normalize_graph_url(url: str) -> str:
     if port is not None and port != default_port:
         authority += f":{port}"
     return f"{parsed.scheme.lower()}://{authority}{parsed.path.rstrip('/')}"
+
+
+def _canonical_server_hostname(hostname: str) -> str:
+    """Normalize the spelling of well-known server aliases.
+
+    MCP and the AI service frequently address the same local server as
+    ``localhost``, ``127.0.0.1`` or ``::1``.  Other DNS aliases cannot be
+    resolved safely inside the request path, so those require an identical
+    endpoint spelling on both sides.
+    """
+
+    try:
+        if ipaddress.ip_address(hostname).is_loopback:
+            return "localhost"
+    except ValueError:
+        pass
+    return hostname
+
+
+def _same_graph_server(request_url: str, configured_url: str) -> bool:
+    """Compare HugeGraph endpoints after canonicalizing their spelling."""
+
+    return _normalize_graph_url(request_url) == _normalize_graph_url(configured_url)
 
 
 # pylint: disable=too-many-statements
@@ -231,6 +255,7 @@ def rag_http_api(
             graph_target = {
                 "graph": graph_connection["graph"],
                 "graphspace": graph_connection["graphspace"],
+                "server": _normalize_graph_url(graph_connection["url"]),
             }
             if isinstance(result, dict):
                 params = [

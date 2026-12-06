@@ -155,6 +155,7 @@ def test_graph_rag_accepts_matching_client_config_without_mutating_globals(monke
     assert response.json()["graph_target"] == {
         "graph": "original_graph",
         "graphspace": "original_space",
+        "server": "http://original:8080",
     }
     assert callbacks["graph_rag_recall_func"].call_args.kwargs["graph_client_config"] == {
         "url": "http://original:8080",
@@ -201,6 +202,25 @@ def test_graph_rag_rejects_changed_client_config_before_recall(monkeypatch, clie
     assert huge_settings.graph_user == "original_user"
     assert huge_settings.graph_pwd == "original_pwd"
     assert huge_settings.graph_space == "original_space"
+
+
+def test_graph_rag_accepts_loopback_alias_for_graph_url(monkeypatch):
+    monkeypatch.setattr(huge_settings, "graph_url", "http://127.0.0.1:8080")
+    monkeypatch.setattr(huge_settings, "graph_name", "original_graph")
+    monkeypatch.setattr(huge_settings, "graph_space", None)
+    client, callbacks = _make_test_client()
+
+    response = client.post(
+        "/rag/graph",
+        json={
+            "query": "find vertices",
+            "client_config": {"url": "http://localhost:8080"},
+        },
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    callbacks["graph_rag_recall_func"].assert_called_once()
+    assert response.json()["graph_target"]["server"] == "http://localhost:8080"
 
 
 def test_graph_rag_treats_unset_and_default_graphspace_as_equivalent(monkeypatch):

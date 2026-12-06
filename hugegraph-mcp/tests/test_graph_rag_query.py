@@ -28,7 +28,11 @@ def _allow_ai_graph_readonly(monkeypatch):
     monkeypatch.setattr(config_module, "_CONFIG_CACHE", None)
 
 
-def _recall_ok(graph: str = "hugegraph", graphspace: str | None = "DEFAULT") -> dict:
+def _recall_ok(
+    graph: str = "hugegraph",
+    graphspace: str | None = "DEFAULT",
+    server: str = "http://127.0.0.1:8080",
+) -> dict:
     return envelope_ok(
         {
             "graph_recall": {
@@ -36,7 +40,7 @@ def _recall_ok(graph: str = "hugegraph", graphspace: str | None = "DEFAULT") -> 
                 "keywords": ["GraphRAG"],
                 "match_vids": ["person:1"],
             },
-            "graph_target": {"graph": graph, "graphspace": graphspace},
+            "graph_target": {"graph": graph, "graphspace": graphspace, "server": server},
         }
     )
 
@@ -53,7 +57,11 @@ def _default_payload(**overrides):
         "near_neighbor_first": False,
         "custom_priority_info": "",
         "get_vertex_only": False,
-        "client_config": {"graph": "hugegraph", "gs": "DEFAULT"},
+        "client_config": {
+            "url": "http://127.0.0.1:8080",
+            "graph": "hugegraph",
+            "gs": "DEFAULT",
+        },
     }
     payload.update(overrides)
     return payload
@@ -235,7 +243,11 @@ def test_graph_rag_query_rejects_oversized_recall(monkeypatch):
                     "query": "query",
                     "graph_result": ["a", "b", "c"],
                 },
-                "graph_target": {"graph": "hugegraph", "graphspace": "DEFAULT"},
+                "graph_target": {
+                    "graph": "hugegraph",
+                    "graphspace": "DEFAULT",
+                    "server": "http://127.0.0.1:8080",
+                },
             }
         )
     )
@@ -258,7 +270,11 @@ def test_graph_rag_query_allows_recall_larger_than_max_graph_items(monkeypatch):
                     "query": "query",
                     "graph_result": [f"path-{index}" for index in range(15)],
                 },
-                "graph_target": {"graph": "hugegraph", "graphspace": "DEFAULT"},
+                "graph_target": {
+                    "graph": "hugegraph",
+                    "graphspace": "DEFAULT",
+                    "server": "http://127.0.0.1:8080",
+                },
             }
         )
     )
@@ -288,7 +304,11 @@ def test_graph_rag_query_binds_request_to_configured_graph(monkeypatch):
         "/rag/graph",
         json=_default_payload(
             query="query",
-            client_config={"graph": "target_graph", "gs": "target_space"},
+            client_config={
+                "url": "http://127.0.0.1:8080",
+                "graph": "target_graph",
+                "gs": "target_space",
+            },
         ),
     )
 
@@ -322,6 +342,44 @@ def test_graph_rag_query_rejects_mismatched_ai_target(monkeypatch):
     assert result["ok"] is False
     assert result["error"]["type"] == ErrorType.VALIDATION_ERROR.value
     assert result["error"]["details"]["actual"]["graph"] == "other_graph"
+
+
+def test_graph_rag_query_rejects_mismatched_ai_server(monkeypatch):
+    post = Mock(return_value=_recall_ok(server="http://other-server:8080"))
+    monkeypatch.setattr(graph_rag_query_module, "post", post)
+
+    result = graph_rag_query_module.graph_rag_query("query")
+
+    assert result["ok"] is False
+    assert result["error"]["type"] == ErrorType.VALIDATION_ERROR.value
+    assert result["error"]["details"]["actual"]["server"] == "http://other-server:8080"
+
+
+def test_graph_rag_query_accepts_loopback_alias_for_ai_server(monkeypatch):
+    post = Mock(return_value=_recall_ok(server="http://localhost:8080"))
+    monkeypatch.setattr(graph_rag_query_module, "post", post)
+
+    result = graph_rag_query_module.graph_rag_query("query")
+
+    assert result["ok"] is True
+
+
+def test_graph_rag_query_rejects_missing_ai_server_attestation(monkeypatch):
+    post = Mock(
+        return_value=envelope_ok(
+            {
+                "graph_recall": {"query": "query", "match_vids": ["person:1"]},
+                "graph_target": {"graph": "hugegraph", "graphspace": "DEFAULT"},
+            }
+        )
+    )
+    monkeypatch.setattr(graph_rag_query_module, "post", post)
+
+    result = graph_rag_query_module.graph_rag_query("query")
+
+    assert result["ok"] is False
+    assert result["error"]["type"] == ErrorType.FLOW_EXECUTION_FAILED.value
+    assert result["error"]["details"]["reason"] == "graph_target_server_missing"
 
 
 def test_graph_rag_query_requires_ai_graph_readonly_assertion(monkeypatch):

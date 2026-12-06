@@ -20,8 +20,10 @@ generated-Gremlin execution path stays behind the explicit
 HUGEGRAPH_MCP_AI_GRAPH_READONLY assertion.
 """
 
+import ipaddress
 import math
 from typing import Any
+from urllib.parse import urlsplit
 
 from hugegraph_mcp.config import MCPConfig
 from hugegraph_mcp.envelope import ErrorType, envelope_err
@@ -103,8 +105,9 @@ def graph_rag_query(
         "get_vertex_only": get_vertex_only,
         # HugeGraph-AI validates these against its own configured target and
         # fails closed on a mismatch, so a recall cannot silently read a
-        # different graph than the MCP target.
+        # different graph, graphspace or server than the MCP target.
         "client_config": {
+            "url": cfg.url,
             "graph": cfg.graph,
             "gs": cfg.graphspace,
         },
@@ -244,6 +247,36 @@ def _normalize_graph_space(value: Any) -> str:
     return "DEFAULT" if value in {"", "DEFAULT"} else value
 
 
+def _normalize_graph_url(url: Any) -> str:
+    raw_url = str(url).strip()
+    if "://" not in raw_url:
+        raw_url = f"http://{raw_url}"
+    parsed = urlsplit(raw_url)
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("not an absolute HTTP(S) URL")
+    port = parsed.port
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        raise ValueError("missing hostname")
+    try:
+        if ipaddress.ip_address(hostname).is_loopback:
+            hostname = "localhost"
+    except ValueError:
+        pass
+    authority = f"[{hostname}]" if ":" in hostname else hostname
+    default_port = 80 if parsed.scheme.lower() == "http" else 443
+    if port is not None and port != default_port:
+        authority += f":{port}"
+    return f"{parsed.scheme.lower()}://{authority}{parsed.path.rstrip('/')}"
+
+
 def _graph_target_error(data: dict[str, Any], cfg: MCPConfig) -> dict[str, Any] | None:
     """Require HugeGraph-AI to attest the target it actually queried."""
 
@@ -260,6 +293,7 @@ def _graph_target_error(data: dict[str, Any], cfg: MCPConfig) -> dict[str, Any] 
         )
     target_graph = target.get("graph")
     target_graphspace = target.get("graphspace")
+    target_server = target.get("server")
     if target_graph != cfg.graph or _normalize_graph_space(target_graphspace) != _normalize_graph_space(cfg.graphspace):
         return envelope_err(
             ErrorType.VALIDATION_ERROR,
@@ -267,6 +301,29 @@ def _graph_target_error(data: dict[str, Any], cfg: MCPConfig) -> dict[str, Any] 
             details={
                 "expected": {"graph": cfg.graph, "graphspace": cfg.graphspace},
                 "actual": {"graph": target_graph, "graphspace": target_graphspace},
+            },
+        )
+    if not isinstance(target_server, str) or not target_server.strip():
+        return envelope_err(
+            ErrorType.FLOW_EXECUTION_FAILED,
+            "HugeGraph-AI did not attest the GraphRAG server.",
+            suggestion=(
+                "Upgrade HugeGraph-AI so /rag/graph returns the queried server in "
+                "graph_target, or use a deployment that validates all target fields server-side."
+            ),
+            details={"reason": "graph_target_server_missing"},
+        )
+    try:
+        server_matches = _normalize_graph_url(target_server) == _normalize_graph_url(cfg.url)
+    except ValueError:
+        server_matches = False
+    if not server_matches:
+        return envelope_err(
+            ErrorType.VALIDATION_ERROR,
+            "GraphRAG recall server does not match the MCP target.",
+            details={
+                "expected": {"server": cfg.url},
+                "actual": {"server": target_server},
             },
         )
     return None

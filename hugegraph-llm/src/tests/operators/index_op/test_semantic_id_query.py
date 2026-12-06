@@ -36,6 +36,10 @@ class MockVectorStore:
     def from_name(cls, dim, graph_name, index_name):
         return cls()
 
+    @classmethod
+    def exist(cls, *name):
+        return False
+
 
 class MockPyHugeClient:
     """Mock PyHugeClient for testing"""
@@ -193,3 +197,39 @@ def test_semantic_id_query_uses_request_scoped_connection(monkeypatch):
     assert vector_store.from_name.call_args.args[0] == 4
     assert vector_store.from_name.call_args.args[2] == "graph_vids"
     assert query.index_dir.replace("\\", "/").endswith(f"{index_key}/graph_vids")
+
+
+def test_semantic_id_query_falls_back_to_legacy_index(monkeypatch):
+    from hugegraph_llm.operators.index_op import semantic_id_query as module
+
+    monkeypatch.setattr(module, "PyHugeClient", Mock())
+    scoped_index = Mock()
+    scoped_index.search.return_value = []
+    legacy_index = Mock()
+    legacy_index.search.return_value = ["1:legacy"]
+    vector_store = Mock()
+    vector_store.exist.return_value = True
+    vector_store.from_name.side_effect = [scoped_index, legacy_index]
+    embedding = Mock()
+    embedding.get_embedding_dim.return_value = 4
+    embedding.get_text_embedding.return_value = [1.0, 0.0, 0.0, 0.0]
+    connection = {
+        "url": "http://snapshot:8080",
+        "graph": "graph_a",
+        "user": "user_a",
+        "pwd": "pwd_a",
+        "graphspace": "space_a",
+    }
+
+    query = module.SemanticIdQuery(
+        embedding,
+        vector_store,
+        by="keywords",
+        graph_client_config=connection,
+    )
+    query._exact_match_vids = Mock(return_value=([], ["keyword"]))
+
+    result = query.run({"keywords": ["keyword"]})
+
+    assert result["match_vids"] == ["1:legacy"]
+    vector_store.exist.assert_called_once_with("graph_a", "graph_vids")

@@ -18,6 +18,7 @@
 # pylint: disable=protected-access
 
 import asyncio
+import glob
 import os
 import shutil
 import tempfile
@@ -29,6 +30,7 @@ from hugegraph_llm.indices.vector_index.base import VectorStoreBase
 from hugegraph_llm.indices.vector_index.faiss_vector_store import FaissVectorIndex
 from hugegraph_llm.models.embeddings.base import BaseEmbedding
 from hugegraph_llm.operators.index_op.build_semantic_index import BuildSemanticIndex
+from hugegraph_llm.utils.graph_index_naming import graph_vids_index_name
 
 
 class TestBuildSemanticIndex(unittest.TestCase):
@@ -45,6 +47,8 @@ class TestBuildSemanticIndex(unittest.TestCase):
         self.patcher1 = patch("hugegraph_llm.operators.index_op.build_semantic_index.huge_settings")
         self.mock_settings = self.patcher1.start()
         self.mock_settings.graph_name = "test_graph"
+        self.mock_settings.graph_space = None
+        self.mock_settings.graph_url = "http://127.0.0.1:8080"
 
         # Mock VectorStoreBase and its subclass
         self.mock_vector_store = MagicMock(spec=VectorStoreBase)
@@ -67,9 +71,11 @@ class TestBuildSemanticIndex(unittest.TestCase):
         }
 
     def tearDown(self):
-        # Remove the temporary directory
+        # Remove the temporary directory and target-scoped siblings
         if os.path.exists(self.temp_dir):
             shutil.rmtree(self.temp_dir)
+        for scoped_dir in glob.glob(f"{self.temp_dir}_*"):
+            shutil.rmtree(scoped_dir, ignore_errors=True)
 
         # Stop the patchers
         self.patcher1.stop()
@@ -83,8 +89,9 @@ class TestBuildSemanticIndex(unittest.TestCase):
         self.assertEqual(builder.embedding, self.mock_embedding)
         self.assertEqual(builder.vid_index, self.mock_vector_store)
 
-        # Verify from_name was called with correct parameters
-        self.mock_vector_store_class.from_name.assert_called_once_with(384, "test_graph", "graph_vids")
+        # Verify from_name was called with the target-scoped index name
+        self.assertEqual(builder.index_name, graph_vids_index_name("test_graph", None, "http://127.0.0.1:8080"))
+        self.mock_vector_store_class.from_name.assert_called_once_with(384, builder.index_name, "graph_vids")
 
     def test_extract_names(self):
         # Create a builder
@@ -156,7 +163,7 @@ class TestBuildSemanticIndex(unittest.TestCase):
 
                 self.assertEqual(result["added_vid_vector_num"], len(vertices))
                 self.assertEqual(progress.update.call_count, 2)
-                loaded_index = FaissVectorIndex.from_name(1, self.mock_settings.graph_name, "graph_vids")
+                loaded_index = FaissVectorIndex.from_name(1, builder.index_name, "graph_vids")
                 for i in (0, 500, 1000):
                     self.assertEqual(loaded_index.search([float(i)], top_k=1), [f"person:vid{i}"])
 
@@ -187,7 +194,7 @@ class TestBuildSemanticIndex(unittest.TestCase):
 
             # Verify that add and save_index_by_name were called
             self.mock_vector_store.add.assert_called_once()
-            self.mock_vector_store.save_index_by_name.assert_called_once_with("test_graph", "graph_vids")
+            self.mock_vector_store.save_index_by_name.assert_called_once_with(builder.index_name, "graph_vids")
 
     def test_run_without_primary_key_strategy(self):
         # Change schema to non-PRIMARY_KEY strategy
@@ -267,9 +274,10 @@ class TestBuildSemanticIndex(unittest.TestCase):
     def test_run_persists_faiss_removals_without_additions(self):
         self.mock_settings.graph_name = self.temp_dir
         self.mock_embedding.get_embedding_dim.return_value = 2
+        index_name = graph_vids_index_name(self.temp_dir, None, "http://127.0.0.1:8080")
         index = FaissVectorIndex(2)
         index.add([[1.0, 0.0], [0.0, 1.0]], ["1:keep", "1:remove"])
-        index.save_index_by_name(self.temp_dir, "graph_vids")
+        index.save_index_by_name(index_name, "graph_vids")
 
         builder = BuildSemanticIndex(self.mock_embedding, FaissVectorIndex)
         result = builder.run({"vertices": ["1:keep"]})
@@ -277,7 +285,7 @@ class TestBuildSemanticIndex(unittest.TestCase):
         self.assertEqual(result["removed_vid_vector_num"], 1)
         self.assertEqual(result["added_vid_vector_num"], 0)
         self.mock_embedding.get_texts_embeddings.assert_not_called()
-        reloaded = FaissVectorIndex.from_name(2, self.temp_dir, "graph_vids")
+        reloaded = FaissVectorIndex.from_name(2, index_name, "graph_vids")
         self.assertEqual(reloaded.get_all_properties(), ["1:keep"])
         self.assertEqual(reloaded.search([0.0, 1.0], top_k=1), [])
 

@@ -184,6 +184,7 @@ class MilvusVectorIndex(VectorStoreBase):
             self.collection.release()
 
     def get_all_properties(self) -> list[str]:
+        """Return stored properties, omitting empty strings (`property != ""`)."""
         if self.collection.num_entities == 0:
             return []
 

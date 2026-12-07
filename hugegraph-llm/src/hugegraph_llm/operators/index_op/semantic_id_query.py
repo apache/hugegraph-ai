@@ -17,6 +17,7 @@
 
 
 import os
+import re
 from typing import Any, Dict, Iterable, List, Literal, Tuple
 
 from pyhugegraph.client import PyHugeClient
@@ -64,10 +65,11 @@ class SemanticIdQuery:
         so a LongId `123` comes back as `"123"` and `g.V(['123'])` would look for a
         StringId that never matches. Faiss and Qdrant keep the original type, where a
         digit-only `CUSTOMIZE_STRING` vid `"1001"` would be wrongly turned into `1001`.
-        Even on Milvus, only canonical integer text is decoded: `"007"` and
-        `"+8613800138000"` are valid StringId values that must stay strings.
+        Even on Milvus, only canonical integer text is decoded: `"007"`,
+        `"+8613800138000"` and `"--5"` are valid StringId values that must stay
+        strings. A full regex avoids `lstrip("-")` accepting repeated signs.
         """
-        if isinstance(vid, str) and vid.isascii() and vid.lstrip("-").isdigit():
+        if isinstance(vid, str) and re.fullmatch(r"-?[0-9]+", vid):
             decoded = int(vid)
             return decoded if str(decoded) == vid else vid
         return vid

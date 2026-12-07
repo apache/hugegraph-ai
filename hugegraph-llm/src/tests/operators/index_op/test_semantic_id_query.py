@@ -134,22 +134,29 @@ class TestSemanticIdQuery(unittest.TestCase):
         mock_settings.vector_dis_threshold = 1.5
 
         with patch("os.path.join", return_value=self.test_dir):
-            query = SemanticIdQuery(self.embedding, MockMilvusVectorStore, by="query", topk_per_query=4)
+            query = SemanticIdQuery(self.embedding, MockMilvusVectorStore, by="query", topk_per_query=5)
 
-            # what Milvus returns for `add([123, "007", "+8613800138000", "1:alice"])`
-            query.vector_index.search.return_value = ["123", "007", "+8613800138000", "1:alice"]
+            # what Milvus returns for `add([123, "007", "+8613800138000", "--5", "1:alice"])`
+            query.vector_index.search.return_value = [
+                "123",
+                "007",
+                "+8613800138000",
+                "--5",
+                "1:alice",
+            ]
 
             result_context = query.run({"query": "who is alice?"})
 
         # match_vids is a set: assert membership, not order
         vids = result_context["match_vids"]
-        self.assertEqual(len(vids), 4)
+        self.assertEqual(len(vids), 5)
         self.assertIn(123, vids)
         self.assertIn("1:alice", vids)
         self.assertNotIn("123", vids)  # the text form would be searched as a StringId
         # Non-canonical integer text is a valid CUSTOMIZE_STRING vid on Milvus too
         self.assertIn("007", vids)
         self.assertIn("+8613800138000", vids)
+        self.assertIn("--5", vids)  # lstrip("-") would have called int("--5") and raised
         self.assertNotIn(7, vids)
         self.assertNotIn(8613800138000, vids)
 

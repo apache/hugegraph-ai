@@ -16,11 +16,11 @@
 # under the License.
 
 
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 from openai import AsyncOpenAI, OpenAI
 
-from hugegraph_llm.models.embeddings.base import BaseEmbedding
+from hugegraph_llm.models.embeddings.base import BaseEmbedding, EmbeddingCancelled
 
 
 class OpenAIEmbedding(BaseEmbedding):
@@ -47,7 +47,12 @@ class OpenAIEmbedding(BaseEmbedding):
         response = self.client.embeddings.create(input=text, model=self.model)
         return response.data[0].embedding
 
-    def get_texts_embeddings(self, texts: List[str], batch_size: int = 10) -> List[List[float]]:
+    def get_texts_embeddings(
+        self,
+        texts: List[str],
+        batch_size: int = 10,
+        should_stop: Optional[Callable[[], bool]] = None,
+    ) -> List[List[float]]:
         """Get embeddings for multiple texts with automatic batch splitting.
 
         This method efficiently processes multiple texts by splitting them into
@@ -59,6 +64,10 @@ class OpenAIEmbedding(BaseEmbedding):
             A list of text strings to be embedded.
         batch_size : int, optional
             Maximum number of texts to process in a single API call (default: 10).
+        should_stop : Callable[[], bool], optional
+            Polled before each API call; raising `EmbeddingCancelled` here is what
+            stops a large batch from issuing up to 50 requests after a sibling batch
+            in the same parallel fetch has already failed.
 
         Returns
         -------
@@ -68,6 +77,8 @@ class OpenAIEmbedding(BaseEmbedding):
         """
         all_embeddings = []
         for i in range(0, len(texts), batch_size):
+            if should_stop is not None and should_stop():
+                raise EmbeddingCancelled(f"openai embedding cancelled after {i} of {len(texts)} texts")
             batch = texts[i : i + batch_size]
             response = self.client.embeddings.create(input=batch, model=self.model)
             all_embeddings.extend([data.embedding for data in response.data])

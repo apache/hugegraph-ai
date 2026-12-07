@@ -22,7 +22,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from hugegraph_llm.models.embeddings.base import SimilarityMode
+from hugegraph_llm.models.embeddings.base import EmbeddingCancelled, SimilarityMode
 from hugegraph_llm.models.embeddings.ollama import OllamaEmbedding
 
 
@@ -79,6 +79,26 @@ class TestOllamaEmbedding(unittest.TestCase):
         import asyncio
 
         asyncio.run(run_async_test())
+
+    @pytest.mark.contract
+    def test_get_texts_embeddings_stops_after_first_request(self):
+        """The should_stop hook must be honored by the real provider implementation."""
+        ollama_embedding = OllamaEmbedding(model="test-model")
+        client = MagicMock()
+        stopped = False
+
+        def embed(*args, **kwargs):
+            nonlocal stopped
+            stopped = True
+            return {"embeddings": [[1.0]]}
+
+        client.embed.side_effect = embed
+        ollama_embedding.client = client
+
+        with self.assertRaises(EmbeddingCancelled):
+            ollama_embedding.get_texts_embeddings(["a", "b"], batch_size=1, should_stop=lambda: stopped)
+
+        self.assertEqual(client.embed.call_count, 1)
 
     @pytest.mark.contract
     def test_get_texts_embeddings_requires_embeddings_key(self):

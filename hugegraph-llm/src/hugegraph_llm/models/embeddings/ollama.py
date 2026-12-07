@@ -16,11 +16,11 @@
 # under the License.
 
 
-from typing import List
+from typing import Callable, List, Optional
 
 import ollama
 
-from .base import BaseEmbedding
+from .base import BaseEmbedding, EmbeddingCancelled
 
 
 class OllamaEmbedding(BaseEmbedding):
@@ -46,7 +46,12 @@ class OllamaEmbedding(BaseEmbedding):
         """Comment"""
         return list(self.client.embed(model=self.model, input=[text])["embeddings"][0])
 
-    def get_texts_embeddings(self, texts: List[str], batch_size: int = 32) -> List[List[float]]:
+    def get_texts_embeddings(
+        self,
+        texts: List[str],
+        batch_size: int = 32,
+        should_stop: Optional[Callable[[], bool]] = None,
+    ) -> List[List[float]]:
         """Get embeddings for multiple texts with automatic batch splitting.
 
         This method efficiently processes multiple texts by splitting them into
@@ -58,6 +63,8 @@ class OllamaEmbedding(BaseEmbedding):
             A list of text strings to be embedded.
         batch_size : int, optional
             Maximum number of texts to process in a single API call (default: 32).
+        should_stop : Callable[[], bool], optional
+            Polled before each API call; see `BaseEmbedding.get_texts_embeddings`.
 
         Returns
         -------
@@ -74,6 +81,8 @@ class OllamaEmbedding(BaseEmbedding):
 
         all_embeddings = []
         for i in range(0, len(texts), batch_size):
+            if should_stop is not None and should_stop():
+                raise EmbeddingCancelled(f"ollama embedding cancelled after {i} of {len(texts)} texts")
             batch = texts[i : i + batch_size]
             response = self.client.embed(model=self.model, input=batch)
             all_embeddings.extend(self._get_embeddings_from_response(response))

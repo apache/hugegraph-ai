@@ -55,7 +55,10 @@ class VectorStoreBase(ABC):
 
         Returns:
             List[Any]: The values passed to add() in their stored form; see
-            add() for the per-backend differences.
+            add() for the per-backend differences. This is the set of stored
+            values the backend can enumerate, not necessarily every value ever
+            passed to add(): `MilvusVectorIndex` queries with `property != ""`
+            and therefore omits empty-string properties.
         """
 
     @abstractmethod

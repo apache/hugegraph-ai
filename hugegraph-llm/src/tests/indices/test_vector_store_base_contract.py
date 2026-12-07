@@ -40,6 +40,13 @@ def test_get_all_properties_returns_stored_property_values():
     assert get_type_hints(VectorStoreBase.get_all_properties)["return"] == list[Any]
 
 
+def test_get_all_properties_documents_milvus_empty_string_omission():
+    """Not every add() value is enumerable: Milvus filters out empty strings."""
+    doc = VectorStoreBase.get_all_properties.__doc__ or ""
+    assert "MilvusVectorIndex" in doc
+    assert "empty-string" in doc
+
+
 def test_clean_returns_none():
     """Every backend's clean() deletes and returns nothing; the base said bool."""
     assert get_type_hints(VectorStoreBase.clean)["return"] in (None, type(None))

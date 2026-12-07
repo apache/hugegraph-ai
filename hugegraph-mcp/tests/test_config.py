@@ -61,6 +61,7 @@ def test_basic_config_parsing(monkeypatch):
     monkeypatch.setenv("HUGEGRAPH_AI_URL", "http://ai.example:18001")
     monkeypatch.setenv("HUGEGRAPH_AI_TOKEN", "ai-token")
     monkeypatch.setenv("HUGEGRAPH_AI_GRAPH_URL", "http://graph-internal:8080")
+    monkeypatch.setenv("HUGEGRAPH_MCP_AI_GRAPH_URL", "http://server:8080")
     monkeypatch.setenv("HUGEGRAPH_MCP_ALLOW_AI", "yes")
     monkeypatch.setenv("HUGEGRAPH_MCP_AI_GRAPH_READONLY", "true")
     monkeypatch.setenv("HUGEGRAPH_MCP_ADMIN_MODE", "true")
@@ -82,6 +83,7 @@ def test_basic_config_parsing(monkeypatch):
     assert cfg.ai_url == "http://ai.example:18001"
     assert cfg.ai_token == "ai-token"
     assert cfg.ai_graph_url == "http://graph-internal:8080"
+    assert cfg.ai_graph_expected_url == "http://server:8080"
     assert cfg.allow_ai is True
     assert cfg.ai_graph_readonly is True
     assert cfg.admin_mode is True

@@ -313,6 +313,41 @@ def test_graph_rag_query_binds_request_to_configured_graph(monkeypatch):
     )
 
 
+def test_graph_rag_query_uses_expected_ai_server_alias(monkeypatch):
+    monkeypatch.setenv("HUGEGRAPH_MCP_AI_GRAPH_URL", "http://server:8080")
+    monkeypatch.setattr(config_module, "_CONFIG_CACHE", None)
+    post = Mock(return_value=_recall_ok(server="http://server:8080"))
+    monkeypatch.setattr(graph_rag_query_module, "post", post)
+
+    result = graph_rag_query_module.graph_rag_query("query")
+
+    assert result["ok"] is True
+    post.assert_called_once_with(
+        "/rag/graph",
+        json=_default_payload(
+            query="query",
+            client_config={
+                "url": "http://server:8080",
+                "graph": "hugegraph",
+                "gs": "DEFAULT",
+            },
+        ),
+    )
+
+
+def test_graph_rag_query_rejects_server_outside_expected_ai_alias(monkeypatch):
+    monkeypatch.setenv("HUGEGRAPH_MCP_AI_GRAPH_URL", "http://server:8080")
+    monkeypatch.setattr(config_module, "_CONFIG_CACHE", None)
+    post = Mock(return_value=_recall_ok(server="http://other-server:8080"))
+    monkeypatch.setattr(graph_rag_query_module, "post", post)
+
+    result = graph_rag_query_module.graph_rag_query("query")
+
+    assert result["ok"] is False
+    assert result["error"]["type"] == ErrorType.VALIDATION_ERROR.value
+    assert result["error"]["details"]["expected"]["server"] == "http://server:8080"
+
+
 def test_graph_rag_query_rejects_missing_ai_target_attestation(monkeypatch):
     post = Mock(
         return_value=envelope_ok(

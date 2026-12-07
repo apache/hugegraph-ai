@@ -37,6 +37,7 @@ CONFIG_ENV_NAMES = (
     "HUGEGRAPH_AI_URL",
     "HUGEGRAPH_AI_TOKEN",
     "HUGEGRAPH_AI_GRAPH_URL",
+    "HUGEGRAPH_MCP_AI_GRAPH_URL",
     "HUGEGRAPH_MCP_ALLOW_AI",
     "HUGEGRAPH_MCP_AI_GRAPH_READONLY",
     "HUGEGRAPH_MCP_ADMIN_MODE",
@@ -89,6 +90,7 @@ class MCPConfig:
     ai_url: str = "http://127.0.0.1:8001"
     ai_token: str | None = None
     ai_graph_url: str | None = None
+    ai_graph_expected_url: str | None = None
     allow_ai: bool = False
     ai_graph_readonly: bool = False
     admin_mode: bool = False
@@ -175,6 +177,7 @@ class MCPConfig:
             ai_url=env.get("HUGEGRAPH_AI_URL", "http://127.0.0.1:8001"),
             ai_token=_optional_non_empty(env.get("HUGEGRAPH_AI_TOKEN")),
             ai_graph_url=_optional_non_empty(env.get("HUGEGRAPH_AI_GRAPH_URL")),
+            ai_graph_expected_url=_optional_non_empty(env.get("HUGEGRAPH_MCP_AI_GRAPH_URL")),
             allow_ai=allow_ai,
             ai_graph_readonly=ai_graph_readonly,
             admin_mode=admin_mode,

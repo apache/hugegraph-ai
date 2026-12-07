@@ -59,18 +59,14 @@ class GetGraphIndexInfoFlow(BaseFlow):
                 huge_settings.graph_space,
                 huge_settings.graph_url,
             )
-            vector_index = vector_index_class.from_name(
-                embedding.get_embedding_dim(), index_names[0], "graph_vids"
-            )
+            vector_index = vector_index_class.from_name(embedding.get_embedding_dim(), index_names[0], "graph_vids")
             vid_index = vector_index.get_vector_index_info()
             if (
                 len(index_names) > 1
                 and not vid_index.get("vector_info", {}).get("graph_vid_vector_num", 0)
                 and vector_index_class.exist(index_names[1], "graph_vids")
             ):
-                legacy_index = vector_index_class.from_name(
-                    embedding.get_embedding_dim(), index_names[1], "graph_vids"
-                )
+                legacy_index = vector_index_class.from_name(embedding.get_embedding_dim(), index_names[1], "graph_vids")
                 legacy_info = legacy_index.get_vector_index_info()
                 if legacy_info.get("vector_info", {}).get("graph_vid_vector_num", 0):
                     vid_index = legacy_info

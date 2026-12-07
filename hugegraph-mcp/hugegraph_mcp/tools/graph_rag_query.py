@@ -91,6 +91,10 @@ def graph_rag_query(
         cfg,
     )
     warnings = [warning for warning in (max_graph_warning, topk_warning, keyword_warning) if warning]
+    # When MCP and HugeGraph-AI reach the same server under different names
+    # (for example a Docker service name), this is the AI-side spelling that
+    # both the request assertion and the response attestation must match.
+    expected_ai_server = cfg.ai_graph_expected_url or cfg.url
 
     payload: dict[str, Any] = {
         "query": query,
@@ -107,7 +111,7 @@ def graph_rag_query(
         # fails closed on a mismatch, so a recall cannot silently read a
         # different graph, graphspace or server than the MCP target.
         "client_config": {
-            "url": cfg.url,
+            "url": expected_ai_server,
             "graph": cfg.graph,
             "gs": cfg.graphspace,
         },
@@ -313,16 +317,17 @@ def _graph_target_error(data: dict[str, Any], cfg: MCPConfig) -> dict[str, Any] 
             ),
             details={"reason": "graph_target_server_missing"},
         )
+    expected_ai_server = cfg.ai_graph_expected_url or cfg.url
     try:
-        server_matches = _normalize_graph_url(target_server) == _normalize_graph_url(cfg.url)
+        server_matches = _normalize_graph_url(target_server) == _normalize_graph_url(expected_ai_server)
     except ValueError:
         server_matches = False
     if not server_matches:
         return envelope_err(
             ErrorType.VALIDATION_ERROR,
-            "GraphRAG recall server does not match the MCP target.",
+            "GraphRAG recall server does not match the expected HugeGraph-AI target.",
             details={
-                "expected": {"server": cfg.url},
+                "expected": {"server": expected_ai_server},
                 "actual": {"server": target_server},
             },
         )

@@ -223,6 +223,7 @@ Structured reads remain available. `generate_gremlin_tool(execute=false)` additi
 | `HUGEGRAPH_AI_URL` | `http://127.0.0.1:8001` | HugeGraph-AI URL |
 | `HUGEGRAPH_AI_TOKEN` | unset | Optional HugeGraph-AI bearer token |
 | `HUGEGRAPH_AI_GRAPH_URL` | unset | Deprecated, ignored; configure `GRAPH_URL` on the AI service instead |
+| `HUGEGRAPH_MCP_AI_GRAPH_URL` | `HUGEGRAPH_URL` | Expected `GRAPH_URL` of the AI service; used to verify the GraphRAG server when MCP and AI use different hostnames |
 | `HUGEGRAPH_CONNECT_TIMEOUT_SECONDS` | `0.5` | HugeGraph connection timeout; range `0.001..86400` |
 | `HUGEGRAPH_READ_TIMEOUT_SECONDS` | `15` | Structured HugeGraph read timeout; range `0.001..86400` |
 | `HUGEGRAPH_WRITE_TIMEOUT_SECONDS` | `15` | HugeGraph data and schema write timeout; range `0.001..86400` |
@@ -256,7 +257,7 @@ stored configuration. The `graph_vids` index is scoped by graphspace and server
 so two targets cannot reuse each other's vertex ids; indexes built before this
 scoping are still read as a fallback until they are rebuilt.
 
-GraphRAG execution calls model-generated Gremlin inside the AI service, so it is disabled unless you configure the AI service with a HugeGraph principal that has read-only permissions and then set `HUGEGRAPH_MCP_AI_GRAPH_READONLY=true`. Never set this assertion when the AI service uses writable credentials. GraphRAG requests send the MCP target's graph, graphspace and server URL, and the AI service rejects a mismatch before executing the recall. `localhost`, `127.0.0.1` and `::1` are treated as the same server; any other alias must be spelled identically on both sides.
+GraphRAG execution calls model-generated Gremlin inside the AI service, so it is disabled unless you configure the AI service with a HugeGraph principal that has read-only permissions and then set `HUGEGRAPH_MCP_AI_GRAPH_READONLY=true`. Never set this assertion when the AI service uses writable credentials. GraphRAG requests send the MCP target's graph, graphspace and server URL, and the AI service rejects a mismatch before executing the recall. `localhost`, `127.0.0.1` and `::1` are treated as the same server. When MCP and the AI service reach the same server under different hostnames, set `HUGEGRAPH_MCP_AI_GRAPH_URL` to the AI-side `GRAPH_URL`; for example, the Docker setup uses `http://server:8080` inside the AI container and `http://127.0.0.1:8080` on the host.
 
 Refresh requires MCP writes enabled, admin mode, AI enabled, and `confirm=true`.
 For the current AI source, also set `ENABLE_LOGIN=true` and

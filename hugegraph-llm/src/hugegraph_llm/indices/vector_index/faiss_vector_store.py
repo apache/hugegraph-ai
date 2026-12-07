@@ -62,9 +62,10 @@ class FaissVectorIndex(VectorStoreBase):
             try:
                 matched = p in props
             except TypeError:
-                # add() accepts dicts and lists; a stored unhashable property must
-                # not stop a valid string from being removed. Compare by equality.
-                matched = any(p == candidate for candidate in props)
+                # add() accepts unhashable properties (dicts, lists, bytearrays, numpy
+                # arrays). They cannot be looked up in props and equality comparison is
+                # unreliable (bytearray == bytes) or raises (numpy arrays), so skip them.
+                matched = False
             if matched:
                 indices.append(i)
                 remove_num += 1

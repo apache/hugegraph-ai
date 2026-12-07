@@ -36,6 +36,40 @@ _DYNAMIC_MARKERS = ("${", "#{", "->")
 # token scanner still sees it as literal text.
 _UNICODE_ESCAPE = re.compile(r"\\u+[0-9a-fA-F]{4}")
 _ALLOWED_ARG_TOKENS = {"true", "false", "null", "asc", "desc"}
+# TinkerPop enum constants can appear as bare statically imported names or as
+# members of ``T``/``P``/``Order``/``Scope``/``Column``.  Only read-only enum
+# members are accepted; an unknown member (for example ``P.drop``) stays
+# uncertain.
+_ALLOWED_BARE_ENUM_TOKENS = frozenset({"label", "id", "key", "value", "keys", "values", "local", "global"})
+_ENUM_NAMESPACE_MEMBERS = {
+    "t": frozenset({"label", "id", "key", "value"}),
+    "p": frozenset(
+        {
+            "eq",
+            "neq",
+            "lt",
+            "lte",
+            "gt",
+            "gte",
+            "within",
+            "without",
+            "between",
+            "inside",
+            "outside",
+            "startingwith",
+            "endingwith",
+            "containing",
+            "textcontains",
+            "textstartswith",
+            "textendswith",
+            "regex",
+            "not",
+        }
+    ),
+    "order": frozenset({"asc", "desc"}),
+    "scope": frozenset({"local", "global"}),
+    "column": frozenset({"keys", "values"}),
+}
 _WRITE_METHODS = {
     "addv",
     "adde",
@@ -479,7 +513,21 @@ def _analyze_tokens(lexed: _GremlinLexResult) -> _GremlinTokenAnalysis:
             uncertain = True
             continue
 
+        if lowered in _ENUM_NAMESPACE_MEMBERS and not is_member and following is not None and following.value == ".":
+            # ``T.label``/``P.gt(...)``: the namespace is a static import and
+            # the member is validated when it is visited below.
+            continue
+
         if is_member:
+            owner = tokens[index - 2] if index >= 2 else None
+            if (
+                owner is not None
+                and owner.kind == "identifier"
+                and lowered in _ENUM_NAMESPACE_MEMBERS.get(owner.value.lower(), ())
+            ):
+                if is_call:
+                    methods.append(lowered)
+                continue
             # A member must be a call.  This closes the old gap where a bare
             # write identifier was consumed by a separate loose regex.
             if not is_call:
@@ -508,7 +556,7 @@ def _analyze_tokens(lexed: _GremlinLexResult) -> _GremlinTokenAnalysis:
 
         if index == 0 and lowered == "g":
             continue
-        if lowered in _ALLOWED_ARG_TOKENS:
+        if lowered in _ALLOWED_ARG_TOKENS or lowered in _ALLOWED_BARE_ENUM_TOKENS:
             continue
         # Every remaining identifier is an unexplained variable, enum, map key,
         # or dynamic expression.  It must not be silently ignored.

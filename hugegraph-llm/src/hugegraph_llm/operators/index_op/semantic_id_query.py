@@ -17,7 +17,8 @@
 
 
 import os
-from typing import Any, Dict, List, Literal, Tuple
+import re
+from typing import Any, Dict, Iterable, List, Literal, Tuple
 
 from pyhugegraph.client import PyHugeClient
 
@@ -55,6 +56,28 @@ class SemanticIdQuery:
             pwd=huge_settings.graph_pwd,
             graphspace=huge_settings.graph_space,
         )
+
+    @classmethod
+    def _decode_vid(cls, vid: Any) -> Any:
+        """Restore a LongId that a text-storing backend turned into a string.
+
+        Only decode here: `MilvusVectorIndex` textifies non-string properties on add,
+        so a LongId `123` comes back as `"123"` and `g.V(['123'])` would look for a
+        StringId that never matches. Faiss and Qdrant keep the original type, where a
+        digit-only `CUSTOMIZE_STRING` vid `"1001"` would be wrongly turned into `1001`.
+        Even on Milvus, only canonical integer text is decoded: `"007"`,
+        `"+8613800138000"` and `"--5"` are valid StringId values that must stay
+        strings. A full regex avoids `lstrip("-")` accepting repeated signs.
+        """
+        if isinstance(vid, str) and re.fullmatch(r"-?[0-9]+", vid):
+            decoded = int(vid)
+            return decoded if str(decoded) == vid else vid
+        return vid
+
+    def _decode_vids(self, vids: Iterable[Any]) -> List[Any]:
+        if not getattr(self.vector_index, "returns_vids_as_text", False):
+            return list(vids)
+        return [self._decode_vid(vid) for vid in vids]
 
     def _exact_match_vids(self, keywords: List[str]) -> Tuple[List[str], List[str]]:
         assert keywords, "keywords can't be empty, please check the logic"
@@ -96,7 +119,7 @@ class SemanticIdQuery:
             query_vector = self.embedding.get_text_embedding(query)
             results = self.vector_index.search(query_vector, top_k=self.topk_per_query)
             if results:
-                graph_query_list.update(results[: self.topk_per_query])
+                graph_query_list.update(self._decode_vids(results[: self.topk_per_query]))
         else:  # by keywords
             keywords = context.get("keywords", [])
             if not keywords:
@@ -107,6 +130,6 @@ class SemanticIdQuery:
             graph_query_list.update(exact_match_vids)
             fuzzy_match_vids = self._fuzzy_match_vids(unmatched_vids)
             log.debug("Fuzzy match vids: %s", fuzzy_match_vids)
-            graph_query_list.update(fuzzy_match_vids)
+            graph_query_list.update(self._decode_vids(fuzzy_match_vids))
         context["match_vids"] = list(graph_query_list)
         return context

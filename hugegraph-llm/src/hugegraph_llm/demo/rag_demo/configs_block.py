@@ -22,7 +22,14 @@ import gradio as gr
 import requests
 from requests.auth import HTTPBasicAuth
 
-from hugegraph_llm.config import huge_settings, index_settings, llm_settings, prompt, runtime_config_lock
+from hugegraph_llm.config import (
+    huge_settings,
+    index_settings,
+    llm_settings,
+    prompt,
+    runtime_config_lock,
+    snapshot_index_settings,
+)
 from hugegraph_llm.utils.log import log
 
 
@@ -634,27 +641,30 @@ def create_configs_block() -> tuple[list, list]:
         @gr.render(inputs=[engine_selector])
         def vector_engine_settings(engine):
             refresh_settings_snapshot()
+            # One locked snapshot for the whole form: a concurrent reload must not
+            # pair an old endpoint with newly refreshed credentials.
+            settings = snapshot_index_settings()
             if engine == "Milvus":
                 with gr.Row():
                     milvus_inputs = [
                         gr.Textbox(
                             interactive=True,
-                            value=index_settings.milvus_host,
+                            value=settings.milvus_host,
                             label="host",
                         ),
                         gr.Textbox(
                             interactive=True,
-                            value=str(index_settings.milvus_port),
+                            value=str(settings.milvus_port),
                             label="port",
                         ),
                         gr.Textbox(
                             interactive=True,
-                            value=index_settings.milvus_user,
+                            value=settings.milvus_user,
                             label="user",
                         ),
                         gr.Textbox(
                             interactive=True,
-                            value=index_settings.milvus_password,
+                            value=settings.milvus_password,
                             label="password",
                             type="password",
                         ),
@@ -666,17 +676,17 @@ def create_configs_block() -> tuple[list, list]:
                     qdrant_inputs = [
                         gr.Textbox(
                             interactive=True,
-                            value=index_settings.qdrant_host,
+                            value=settings.qdrant_host,
                             label="host",
                         ),
                         gr.Textbox(
                             interactive=True,
-                            value=str(index_settings.qdrant_port),
+                            value=str(settings.qdrant_port),
                             label="port",
                         ),
                         gr.Textbox(
                             interactive=True,
-                            value=(index_settings.qdrant_api_key or ""),
+                            value=(settings.qdrant_api_key or ""),
                             label="api_key",
                             type="password",
                         ),

@@ -16,6 +16,7 @@
 # under the License.
 
 import json
+import re
 from typing import Any, List, NamedTuple, Optional, Set, Union
 
 from pymilvus import (  # pylint: disable=import-error
@@ -47,6 +48,11 @@ def _connection_settings() -> _MilvusConnection:
     return _MilvusConnection(settings.milvus_host, settings.milvus_port, settings.milvus_user, settings.milvus_password)
 
 
+def _connection_alias(host: Optional[str], port: int, user: str = "") -> str:
+    """Keep each endpoint on its own pymilvus alias so a reload cannot reuse 'default'."""
+    return "hgllm_" + re.sub(r"[^A-Za-z0-9_]", "_", f"{host}_{port}_{user or 'anonymous'}")
+
+
 class MilvusVectorIndex(VectorStoreBase):
     def __init__(
         self,
@@ -61,13 +67,14 @@ class MilvusVectorIndex(VectorStoreBase):
         self.host = host
         self.port = port
         self.name = COLLECTION_NAME_PREFIX + name
-        connections.connect(host=host, port=port, user=user, password=password)
+        self.alias = _connection_alias(host, port, user)
+        connections.connect(alias=self.alias, host=host, port=port, user=user, password=password)
 
-        if not utility.has_collection(self.name):
+        if not utility.has_collection(self.name, using=self.alias):
             self._create_collection()
         else:
             # dim is different, recreate
-            existing_collection = Collection(self.name)
+            existing_collection = Collection(self.name, using=self.alias)
             existing_schema = existing_collection.schema
             for field in existing_schema.fields:
                 if field.name == "embedding" and field.params.get("dim"):
@@ -79,11 +86,11 @@ class MilvusVectorIndex(VectorStoreBase):
                             existing_dim,
                             self.embed_dim,
                         )
-                        utility.drop_collection(self.name)
+                        utility.drop_collection(self.name, using=self.alias)
                         self._create_collection()
                         break
 
-        self.collection = Collection(self.name)
+        self.collection = Collection(self.name, using=self.alias)
 
     def _create_collection(self):
         """Create a new collection in Milvus."""
@@ -97,7 +104,7 @@ class MilvusVectorIndex(VectorStoreBase):
             description="Vector index collection",
         )
 
-        collection = Collection(name=self.name, schema=schema)
+        collection = Collection(name=self.name, schema=schema, using=self.alias)
 
         index_params = {
             "metric_type": "L2",
@@ -240,9 +247,10 @@ class MilvusVectorIndex(VectorStoreBase):
     def clean(*name: str):
         name_str = "_".join(name)
         host, port, user, password = _connection_settings()
-        connections.connect(host=host, port=port, user=user, password=password)
-        if utility.has_collection(COLLECTION_NAME_PREFIX + name_str):
-            utility.drop_collection(COLLECTION_NAME_PREFIX + name_str)
+        alias = _connection_alias(host, port, user)
+        connections.connect(alias=alias, host=host, port=port, user=user, password=password)
+        if utility.has_collection(COLLECTION_NAME_PREFIX + name_str, using=alias):
+            utility.drop_collection(COLLECTION_NAME_PREFIX + name_str, using=alias)
 
     @staticmethod
     def from_name(embed_dim: int, *name: str) -> "MilvusVectorIndex":
@@ -262,5 +270,6 @@ class MilvusVectorIndex(VectorStoreBase):
     def exist(*name: str) -> bool:
         name_str = "_".join(name)
         host, port, user, password = _connection_settings()
-        connections.connect(host=host, port=port, user=user, password=password)
-        return utility.has_collection(COLLECTION_NAME_PREFIX + name_str)
+        alias = _connection_alias(host, port, user)
+        connections.connect(alias=alias, host=host, port=port, user=user, password=password)
+        return utility.has_collection(COLLECTION_NAME_PREFIX + name_str, using=alias)

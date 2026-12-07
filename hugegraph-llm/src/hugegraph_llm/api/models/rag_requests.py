@@ -61,19 +61,20 @@ class RAGRequest(BaseModel):
     client_config: Optional[GraphConfigRequest] = Query(None, description="hugegraph server config.")
 
     # Keep prompt params in the end
-    answer_prompt: Optional[str] = Query(prompt.answer_prompt, description="Prompt to guide the answer generation.")
+    # Prompt defaults are resolved at request time from the current (possibly
+    # reloaded) prompt; binding them here would freeze the startup language.
+    answer_prompt: Optional[str] = Query(None, description="Prompt to guide the answer generation.")
     keywords_extract_prompt: Optional[str] = Query(
-        prompt.keywords_extract_prompt,
+        None,
         description="Prompt for extracting keywords from query.",
     )
     gremlin_tmpl_num: int = Query(1, description="Number of Gremlin templates to use.")
     gremlin_prompt: Optional[str] = Query(
-        prompt.gremlin_generate_prompt,
+        None,
         description="Prompt for the Text2Gremlin query.",
     )
 
 
-# TODO: import the default value of prompt.* dynamically
 class GraphRAGRequest(BaseModel):
     query: str = Query(..., description="Query you want to ask")
     # Graph Configs
@@ -101,7 +102,7 @@ class GraphRAGRequest(BaseModel):
     near_neighbor_first: bool = Query(False, description="Prioritize near neighbors in the search results.")
     custom_priority_info: str = Query("", description="Custom information to prioritize certain results.")
     gremlin_prompt: Optional[str] = Query(
-        prompt.gremlin_generate_prompt,
+        None,
         description="Prompt for the Text2Gremlin query.",
     )
 

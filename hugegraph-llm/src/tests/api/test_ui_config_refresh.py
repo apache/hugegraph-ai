@@ -201,6 +201,32 @@ def test_rendered_forms_show_saved_values_not_the_startup_snapshot(
         assert all(secret not in str(value) for value in values.values())
 
 
+def test_vector_form_builds_all_fields_from_one_snapshot(monkeypatch):
+    """A concurrent reload must not mix an old host with newly refreshed credentials."""
+    calls = []
+    snapshot = SimpleNamespace(
+        milvus_host="same-snapshot-host",
+        milvus_port=19530,
+        milvus_user="same-snapshot-user",
+        milvus_password="same-snapshot-pass",
+        qdrant_host="same-snapshot-qdrant",
+        qdrant_port=6333,
+        qdrant_api_key="same-snapshot-key",
+    )
+
+    def fake_snapshot():
+        calls.append(1)
+        return snapshot
+
+    monkeypatch.setattr(configs_block, "snapshot_index_settings", fake_snapshot)
+    values = _rendered_values(monkeypatch, "vector_engine_settings", "Milvus")
+
+    assert values["host"] == "same-snapshot-host"
+    assert values["port"] == "19530"
+    assert values["user"] == "same-snapshot-user"
+    assert len(calls) == 1
+
+
 def test_ui_control_values_follow_out_of_band_edits(saved_config):
     _chat_ollama()
     _extract_ollama()

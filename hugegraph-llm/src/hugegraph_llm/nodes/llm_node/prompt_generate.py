@@ -15,7 +15,7 @@
 
 from pycgraph import CStatus
 
-from hugegraph_llm.config import llm_settings
+from hugegraph_llm.config import snapshot_llm_settings
 from hugegraph_llm.models.llms.init_llm import get_chat_llm
 from hugegraph_llm.nodes.base_node import BaseNode
 from hugegraph_llm.operators.llm_op.prompt_generate import PromptGenerate
@@ -31,7 +31,7 @@ class PromptGenerateNode(BaseNode):
         """
         Node initialization method, initialize PromptGenerate operator
         """
-        llm = get_chat_llm(llm_settings)
+        llm = get_chat_llm(snapshot_llm_settings())
         if not all(
             [
                 self.wk_input.source_text,

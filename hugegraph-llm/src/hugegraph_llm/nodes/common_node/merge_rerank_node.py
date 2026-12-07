@@ -15,7 +15,7 @@
 
 from typing import Any, Dict
 
-from hugegraph_llm.config import huge_settings, llm_settings
+from hugegraph_llm.config import huge_settings, snapshot_llm_settings
 from hugegraph_llm.models.embeddings.init_embedding import get_embedding
 from hugegraph_llm.nodes.base_node import BaseNode
 from hugegraph_llm.operators.common_op.merge_dedup_rerank import MergeDedupRerank
@@ -35,7 +35,7 @@ class MergeRerankNode(BaseNode):
         """
         try:
             # Read user configuration parameters from wk_input
-            embedding = get_embedding(llm_settings)
+            embedding = get_embedding(snapshot_llm_settings())
             graph_ratio = self.wk_input.graph_ratio or 0.5
             rerank_method = self.wk_input.rerank_method or "bleu"
             near_neighbor_first = self.wk_input.near_neighbor_first or False

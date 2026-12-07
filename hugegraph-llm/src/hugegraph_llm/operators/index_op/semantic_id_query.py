@@ -17,7 +17,6 @@
 
 
 import os
-import re
 from typing import Any, Dict, Iterable, List, Literal, Tuple
 
 from pyhugegraph.client import PyHugeClient
@@ -30,9 +29,6 @@ from hugegraph_llm.utils.log import log
 
 class SemanticIdQuery:
     ID_QUERY_TEMPL = "g.V({vids_str}).limit(8)"
-    # a vid stored in the vector index is text; only a pure integer literal can be turned
-    # back into the numeric id a LongId label uses
-    _INT_VID = re.compile(r"[+-]?\d+")
 
     def __init__(
         self,
@@ -68,9 +64,12 @@ class SemanticIdQuery:
         so a LongId `123` comes back as `"123"` and `g.V(['123'])` would look for a
         StringId that never matches. Faiss and Qdrant keep the original type, where a
         digit-only `CUSTOMIZE_STRING` vid `"1001"` would be wrongly turned into `1001`.
+        Even on Milvus, only canonical integer text is decoded: `"007"` and
+        `"+8613800138000"` are valid StringId values that must stay strings.
         """
-        if isinstance(vid, str) and cls._INT_VID.fullmatch(vid):
-            return int(vid)
+        if isinstance(vid, str) and vid.isascii() and vid.lstrip("-").isdigit():
+            decoded = int(vid)
+            return decoded if str(decoded) == vid else vid
         return vid
 
     def _decode_vids(self, vids: Iterable[Any]) -> List[Any]:

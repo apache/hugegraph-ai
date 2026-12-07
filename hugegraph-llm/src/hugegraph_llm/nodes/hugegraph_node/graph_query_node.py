@@ -22,6 +22,7 @@ from hugegraph_llm.config import huge_settings, prompt
 from hugegraph_llm.nodes.base_node import BaseNode
 from hugegraph_llm.operators.operator_list import OperatorList
 from hugegraph_llm.utils.gremlin_guard import gremlin_readonly_rejection_reason
+from hugegraph_llm.utils.gremlin_literal import gremlin_literal, gremlin_literal_list
 from hugegraph_llm.utils.log import log
 
 # TODO: remove 'as('subj)' step
@@ -50,31 +51,6 @@ g.V({keywords})
 .limit({max_items})
 .toList()
 """
-
-
-def _gremlin_literal(value: Any) -> str:
-    """Encode a vertex ID or keyword as a safe Gremlin literal.
-
-    Fallback queries are built by string formatting, so values read from the
-    graph (or earlier model steps) must not be able to close the literal and
-    inject Groovy statements.  Single-quoted Gremlin strings do not interpolate,
-    so escaping backslash/quote/line breaks is sufficient.
-    """
-
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (int, float)):
-        return repr(value)
-    if isinstance(value, str):
-        escaped = value.replace("\\", "\\\\").replace("'", "\\'").replace("\r", "\\r").replace("\n", "\\n")
-        return f"'{escaped}'"
-    raise ValueError(f"Unsupported Gremlin literal type: {type(value).__name__}")
-
-
-def _gremlin_literal_list(values: Any) -> str:
-    if not isinstance(values, (list, tuple)):
-        raise ValueError("Gremlin list values must be a list or tuple")
-    return "[" + ",".join(_gremlin_literal(value) for value in values) + "]"
 
 
 PROPERTY_QUERY_NEIGHBOR_TPL = """\
@@ -380,7 +356,7 @@ class GraphQueryNode(BaseNode):
 
         # 2. Extract edge_labels from graph schema
         _, edge_labels = self._extract_labels_from_schema()
-        edge_labels_str = ",".join(_gremlin_literal(label) for label in edge_labels)
+        edge_labels_str = ",".join(gremlin_literal(label) for label in edge_labels)
         # TODO: enhance the limit logic later
         edge_limit_amount = len(edge_labels) * huge_settings.edge_limit_pre_label
 
@@ -389,7 +365,7 @@ class GraphQueryNode(BaseNode):
             if not matched_vids:
                 return context
 
-            gremlin_query = VERTEX_QUERY_TPL.format(keywords=_gremlin_literal_list(matched_vids))
+            gremlin_query = VERTEX_QUERY_TPL.format(keywords=gremlin_literal_list(matched_vids))
             vertexes = self._client.gremlin().exec(gremlin=gremlin_query)["data"]
             log.debug("Vids gremlin query: %s", gremlin_query)
 
@@ -398,7 +374,7 @@ class GraphQueryNode(BaseNode):
             # TODO: use generator or asyncio to speed up the query logic
             for matched_vid in matched_vids:
                 gremlin_query = VID_QUERY_NEIGHBOR_TPL.format(
-                    keywords=_gremlin_literal(matched_vid),
+                    keywords=gremlin_literal(matched_vid),
                     max_deep=self._max_deep,
                     edge_labels=edge_labels_str,
                     edge_limit=edge_limit_amount,
@@ -426,9 +402,9 @@ class GraphQueryNode(BaseNode):
             assert keywords, "No related property(keywords) for graph query."
             if not isinstance(keywords, (list, tuple)):
                 raise ValueError("Graph query keywords must be a list or tuple")
-            keywords_str = ",".join(_gremlin_literal(kw) for kw in keywords)
+            keywords_str = ",".join(gremlin_literal(kw) for kw in keywords)
             gremlin_query = PROPERTY_QUERY_NEIGHBOR_TPL.format(
-                prop=_gremlin_literal(self._prop_to_match),
+                prop=gremlin_literal(self._prop_to_match),
                 keywords=keywords_str,
                 edge_labels=edge_labels_str,
                 edge_limit=edge_limit_amount,

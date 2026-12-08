@@ -125,10 +125,15 @@ def graph_rag_query(
 
     data = ai_result.get("data")
     if not isinstance(data, dict) or "graph_recall" not in data:
+        # Do not echo the upstream payload: a malformed response can be larger
+        # than HUGEGRAPH_MCP_MAX_RESULT_BYTES and would bypass the output guard.
         return envelope_err(
             ErrorType.FLOW_EXECUTION_FAILED,
             "HugeGraph-AI returned an invalid GraphRAG response.",
-            details={"response": data},
+            details={
+                "reason": "invalid_graph_recall_response",
+                "response_type": type(data).__name__,
+            },
         )
 
     target_error = _graph_target_error(data, cfg)

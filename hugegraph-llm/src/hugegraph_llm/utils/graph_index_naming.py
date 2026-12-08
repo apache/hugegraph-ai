@@ -19,10 +19,11 @@
 
 The index builder, the index info/clean paths and the semantic id lookup must
 address the same ``graph_vids`` index.  The key includes the graphspace and the
-HugeGraph server because two deployments can serve graphs with the same name,
-and reusing the other target's vertex ids would silently return wrong results.
-Previously built indexes used the bare graph name, so that name is kept as a
-read-only fallback while users rebuild their indexes.
+full HugeGraph endpoint (including a proxy path) because two deployments can
+serve graphs with the same name, and the Python client preserves proxy
+prefixes that may route to different servers.  Indexes built by older versions
+used the bare graph name; rebuild the index once after upgrading.  The builder
+and clean paths still remove that legacy name so it cannot be reused.
 """
 
 import hashlib
@@ -32,21 +33,29 @@ from typing import List, Optional
 
 def _normalize_server(url: str) -> str:
     value = str(url or "").strip().lower()
-    if "://" in value:
-        value = value.split("://", 1)[1]
-    value = value.split("/", 1)[0]
-    if value.startswith("["):
-        end = value.find("]")
-        host, rest = (value[1:end], value[end + 1 :]) if end != -1 else (value, "")
+    if "://" not in value:
+        value = "http://" + value
+    scheme, rest = value.split("://", 1)
+    authority, _, path = rest.partition("/")
+    if authority.startswith("["):
+        end = authority.find("]")
+        host = authority[1:end] if end != -1 else authority
+        port = authority[end + 1 :] if end != -1 else ""
     else:
-        host, separator, port = value.partition(":")
-        rest = f":{port}" if separator else ""
+        host, separator, port_number = authority.partition(":")
+        port = f":{port_number}" if separator else ""
     try:
         if ipaddress.ip_address(host).is_loopback:
             host = "localhost"
     except ValueError:
         pass
-    return host + rest
+    if (scheme == "http" and port == ":80") or (scheme == "https" and port == ":443"):
+        port = ""
+    if ":" in host:
+        host = f"[{host}]"
+    normalized = f"{scheme}://{host}{port}"
+    path = path.rstrip("/")
+    return f"{normalized}/{path}" if path else normalized
 
 
 def graph_vids_index_name(graph_name: str, graphspace: Optional[str], url: str) -> str:
@@ -59,7 +68,11 @@ def graph_vids_index_name(graph_name: str, graphspace: Optional[str], url: str) 
 
 
 def graph_vids_index_names(graph_name: str, graphspace: Optional[str], url: str) -> List[str]:
-    """Return the scoped index name followed by the legacy bare name."""
+    """Return the scoped index name followed by the legacy bare name.
+
+    Lookups use only the scoped name.  The legacy name is retained for the
+    builder/clean paths so an old index cannot be reused by another target.
+    """
 
     scoped = graph_vids_index_name(graph_name, graphspace, url)
     return [scoped] if scoped == graph_name else [scoped, graph_name]

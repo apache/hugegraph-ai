@@ -26,14 +26,18 @@ def test_index_name_is_scoped_by_graphspace_and_server():
     default_alias = graph_vids_index_name("hugegraph", "DEFAULT", "http://localhost:8080/")
     other_space = graph_vids_index_name("hugegraph", "space_a", "http://127.0.0.1:8080")
     other_server = graph_vids_index_name("hugegraph", None, "http://other:8080")
+    proxy_a = graph_vids_index_name("hugegraph", None, "http://proxy:8080/a")
+    proxy_b = graph_vids_index_name("hugegraph", None, "http://proxy:8080/b")
 
     assert default_name == default_alias
     assert default_name != other_space
     assert default_name != other_server
+    assert proxy_a != proxy_b
+    assert proxy_a != default_name
     assert default_name.startswith("hugegraph_")
 
 
-def test_index_names_include_legacy_fallback():
+def test_index_names_include_legacy_name_for_cleanup():
     names = graph_vids_index_names("hugegraph", "space_a", "http://127.0.0.1:8080")
 
     assert names[0].startswith("hugegraph_")

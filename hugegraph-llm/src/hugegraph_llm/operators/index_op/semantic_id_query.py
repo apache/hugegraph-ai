@@ -53,15 +53,9 @@ class SemanticIdQuery:
             user = huge_settings.graph_user
             pwd = huge_settings.graph_pwd
             graphspace = huge_settings.graph_space
-        index_names = graph_vids_index_names(graph_name, graphspace, url)
-        self.index_dir = str(os.path.join(resource_path, index_names[0], "graph_vids"))
-        self._vector_index_class = vector_index
-        self._embedding_dim = embedding.get_embedding_dim()
-        self.vector_index = vector_index.from_name(self._embedding_dim, index_names[0], "graph_vids")
-        # Indexes built before target scoping used the bare graph name.  Keep
-        # reading that name while deployments rebuild the scoped index.
-        self._legacy_index_name = index_names[1] if len(index_names) > 1 else None
-        self._legacy_vector_index: Optional[VectorStoreBase] = None
+        index_name = graph_vids_index_names(graph_name, graphspace, url)[0]
+        self.index_dir = str(os.path.join(resource_path, index_name, "graph_vids"))
+        self.vector_index = vector_index.from_name(embedding.get_embedding_dim(), index_name, "graph_vids")
         self.embedding = embedding
         self.by = by
         self.topk_per_query = topk_per_query
@@ -75,38 +69,14 @@ class SemanticIdQuery:
             graphspace=graphspace,
         )
 
-    def _legacy_index(self) -> Optional[VectorStoreBase]:
-        if self._legacy_index_name is None:
-            return None
-        if self._legacy_vector_index is None:
-            if not self._vector_index_class.exist(self._legacy_index_name, "graph_vids"):
-                return None
-            log.warning(
-                "Using the legacy graph_vids index %s; rebuild the index to scope it to the configured target.",
-                self._legacy_index_name,
-            )
-            self._legacy_vector_index = self._vector_index_class.from_name(
-                self._embedding_dim, self._legacy_index_name, "graph_vids"
-            )
-        return self._legacy_vector_index
-
     def _search(self, query_vector, top_k: int, dis_threshold=None) -> List[Any]:
         if dis_threshold is None:
-            results = self.vector_index.search(query_vector, top_k=top_k)
-        else:
-            results = self.vector_index.search(
-                query_vector,
-                top_k=top_k,
-                dis_threshold=float(dis_threshold),
-            )
-        if results:
-            return results
-        legacy_index = self._legacy_index()
-        if legacy_index is None:
-            return []
-        if dis_threshold is None:
-            return legacy_index.search(query_vector, top_k=top_k)
-        return legacy_index.search(query_vector, top_k=top_k, dis_threshold=float(dis_threshold))
+            return self.vector_index.search(query_vector, top_k=top_k)
+        return self.vector_index.search(
+            query_vector,
+            top_k=top_k,
+            dis_threshold=float(dis_threshold),
+        )
 
     def _exact_match_vids(self, keywords: List[str]) -> Tuple[List[str], List[str]]:
         assert keywords, "keywords can't be empty, please check the logic"

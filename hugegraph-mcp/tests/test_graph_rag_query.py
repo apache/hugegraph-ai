@@ -199,6 +199,17 @@ def test_graph_rag_query_rejects_malformed_ai_response(monkeypatch):
     assert "invalid GraphRAG response" in result["error"]["message"]
 
 
+def test_graph_rag_query_bounds_malformed_ai_response_details(monkeypatch):
+    post = Mock(return_value=envelope_ok({"payload": "x" * 200000}))
+    monkeypatch.setattr(graph_rag_query_module, "post", post)
+
+    result = graph_rag_query_module.graph_rag_query("query")
+
+    details = result["error"]["details"]
+    assert details == {"reason": "invalid_graph_recall_response", "response_type": "dict"}
+    assert "payload" not in str(details)
+
+
 def test_graph_rag_query_accepts_distance_threshold_above_one(monkeypatch):
     post = Mock(return_value=_recall_ok())
     monkeypatch.setattr(graph_rag_query_module, "post", post)

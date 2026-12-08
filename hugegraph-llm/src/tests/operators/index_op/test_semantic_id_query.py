@@ -199,17 +199,14 @@ def test_semantic_id_query_uses_request_scoped_connection(monkeypatch):
     assert query.index_dir.replace("\\", "/").endswith(f"{index_key}/graph_vids")
 
 
-def test_semantic_id_query_falls_back_to_legacy_index(monkeypatch):
+def test_semantic_id_query_does_not_read_legacy_index(monkeypatch):
     from hugegraph_llm.operators.index_op import semantic_id_query as module
 
     monkeypatch.setattr(module, "PyHugeClient", Mock())
     scoped_index = Mock()
     scoped_index.search.return_value = []
-    legacy_index = Mock()
-    legacy_index.search.return_value = ["1:legacy"]
     vector_store = Mock()
-    vector_store.exist.return_value = True
-    vector_store.from_name.side_effect = [scoped_index, legacy_index]
+    vector_store.from_name.return_value = scoped_index
     embedding = Mock()
     embedding.get_embedding_dim.return_value = 4
     embedding.get_text_embedding.return_value = [1.0, 0.0, 0.0, 0.0]
@@ -231,5 +228,6 @@ def test_semantic_id_query_falls_back_to_legacy_index(monkeypatch):
 
     result = query.run({"keywords": ["keyword"]})
 
-    assert result["match_vids"] == ["1:legacy"]
-    vector_store.exist.assert_called_once_with("graph_a", "graph_vids")
+    assert result["match_vids"] == []
+    assert vector_store.from_name.call_count == 1
+    assert vector_store.from_name.call_args.args[1].startswith("graph_a_")

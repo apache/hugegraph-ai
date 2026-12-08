@@ -28,12 +28,16 @@ def test_index_name_is_scoped_by_graphspace_and_server():
     other_server = graph_vids_index_name("hugegraph", None, "http://other:8080")
     proxy_a = graph_vids_index_name("hugegraph", None, "http://proxy:8080/a")
     proxy_b = graph_vids_index_name("hugegraph", None, "http://proxy:8080/b")
+    proxy_upper = graph_vids_index_name("hugegraph", None, "http://proxy:8080/A")
+    other_loopback = graph_vids_index_name("hugegraph", None, "http://127.0.0.2:8080")
 
     assert default_name == default_alias
     assert default_name != other_space
     assert default_name != other_server
     assert proxy_a != proxy_b
+    assert proxy_a != proxy_upper
     assert proxy_a != default_name
+    assert other_loopback != default_name
     assert default_name.startswith("hugegraph_")
 
 

@@ -27,16 +27,17 @@ and clean paths still remove that legacy name so it cannot be reused.
 """
 
 import hashlib
-import ipaddress
 from typing import List, Optional
 
 
 def _normalize_server(url: str) -> str:
-    value = str(url or "").strip().lower()
+    value = str(url or "").strip()
     if "://" not in value:
         value = "http://" + value
     scheme, rest = value.split("://", 1)
+    scheme = scheme.lower()
     authority, _, path = rest.partition("/")
+    authority = authority.lower()
     if authority.startswith("["):
         end = authority.find("]")
         host = authority[1:end] if end != -1 else authority
@@ -44,11 +45,8 @@ def _normalize_server(url: str) -> str:
     else:
         host, separator, port_number = authority.partition(":")
         port = f":{port_number}" if separator else ""
-    try:
-        if ipaddress.ip_address(host).is_loopback:
-            host = "localhost"
-    except ValueError:
-        pass
+    if host in {"localhost", "127.0.0.1", "::1"}:
+        host = "localhost"
     if (scheme == "http" and port == ":80") or (scheme == "https" and port == ":443"):
         port = ""
     if ":" in host:

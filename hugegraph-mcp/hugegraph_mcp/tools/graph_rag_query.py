@@ -20,7 +20,6 @@ generated-Gremlin execution path stays behind the explicit
 HUGEGRAPH_MCP_AI_GRAPH_READONLY assertion.
 """
 
-import ipaddress
 import math
 from typing import Any
 from urllib.parse import urlsplit
@@ -256,6 +255,20 @@ def _normalize_graph_space(value: Any) -> str:
     return "DEFAULT" if value in {"", "DEFAULT"} else value
 
 
+_MAX_TARGET_DETAIL_CHARS = 128
+
+
+def _bounded_target_value(value: Any) -> Any:
+    """Keep malformed upstream target values out of an oversized error."""
+
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    text = str(value)
+    if len(text) > _MAX_TARGET_DETAIL_CHARS:
+        return text[:_MAX_TARGET_DETAIL_CHARS] + "..."
+    return text
+
+
 def _normalize_graph_url(url: Any) -> str:
     raw_url = str(url).strip()
     if "://" not in raw_url:
@@ -274,11 +287,8 @@ def _normalize_graph_url(url: Any) -> str:
     hostname = (parsed.hostname or "").lower()
     if not hostname:
         raise ValueError("missing hostname")
-    try:
-        if ipaddress.ip_address(hostname).is_loopback:
-            hostname = "localhost"
-    except ValueError:
-        pass
+    if hostname in {"localhost", "127.0.0.1", "::1"}:
+        hostname = "localhost"
     authority = f"[{hostname}]" if ":" in hostname else hostname
     default_port = 80 if parsed.scheme.lower() == "http" else 443
     if port is not None and port != default_port:
@@ -308,8 +318,14 @@ def _graph_target_error(data: dict[str, Any], cfg: MCPConfig) -> dict[str, Any] 
             ErrorType.VALIDATION_ERROR,
             "GraphRAG recall target does not match the MCP target.",
             details={
-                "expected": {"graph": cfg.graph, "graphspace": cfg.graphspace},
-                "actual": {"graph": target_graph, "graphspace": target_graphspace},
+                "expected": {
+                    "graph": _bounded_target_value(cfg.graph),
+                    "graphspace": _bounded_target_value(cfg.graphspace),
+                },
+                "actual": {
+                    "graph": _bounded_target_value(target_graph),
+                    "graphspace": _bounded_target_value(target_graphspace),
+                },
             },
         )
     if not isinstance(target_server, str) or not target_server.strip():
@@ -332,8 +348,8 @@ def _graph_target_error(data: dict[str, Any], cfg: MCPConfig) -> dict[str, Any] 
             ErrorType.VALIDATION_ERROR,
             "GraphRAG recall server does not match the expected HugeGraph-AI target.",
             details={
-                "expected": {"server": expected_ai_server},
-                "actual": {"server": target_server},
+                "expected": {"server": _bounded_target_value(expected_ai_server)},
+                "actual": {"server": _bounded_target_value(target_server)},
             },
         )
     return None

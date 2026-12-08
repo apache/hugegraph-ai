@@ -15,7 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import ipaddress
 import json
 from typing import Literal
 from urllib.parse import urlsplit
@@ -136,20 +135,15 @@ def _normalize_graph_url(url: str) -> str:
 
 
 def _canonical_server_hostname(hostname: str) -> str:
-    """Normalize the spelling of well-known server aliases.
+    """Normalize the spelling of the well-known local server aliases.
 
-    MCP and the AI service frequently address the same local server as
-    ``localhost``, ``127.0.0.1`` or ``::1``.  Other DNS aliases cannot be
-    resolved safely inside the request path, so those require an identical
-    endpoint spelling on both sides.
+    Only ``localhost``, ``127.0.0.1`` and ``::1`` are treated as the same
+    endpoint.  Other loopback addresses (for example ``127.0.0.2``) can host a
+    different service and stay distinct, and other DNS aliases require an
+    identical endpoint spelling on both sides.
     """
 
-    try:
-        if ipaddress.ip_address(hostname).is_loopback:
-            return "localhost"
-    except ValueError:
-        pass
-    return hostname
+    return "localhost" if hostname in {"localhost", "127.0.0.1", "::1"} else hostname
 
 
 def _same_graph_server(request_url: str, configured_url: str) -> bool:

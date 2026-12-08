@@ -401,6 +401,28 @@ def test_graph_rag_query_rejects_mismatched_ai_server(monkeypatch):
     assert result["error"]["details"]["actual"]["server"] == "http://other-server:8080"
 
 
+def test_graph_rag_query_bounds_mismatched_target_details(monkeypatch):
+    post = Mock(return_value=_recall_ok("x" * 5000, "DEFAULT"))
+    monkeypatch.setattr(graph_rag_query_module, "post", post)
+
+    result = graph_rag_query_module.graph_rag_query("query")
+
+    actual_graph = result["error"]["details"]["actual"]["graph"]
+    assert actual_graph.endswith("...")
+    assert len(actual_graph) <= 131
+
+
+def test_graph_rag_query_bounds_mismatched_server_details(monkeypatch):
+    post = Mock(return_value=_recall_ok(server="http://" + "a" * 5000))
+    monkeypatch.setattr(graph_rag_query_module, "post", post)
+
+    result = graph_rag_query_module.graph_rag_query("query")
+
+    actual_server = result["error"]["details"]["actual"]["server"]
+    assert actual_server.endswith("...")
+    assert len(actual_server) <= 131
+
+
 def test_graph_rag_query_accepts_loopback_alias_for_ai_server(monkeypatch):
     post = Mock(return_value=_recall_ok(server="http://localhost:8080"))
     monkeypatch.setattr(graph_rag_query_module, "post", post)

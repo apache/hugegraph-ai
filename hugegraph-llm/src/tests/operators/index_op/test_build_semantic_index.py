@@ -93,6 +93,24 @@ class TestBuildSemanticIndex(unittest.TestCase):
         self.assertEqual(builder.index_name, graph_vids_index_name("test_graph", None, "http://127.0.0.1:8080"))
         self.mock_vector_store_class.from_name.assert_called_once_with(384, builder.index_name, "graph_vids")
 
+    def test_init_uses_request_scoped_connection(self):
+        connection = {
+            "url": "http://snapshot:8080",
+            "graph": "graph_a",
+            "user": "user_a",
+            "pwd": "pwd_a",
+            "graphspace": "space_a",
+        }
+
+        builder = BuildSemanticIndex(
+            self.mock_embedding,
+            self.mock_vector_store_class,
+            graph_client_config=connection,
+        )
+
+        assert builder.index_name == graph_vids_index_name("graph_a", "space_a", "http://snapshot:8080")
+        self.mock_schema_manager_class.assert_called_once_with("graph_a", connection=connection)
+
     def test_extract_names(self):
         # Create a builder
         builder = BuildSemanticIndex(self.mock_embedding, self.mock_vector_store_class)

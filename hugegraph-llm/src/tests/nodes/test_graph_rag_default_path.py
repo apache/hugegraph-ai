@@ -65,3 +65,30 @@ def test_default_gremlin_generation_path_reaches_execution(monkeypatch):
 
     assert context["graph_result_flag"] == 1
     client.gremlin().exec.assert_called_once_with(gremlin="g.V().limit(1)")
+
+
+def test_generated_result_above_byte_budget_uses_fallback(monkeypatch):
+    embedding = Mock()
+    embedding.get_embedding_dim.return_value = 4
+    embedding.get_texts_embeddings.return_value = [[0.0, 0.0, 0.0, 0.0]]
+    monkeypatch.setattr(Embeddings, "get_embedding", lambda self: embedding)
+    monkeypatch.setattr(LLMs, "get_text2gql_llm", lambda self, **kwargs: _FakeLLM())
+    monkeypatch.setattr(vector_index_utils, "get_vector_index_class", lambda name: _FakeVectorIndex)
+    monkeypatch.setattr(module.huge_settings, "graph_gremlin_max_result_bytes", 100)
+
+    client = Mock()
+    client.gremlin().exec.return_value = {"data": [{"blob": "x" * 1000}]}
+    node = SimpleNamespace(
+        operator_list=OperatorList(None, None),
+        _num_gremlin_generate_example=1,
+        gremlin_prompt="",
+        _client=client,
+    )
+
+    context = module.GraphQueryNode._gremlin_generate_query(
+        node,
+        {"query": "find one vertex", "simple_schema": ""},
+    )
+
+    assert context["graph_result"] == []
+    assert "graph_result_flag" not in context

@@ -119,7 +119,7 @@ def _normalize_graph_url(url: str) -> str:
         ):
             raise ValueError("not an absolute HTTP(S) URL")
         port = parsed.port
-        hostname = _canonical_server_hostname((parsed.hostname or "").lower())
+        hostname = (parsed.hostname or "").lower()
         if not hostname:
             raise ValueError("missing hostname")
     except ValueError as exc:
@@ -132,18 +132,6 @@ def _normalize_graph_url(url: str) -> str:
     if port is not None and port != default_port:
         authority += f":{port}"
     return f"{parsed.scheme.lower()}://{authority}{parsed.path.rstrip('/')}"
-
-
-def _canonical_server_hostname(hostname: str) -> str:
-    """Normalize the spelling of the well-known local server aliases.
-
-    Only ``localhost``, ``127.0.0.1`` and ``::1`` are treated as the same
-    endpoint.  Other loopback addresses (for example ``127.0.0.2``) can host a
-    different service and stay distinct, and other DNS aliases require an
-    identical endpoint spelling on both sides.
-    """
-
-    return "localhost" if hostname in {"localhost", "127.0.0.1", "::1"} else hostname
 
 
 def _same_graph_server(request_url: str, configured_url: str) -> bool:

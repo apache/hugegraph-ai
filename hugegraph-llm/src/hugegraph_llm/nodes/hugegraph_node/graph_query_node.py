@@ -104,6 +104,7 @@ class GraphQueryNode(BaseNode):
                 user=graph_connection["user"],
                 pwd=graph_connection["pwd"],
                 graphspace=graph_connection.get("graphspace"),
+                timeout=(0.5, huge_settings.graph_gremlin_execute_timeout),
             )
         else:
             self._client: PyHugeClient = PyHugeClient(
@@ -112,6 +113,7 @@ class GraphQueryNode(BaseNode):
                 user=huge_settings.graph_user,
                 pwd=huge_settings.graph_pwd,
                 graphspace=huge_settings.graph_space,
+                timeout=(0.5, huge_settings.graph_gremlin_execute_timeout),
             )
         self._max_deep = self.wk_input.max_deep or 2
         self._max_items = self.wk_input.max_graph_items or huge_settings.max_graph_items
@@ -166,7 +168,17 @@ class GraphQueryNode(BaseNode):
             result = self._client.gremlin().exec(gremlin=gremlin)["data"]
             if result == [None]:
                 result = []
-            context["graph_result"] = [json.dumps(item, ensure_ascii=False) for item in result]
+            serialized = [json.dumps(item, ensure_ascii=False) for item in result]
+            result_bytes = sum(len(item.encode("utf-8")) for item in serialized)
+            if result_bytes > huge_settings.graph_gremlin_max_result_bytes:
+                log.warning(
+                    "Generated gremlin result is %d bytes (limit %d); using the subgraph fallback.",
+                    result_bytes,
+                    huge_settings.graph_gremlin_max_result_bytes,
+                )
+                context["graph_result"] = []
+                return context
+            context["graph_result"] = serialized
             if context["graph_result"]:
                 context["graph_result_flag"] = 1
                 context["graph_context_head"] = (

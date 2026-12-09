@@ -246,8 +246,8 @@ AI 服务访问，例如 Docker 内的 `http://server:8080`；图名与 graphspa
 GraphRAG 会在 AI 服务内执行模型生成的 Gremlin，因此只有在 AI 服务使用只读权限的 HugeGraph 账号、并设置
 `HUGEGRAPH_MCP_AI_GRAPH_READONLY=true` 后才启用。AI 服务使用可写凭据时绝不要设置该断言。GraphRAG 请求会携带
 MCP 目标的 graph、graphspace 与服务端地址，AI 服务在执行 recall 前会校验并在不匹配时拒绝。
-`localhost`、`127.0.0.1` 与 `::1` 视为同一服务端。若 MCP 与 AI 服务通过不同主机名访问同一服务，
-请把 `HUGEGRAPH_MCP_AI_GRAPH_URL` 设为 AI 侧的 `GRAPH_URL`；例如 Docker 配置中 AI 容器内用
+若 MCP 与 AI 服务通过不同主机名访问同一服务，请把 `HUGEGRAPH_MCP_AI_GRAPH_URL` 设为 AI 侧的
+`GRAPH_URL`；否则两边必须使用完全相同的地址写法。例如 Docker 配置中 AI 容器内用
 `http://server:8080`，宿主机 MCP 用 `http://127.0.0.1:8080`。
 
 刷新需要 MCP 允许写入、启用管理模式、启用 AI，并在调用时设置 `confirm=true`。当前 AI 源码还要求服务侧

@@ -27,7 +27,8 @@ class FetchGraphDataNode(BaseNode):
     wk_input: Optional[WkFlowInput] = None
 
     def node_init(self):
-        client = get_hg_client()
+        connection = getattr(self.wk_input, "graph_client_config", None)
+        client = get_hg_client(connection=connection)
         self.fetch_graph_data_op = FetchGraphData(client)
         return super().node_init()
 

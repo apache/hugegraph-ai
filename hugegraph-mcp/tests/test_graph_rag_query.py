@@ -423,13 +423,14 @@ def test_graph_rag_query_bounds_mismatched_server_details(monkeypatch):
     assert len(actual_server) <= 131
 
 
-def test_graph_rag_query_accepts_loopback_alias_for_ai_server(monkeypatch):
+def test_graph_rag_query_requires_exact_ai_server_spelling(monkeypatch):
     post = Mock(return_value=_recall_ok(server="http://localhost:8080"))
     monkeypatch.setattr(graph_rag_query_module, "post", post)
 
     result = graph_rag_query_module.graph_rag_query("query")
 
-    assert result["ok"] is True
+    assert result["ok"] is False
+    assert result["error"]["type"] == ErrorType.VALIDATION_ERROR.value
 
 
 def test_graph_rag_query_rejects_missing_ai_server_attestation(monkeypatch):

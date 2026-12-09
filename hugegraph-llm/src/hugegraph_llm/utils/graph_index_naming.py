@@ -45,8 +45,6 @@ def _normalize_server(url: str) -> str:
     else:
         host, separator, port_number = authority.partition(":")
         port = f":{port_number}" if separator else ""
-    if host in {"localhost", "127.0.0.1", "::1"}:
-        host = "localhost"
     if (scheme == "http" and port == ":80") or (scheme == "https" and port == ":443"):
         port = ""
     if ":" in host:

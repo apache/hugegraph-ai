@@ -287,8 +287,6 @@ def _normalize_graph_url(url: Any) -> str:
     hostname = (parsed.hostname or "").lower()
     if not hostname:
         raise ValueError("missing hostname")
-    if hostname in {"localhost", "127.0.0.1", "::1"}:
-        hostname = "localhost"
     authority = f"[{hostname}]" if ":" in hostname else hostname
     default_port = 80 if parsed.scheme.lower() == "http" else 443
     if port is not None and port != default_port:

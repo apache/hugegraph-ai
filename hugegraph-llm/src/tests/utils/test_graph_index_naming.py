@@ -23,7 +23,8 @@ from hugegraph_llm.utils.graph_index_naming import (
 
 def test_index_name_is_scoped_by_graphspace_and_server():
     default_name = graph_vids_index_name("hugegraph", None, "http://127.0.0.1:8080")
-    default_alias = graph_vids_index_name("hugegraph", "DEFAULT", "http://localhost:8080/")
+    default_slash = graph_vids_index_name("hugegraph", "DEFAULT", "http://127.0.0.1:8080/")
+    localhost_alias = graph_vids_index_name("hugegraph", None, "http://localhost:8080")
     other_space = graph_vids_index_name("hugegraph", "space_a", "http://127.0.0.1:8080")
     other_server = graph_vids_index_name("hugegraph", None, "http://other:8080")
     proxy_a = graph_vids_index_name("hugegraph", None, "http://proxy:8080/a")
@@ -31,7 +32,8 @@ def test_index_name_is_scoped_by_graphspace_and_server():
     proxy_upper = graph_vids_index_name("hugegraph", None, "http://proxy:8080/A")
     other_loopback = graph_vids_index_name("hugegraph", None, "http://127.0.0.2:8080")
 
-    assert default_name == default_alias
+    assert default_name == default_slash
+    assert default_name != localhost_alias
     assert default_name != other_space
     assert default_name != other_server
     assert proxy_a != proxy_b

@@ -65,4 +65,5 @@ def test_node_init_uses_request_scoped_graph_connection(monkeypatch):
         user="user_a",
         pwd="pwd_a",
         graphspace="space_a",
+        timeout=(0.5, module.huge_settings.graph_gremlin_execute_timeout),
     )

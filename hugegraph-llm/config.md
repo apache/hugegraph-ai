@@ -174,6 +174,8 @@ OpenAI 类型也可连接提供兼容接口的模型服务；服务商必须支�
 | `LIMIT_PROPERTY`       | Optional[String]  | "False"        | 是否限制属性（注意：这是字符串类型） |
 | `MAX_GRAPH_PATH`       | Optional[Integer] | 10             | 最大图路径长度            |
 | `MAX_GRAPH_ITEMS`      | Optional[Integer] | 30             | 最大图项目数             |
+| `GRAPH_GREMLIN_EXECUTE_TIMEOUT` | Optional[Integer] | 30 | 生成 Gremlin 的客户端读超时（秒），与 HugeGraph 的 `evaluationTimeout` 共同限制执行 |
+| `GRAPH_GREMLIN_MAX_RESULT_BYTES` | Optional[Integer] | 1048576 | 生成 Gremlin 返回结果的最大字节数，超限时回退子图查询 |
 | `EDGE_LIMIT_PRE_LABEL` | Optional[Integer] | 8              | 每个标签的边数限制          |
 | `VECTOR_DIS_THRESHOLD` | Optional[Float]   | 0.9            | 向量距离阈值             |
 | `TOPK_PER_KEYWORD`     | Optional[Integer] | 1              | 每个关键词返回的 TopK 数量   |

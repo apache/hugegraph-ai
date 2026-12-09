@@ -54,6 +54,10 @@ class HugeGraphConfig(BaseConfig):
     max_graph_path: int = 10
     max_graph_items: int = 30
     edge_limit_pre_label: int = 8
+    # Generated Gremlin executes inside the AI service before MCP can bound the
+    # response; cap the client wait and the materialized result bytes.
+    graph_gremlin_execute_timeout: int = 30
+    graph_gremlin_max_result_bytes: int = 1_048_576
 
     # vector config
     vector_dis_threshold: float = 0.9

@@ -204,7 +204,7 @@ def test_graph_rag_rejects_changed_client_config_before_recall(monkeypatch, clie
     assert huge_settings.graph_space == "original_space"
 
 
-def test_graph_rag_accepts_loopback_alias_for_graph_url(monkeypatch):
+def test_graph_rag_requires_exact_graph_url_spelling(monkeypatch):
     monkeypatch.setattr(huge_settings, "graph_url", "http://127.0.0.1:8080")
     monkeypatch.setattr(huge_settings, "graph_name", "original_graph")
     monkeypatch.setattr(huge_settings, "graph_space", None)
@@ -218,9 +218,8 @@ def test_graph_rag_accepts_loopback_alias_for_graph_url(monkeypatch):
         },
     )
 
-    assert response.status_code == status.HTTP_200_OK
-    callbacks["graph_rag_recall_func"].assert_called_once()
-    assert response.json()["graph_target"]["server"] == "http://localhost:8080"
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    callbacks["graph_rag_recall_func"].assert_not_called()
 
 
 def test_graph_rag_keeps_distinct_loopback_addresses(monkeypatch):

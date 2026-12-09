@@ -232,7 +232,7 @@ def vid_embeddings_search_api(req: VidEmbeddingsSearchRequest):
             )
             from hugegraph_llm.operators.index_op.build_semantic_index import (  # pylint: disable=import-outside-toplevel
                 read_vid_index_meta,
-                vid_index_name_parts,
+                resolve_existing_vid_index_parts,
             )
             from hugegraph_llm.utils.vector_index_utils import (  # pylint: disable=import-outside-toplevel
                 get_vector_index_class,
@@ -240,8 +240,8 @@ def vid_embeddings_search_api(req: VidEmbeddingsSearchRequest):
 
             vector_index_class = get_vector_index_class(index_settings.cur_vector_index)
             embedding = Embeddings().get_embedding()
-            index_parts = vid_index_name_parts(target_graph, target_graphspace)
-            if not vector_index_class.exist(*index_parts):
+            index_parts = resolve_existing_vid_index_parts(vector_index_class, target_graph, target_graphspace)
+            if index_parts is None:
                 meta = read_vid_index_meta(target_graph, target_graphspace)
                 envelope = _envelope_ok(
                     {
@@ -360,7 +360,7 @@ def retrieve_context_api(req: RetrieveContextRequest):
     try:
         from hugegraph_llm.operators.index_op.build_semantic_index import (  # pylint: disable=import-outside-toplevel
             read_vid_index_meta,
-            vid_index_name_parts,
+            resolve_existing_vid_index_parts,
         )
         from hugegraph_llm.retrieval import retrieve_evidence_context  # pylint: disable=import-outside-toplevel
         from hugegraph_llm.utils.hugegraph_utils import get_hg_client  # pylint: disable=import-outside-toplevel
@@ -377,8 +377,8 @@ def retrieve_context_api(req: RetrieveContextRequest):
             )
 
             vector_index_class = get_vector_index_class(cur_vector_index)
-            index_parts = vid_index_name_parts(target_graph, target_graphspace)
-            if vector_index_class.exist(*index_parts):
+            index_parts = resolve_existing_vid_index_parts(vector_index_class, target_graph, target_graphspace)
+            if index_parts is not None:
                 embedding = Embeddings().get_embedding()
                 embed_dim = embedding.get_embedding_dim()
                 vid_index = vector_index_class.from_name(embed_dim, *index_parts, read_only=True)

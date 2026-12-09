@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from typing import Any
 
@@ -32,6 +33,74 @@ from hugegraph_mcp.runtime import get_current_actor
 from hugegraph_mcp.stores.base import Actor, default_stdio_actor
 from hugegraph_mcp.target_context import resolve_target_from_config, target_mismatch_details
 from hugegraph_mcp.write_plan import PlanStatus
+
+_CONFIRM_INPUT_KEY = "confirm"
+
+
+def _is_modern_protocol_context(ctx: Any) -> bool:
+    checker = getattr(ctx, "_is_modern_protocol", None)
+    if not callable(checker):
+        return False
+    try:
+        return bool(checker())
+    except Exception:
+        return False
+
+
+def _client_supports_elicitation(ctx: Any) -> bool:
+    """Return False when the active MCP session explicitly lacks elicitation capability."""
+    session = getattr(ctx, "session", None)
+    if session is None or not hasattr(session, "check_client_capability"):
+        return True
+    try:
+        import mcp.types as mcp_types
+
+        return bool(
+            session.check_client_capability(mcp_types.ClientCapabilities(elicitation=mcp_types.ElicitationCapability()))
+        )
+    except Exception:
+        return True
+
+
+def _build_request_state(
+    *,
+    plan_id: str,
+    payload_digest: str,
+    actor_key: str,
+    target: tuple[str, str, str, str],
+    expires_at: int,
+    requested_at: float,
+) -> str:
+    return json.dumps(
+        {
+            "plan_id": plan_id,
+            "payload_digest": payload_digest,
+            "actor_key": actor_key,
+            "target": list(target),
+            "expires_at": expires_at,
+            "requested_at": requested_at,
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+
+
+def _decode_modern_elicit_response(raw_response: Any) -> tuple[str | None, Any]:
+    action = getattr(raw_response, "action", None)
+    if action != "accept":
+        return action, False
+    if hasattr(raw_response, "data"):
+        return action, raw_response.data
+    content = getattr(raw_response, "content", None)
+    try:
+        from fastmcp.server.elicitation import handle_elicit_accept, parse_elicit_response_type
+
+        accepted = handle_elicit_accept(parse_elicit_response_type(bool), content)
+        return action, accepted.data
+    except Exception:
+        if isinstance(content, dict) and "value" in content:
+            return action, content["value"]
+        return action, False
 
 
 def _format_elicitation_message(plan: Any) -> str:
@@ -54,10 +123,13 @@ async def confirm_plan_via_elicitation(
     actor: Actor | None = None,
     approval_store: InMemoryApprovalStore | None = None,
     timeout_seconds: float = 60.0,
-) -> tuple[bool, dict[str, Any] | None, ApprovalRecord | None]:
+) -> tuple[bool, Any, ApprovalRecord | None]:
     """Request explicit user confirmation via MCP elicitation without holding a DB lease.
 
-    Returns ``(approved, error_envelope, approval_record)``.
+    Supports both handshake-era imperative ``ctx.elicit()`` and 2026-07-28
+    multi-round-trip ``InputRequiredResult`` sessions.
+
+    Returns ``(approved, error_envelope_or_input_required, approval_record)``.
     """
 
     effective_cfg = cfg or get_effective_config()
@@ -108,53 +180,138 @@ async def confirm_plan_via_elicitation(
             None,
         )
 
-    if ctx is None or not hasattr(ctx, "elicit"):
-        return (
-            False,
-            envelope_err(
-                ErrorType.FEATURE_DISABLED,
-                "Interactive elicitation is enabled, but the MCP client context does not support elicit().",
-                suggestion="Use a client that supports MCP elicitation or set HUGEGRAPH_MCP_CONFIRMATION_MODE=manual.",
-                retryable=False,
-                source="confirm_write_tool",
-                details={"reason_code": "ELICITATION_UNSUPPORTED"},
-            ),
-            None,
-        )
-
     message = _format_elicitation_message(plan)
-    try:
-        response = await asyncio.wait_for(
-            ctx.elicit(message, response_type=bool),
-            timeout=timeout_seconds,
-        )
-    except TimeoutError:
-        return (
-            False,
-            envelope_err(
-                ErrorType.TIMEOUT,
-                "Interactive confirmation timed out; the write plan was not executed.",
-                retryable=True,
-                source="confirm_write_tool",
-                details={"reason_code": "ELICITATION_TIMEOUT"},
-            ),
-            None,
-        )
-    except Exception as exc:
-        return (
-            False,
-            envelope_err(
-                ErrorType.FEATURE_DISABLED,
-                f"Interactive elicitation failed or is unsupported by the client: {exc}",
-                retryable=False,
-                source="confirm_write_tool",
-                details={"reason_code": "ELICITATION_UNSUPPORTED"},
-            ),
-            None,
-        )
+    if _is_modern_protocol_context(ctx):
+        responses = getattr(ctx, "input_responses", None)
+        if not isinstance(responses, dict) or _CONFIRM_INPUT_KEY not in responses:
+            if not _client_supports_elicitation(ctx):
+                return (
+                    False,
+                    envelope_err(
+                        ErrorType.FEATURE_DISABLED,
+                        "Interactive elicitation is enabled, but the MCP client does not support elicitation.",
+                        suggestion=(
+                            "Use a client that supports MCP elicitation or set HUGEGRAPH_MCP_CONFIRMATION_MODE=manual."
+                        ),
+                        retryable=False,
+                        source="confirm_write_tool",
+                        details={"reason_code": "ELICITATION_UNSUPPORTED"},
+                    ),
+                    None,
+                )
+            import mcp.types as mcp_types
+            from fastmcp.server.elicitation import parse_elicit_response_type
 
-    action = getattr(response, "action", None)
-    data = getattr(response, "data", response)
+            elicit_cfg = parse_elicit_response_type(bool)
+            state_blob = _build_request_state(
+                plan_id=plan.plan_id,
+                payload_digest=plan.payload_digest,
+                actor_key=effective_actor.principal_key,
+                target=resolved.as_tuple(),
+                expires_at=plan.expires_at,
+                requested_at=time.time(),
+            )
+            return (
+                False,
+                mcp_types.InputRequiredResult(
+                    input_requests={
+                        _CONFIRM_INPUT_KEY: mcp_types.ElicitRequest(
+                            params=mcp_types.ElicitRequestFormParams(
+                                message=message,
+                                requested_schema=elicit_cfg.schema,
+                            )
+                        )
+                    },
+                    request_state=state_blob,
+                ),
+                None,
+            )
+
+        raw_state = getattr(ctx, "request_state", None)
+        try:
+            state = json.loads(raw_state) if isinstance(raw_state, str) else None
+        except json.JSONDecodeError:
+            state = None
+        if not isinstance(state, dict) or (
+            state.get("plan_id") != plan.plan_id
+            or state.get("payload_digest") != plan.payload_digest
+            or state.get("actor_key") != effective_actor.principal_key
+            or state.get("target") != list(resolved.as_tuple())
+        ):
+            return (
+                False,
+                envelope_err(
+                    ErrorType.WRITE_CONFLICT,
+                    "Confirmation state does not match the persisted write plan or active target.",
+                    retryable=False,
+                    source="confirm_write_tool",
+                    details={"reason_code": "ELICITATION_STATE_MISMATCH"},
+                ),
+                None,
+            )
+        requested_at = state.get("requested_at")
+        if isinstance(requested_at, int | float) and (time.time() - float(requested_at)) > timeout_seconds:
+            return (
+                False,
+                envelope_err(
+                    ErrorType.TIMEOUT,
+                    "Interactive confirmation timed out; the write plan was not executed.",
+                    retryable=True,
+                    source="confirm_write_tool",
+                    details={"reason_code": "ELICITATION_TIMEOUT"},
+                ),
+                None,
+            )
+        action, data = _decode_modern_elicit_response(responses[_CONFIRM_INPUT_KEY])
+    else:
+        if ctx is None or not hasattr(ctx, "elicit"):
+            return (
+                False,
+                envelope_err(
+                    ErrorType.FEATURE_DISABLED,
+                    "Interactive elicitation is enabled, but the MCP client context does not support elicit().",
+                    suggestion=(
+                        "Use a client that supports MCP elicitation or set HUGEGRAPH_MCP_CONFIRMATION_MODE=manual."
+                    ),
+                    retryable=False,
+                    source="confirm_write_tool",
+                    details={"reason_code": "ELICITATION_UNSUPPORTED"},
+                ),
+                None,
+            )
+
+        try:
+            response = await asyncio.wait_for(
+                ctx.elicit(message, response_type=bool),
+                timeout=timeout_seconds,
+            )
+        except TimeoutError:
+            return (
+                False,
+                envelope_err(
+                    ErrorType.TIMEOUT,
+                    "Interactive confirmation timed out; the write plan was not executed.",
+                    retryable=True,
+                    source="confirm_write_tool",
+                    details={"reason_code": "ELICITATION_TIMEOUT"},
+                ),
+                None,
+            )
+        except Exception as exc:
+            return (
+                False,
+                envelope_err(
+                    ErrorType.FEATURE_DISABLED,
+                    f"Interactive elicitation failed or is unsupported by the client: {exc}",
+                    retryable=False,
+                    source="confirm_write_tool",
+                    details={"reason_code": "ELICITATION_UNSUPPORTED"},
+                ),
+                None,
+            )
+
+        action = getattr(response, "action", None)
+        data = getattr(response, "data", response)
     store_ref = approval_store or get_default_approval_store()
     if action in {"decline", "cancel"} or data is not True:
         reason = "ELICITATION_CANCELLED" if action == "cancel" else "ELICITATION_DECLINED"

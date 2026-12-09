@@ -237,3 +237,41 @@ def test_task_tools_and_list_graphs_respect_admin_gate_and_sanitize(monkeypatch)
     bad_client = _FakeClient(graphs=_FakeGraphsManager('{"graphs": [123]}'))
     monkeypatch.setattr("hugegraph_mcp.tools.graph_discovery._build_client", lambda _cfg: bad_client)
     assert server.list_graphs_tool()["error"]["type"] == ErrorType.SERVER_ERROR.value
+
+
+def test_traverse_graph_deadline_matches_reported_budget_on_normal_and_snapshot_paths(monkeypatch):
+    from hugegraph_mcp.tools.traverse_graph import TRAVERSE_DEADLINE_SECONDS
+
+    monkeypatch.setenv("HUGEGRAPH_READ_TIMEOUT_SECONDS", "15")
+    client = _FakeClient()
+    monkeypatch.setattr("hugegraph_mcp.tools.traverse_graph._build_client", lambda _cfg: client)
+
+    normal = server.traverse_graph_tool(operation="neighbors", source_id="1:marko", max_depth=1, max_degree=5)
+    assert normal["ok"] is True
+    assert client.session.calls[-1]["deadline_seconds"] == TRAVERSE_DEADLINE_SECONDS
+    assert normal["data"]["budgets_applied"]["deadline_seconds"] == TRAVERSE_DEADLINE_SECONDS
+
+    snap = server.traverse_graph_tool(
+        operation="neighbors",
+        source_id="1:marko",
+        max_depth=1,
+        max_degree=5,
+        page_size=1,
+    )
+    assert snap["ok"] is True
+    assert client.session.calls[-1]["deadline_seconds"] == TRAVERSE_DEADLINE_SECONDS
+    assert snap["data"]["budgets_applied"]["deadline_seconds"] == TRAVERSE_DEADLINE_SECONDS
+
+    # Stricter read_timeout_seconds also caps both guard and reported budget.
+    monkeypatch.setenv("HUGEGRAPH_READ_TIMEOUT_SECONDS", "4")
+    strict = server.traverse_graph_tool(operation="neighbors", source_id="1:marko", max_depth=1, max_degree=5)
+    assert strict["ok"] is True
+    assert client.session.calls[-1]["deadline_seconds"] == 4.0
+    assert strict["data"]["budgets_applied"]["deadline_seconds"] == 4.0
+
+
+def test_apply_schema_tool_docstring_lists_schema_append_as_supported():
+    doc = server.apply_schema_tool.__doc__ or ""
+    assert "append_vertex_label" in doc
+    assert "append_edge_label" in doc
+    assert "schema append/eliminate" not in doc

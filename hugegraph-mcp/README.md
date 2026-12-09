@@ -276,6 +276,9 @@ Structured reads remain available. `generate_gremlin_tool(execute=false)` additi
 | `HUGEGRAPH_MCP_HTTP_HOST` | `127.0.0.1` | Bind host for HTTP/SSE transports |
 | `HUGEGRAPH_MCP_HTTP_PORT` | `8000` | Bind port for HTTP/SSE transports; range `1..65535` |
 | `HUGEGRAPH_MCP_HTTP_PATH` | `/mcp` | Endpoint path for HTTP transport |
+| `HUGEGRAPH_MCP_REQUIRE_AUTH` | `true` | Require Bearer authentication on HTTP/SSE transports (`0`/`false`/`no` disables auth; `/healthz` and `/readyz` remain unauthenticated) |
+| `HUGEGRAPH_MCP_BEARER_SECRET` | unset | Optional static shared-secret Bearer token for HTTP/SSE transports (takes precedence over OAuth2/JWKS when set) |
+| `HUGEGRAPH_MCP_BEARER_SCOPES` | `mcp:read,mcp:write` | Comma-separated scopes granted to requests authenticated via `HUGEGRAPH_MCP_BEARER_SECRET` |
 | `HUGEGRAPH_MCP_DEPLOYMENT` | `default` | Deployment identifier used in MCP Resource URIs |
 | `HUGEGRAPH_MCP_EVENT_BUS` | `memory` | In-process event bus backend for resource invalidation notifications |
 | `HUGEGRAPH_MCP_GRAPH_ROUTES` | unset | JSON route definitions. Public graph tools use the `default` route's connection and enforce its tenant, scope and readonly policy. The global readonly setting also applies. Tool arguments do not select other aliases. |

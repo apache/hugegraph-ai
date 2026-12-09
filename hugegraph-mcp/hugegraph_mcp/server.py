@@ -320,6 +320,23 @@ def _call_legacy_write_tool(
         if blocked is not None:
             return blocked
 
+    is_legacy_confirm = kwargs.get("mode") == "apply" or (
+        bool(kwargs.get("confirm")) and not kwargs.get("dry_run", True)
+    )
+    if is_legacy_confirm and requires_interactive_confirmation(_effective_config(), side_effect="write"):
+        return envelope_err(
+            ErrorType.FEATURE_DISABLED,
+            (f"{tool_name} legacy confirmation is disabled when HUGEGRAPH_MCP_CONFIRMATION_MODE=elicitation."),
+            suggestion=(
+                "Run dry_run to obtain a plan_id, then confirm via confirm_write_tool(plan_id=...) "
+                "so interactive elicitation runs, or set HUGEGRAPH_MCP_CONFIRMATION_MODE=manual."
+            ),
+            retryable=False,
+            source=tool_name,
+            details={"reason_code": "ELICITATION_REQUIRED", "tool": tool_name},
+            duration_ms=(time.perf_counter() - start) * 1000.0,
+        )
+
     resolution, error = resolve_optional_legacy_locator(
         plan_hash=plan_hash,
         nonce=nonce,
@@ -980,11 +997,12 @@ def apply_schema_tool(
     mode values:
     - design: schema design guidance; operations optional.
     - validate: validate operations against live schema.
-    - dry_run: validate exactly one P0a create operation and issue a persisted plan.
-    - apply: deprecated compatibility confirmation for one create operation.
+    - dry_run: validate one confirmable schema operation and issue a persisted plan.
+    - apply: deprecated compatibility confirmation for one confirmable schema operation.
       New clients confirm the returned plan_id with confirm_write_tool.
-      Supports create_property_key, create_vertex_label, create_edge_label.
-      Rejects create_index_label, schema append/eliminate, remove/drop.
+      Supports create_property_key, create_vertex_label, create_edge_label,
+      append_vertex_label, and append_edge_label.
+      Rejects create_index_label, schema eliminate, and remove/drop.
     """
     start = time.perf_counter()
     if mode == "apply" and ACTIVE_TOOLSET == "legacy":
@@ -1284,13 +1302,20 @@ def create_server(config: MCPConfig | None = None, *, toolset: str | None = None
         admin_mode=cfg.admin_mode,
     ):
         if tool_func is confirm_write_tool and requires_interactive_confirmation(cfg, side_effect="write"):
+            import mcp.types as mcp_types
 
-            async def _interactive_confirm_write_tool(plan_id: str, ctx: Context) -> dict:
+            async def _interactive_confirm_write_tool(
+                plan_id: str,
+                ctx: Context,
+            ) -> dict[str, Any] | mcp_types.InputRequiredResult:
                 """Confirm exactly one immutable server-persisted plan with interactive stdio elicitation."""
-                approved, err_env, _approval = await confirm_plan_via_elicitation(ctx, plan_id, cfg=cfg)
+                blocked = _write_actor_gate("confirm_write_tool")
+                if blocked is not None:
+                    return blocked
+                approved, err_or_input_req, _approval = await confirm_plan_via_elicitation(ctx, plan_id, cfg=cfg)
                 if not approved:
-                    assert err_env is not None
-                    return err_env
+                    assert err_or_input_req is not None
+                    return err_or_input_req
                 return await asyncio.to_thread(confirm_write_tool, plan_id)
 
             _interactive_confirm_write_tool.__name__ = "confirm_write_tool"

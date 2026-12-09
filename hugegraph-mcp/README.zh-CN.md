@@ -268,6 +268,9 @@ Schema 和图数据 dry-run 在操作数超过 200 或 payload 超过 1 MiB 时�
 | `HUGEGRAPH_MCP_HTTP_HOST` | `127.0.0.1` | HTTP/SSE 传输监听地址 |
 | `HUGEGRAPH_MCP_HTTP_PORT` | `8000` | HTTP/SSE 传输监听端口；范围 `1..65535` |
 | `HUGEGRAPH_MCP_HTTP_PATH` | `/mcp` | HTTP 传输端点路径 |
+| `HUGEGRAPH_MCP_REQUIRE_AUTH` | `true` | HTTP/SSE 传输是否强制要求 Bearer 认证（设为 `0`/`false`/`no` 关闭；`/healthz` 与 `/readyz` 保持免认证） |
+| `HUGEGRAPH_MCP_BEARER_SECRET` | 未设置 | 可选的 HTTP/SSE 静态共享密钥 Bearer Token（配置后优先于 OAuth2/JWKS） |
+| `HUGEGRAPH_MCP_BEARER_SCOPES` | `mcp:read,mcp:write` | 使用 `HUGEGRAPH_MCP_BEARER_SECRET` 认证时授予的逗号分隔权限作用域列表 |
 | `HUGEGRAPH_MCP_DEPLOYMENT` | `default` | MCP Resource URI 中的部署标识 |
 | `HUGEGRAPH_MCP_EVENT_BUS` | `memory` | 用于资源失效通知的进程内事件总线后端 |
 | `HUGEGRAPH_MCP_GRAPH_ROUTES` | 未设置 | JSON 路由定义。公开图工具使用 `default` 路由的连接，并检查租户、作用域和只读策略。全局只读设置也生效。工具参数不支持切换其他别名。 |

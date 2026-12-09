@@ -37,11 +37,63 @@ def effective_graphspace(graph_space: Optional[str]) -> str:
     return graph_space.strip() if isinstance(graph_space, str) and graph_space.strip() else "DEFAULT"
 
 
+def legacy_vid_index_name_parts(graph_name: str) -> tuple[str, ...]:
+    return (graph_name, "graph_vids")
+
+
 def vid_index_name_parts(graph_name: str, graph_space: Optional[str] = None) -> tuple[str, ...]:
     space = effective_graphspace(graph_space)
     if space == "DEFAULT":
-        return (graph_name, "graph_vids")
+        return legacy_vid_index_name_parts(graph_name)
     return (f"{len(space)}_{space}", graph_name, "graph_vids_ns")
+
+
+def _legacy_vid_index_owned_by_other_graphspace(graph_name: str, space: str) -> bool:
+    """Return True if the legacy path explicitly records metadata for another graphspace."""
+    legacy_meta = os.path.join(resource_path, *legacy_vid_index_name_parts(graph_name), _VID_META_FILE)
+    if not os.path.exists(legacy_meta):
+        return False
+    try:
+        with open(legacy_meta, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            recorded = data.get("graphspace")
+            if isinstance(recorded, str) and recorded.strip() and effective_graphspace(recorded) != space:
+                return True
+    except Exception:  # pylint: disable=broad-except
+        return False
+    return False
+
+
+def resolve_existing_vid_index_parts(
+    vector_index_class: type[VectorStoreBase],
+    graph_name: str,
+    graph_space: Optional[str] = None,
+) -> Optional[tuple[str, ...]]:
+    """Return the existing VID index name parts, falling back to legacy un-namespaced storage.
+
+    Pre-namespacing deployments stored non-``DEFAULT`` graphspace VID indexes under
+    ``(graph_name, "graph_vids")`` without a ``vid_index_meta.json`` owner file.
+    When the namespaced index does not yet exist, fall back to that legacy index
+    unless it is explicitly owned by another graphspace (e.g. ``DEFAULT``).
+    """
+    canonical = vid_index_name_parts(graph_name, graph_space)
+    exist_fn = getattr(vector_index_class, "exist", None)
+    if not callable(exist_fn):
+        return None
+    if exist_fn(*canonical):
+        return canonical
+    space = effective_graphspace(graph_space)
+    if space != "DEFAULT":
+        legacy = legacy_vid_index_name_parts(graph_name)
+        if exist_fn(*legacy) and not _legacy_vid_index_owned_by_other_graphspace(graph_name, space):
+            log.info(
+                "Falling back to legacy VID index %s for graphspace '%s' until rebuilt.",
+                "/".join(legacy),
+                space,
+            )
+            return legacy
+    return None
 
 
 def read_vid_index_meta(graph_name: str, graph_space: Optional[str] = None) -> Dict[str, Any]:
@@ -101,7 +153,12 @@ def _write_vid_index_meta(
 class BuildSemanticIndex:
     def __init__(self, embedding: BaseEmbedding, vector_index: type[VectorStoreBase]):
         self._index_parts = vid_index_name_parts(huge_settings.graph_name, huge_settings.graph_space)
-        self.vid_index = vector_index.from_name(embedding.get_embedding_dim(), *self._index_parts)
+        resolved_parts = resolve_existing_vid_index_parts(
+            vector_index, huge_settings.graph_name, huge_settings.graph_space
+        )
+        load_parts = resolved_parts or self._index_parts
+        self._migrated_from_legacy = load_parts != self._index_parts
+        self.vid_index = vector_index.from_name(embedding.get_embedding_dim(), *load_parts)
         self.embedding = embedding
         self.sm = SchemaManager(huge_settings.graph_name)
 
@@ -165,10 +222,12 @@ class BuildSemanticIndex:
                 log.debug("No update vertices to build vector index.")
             succeeded = True
         finally:
-            if added_count > 0 or removed_num > 0:
+            migrated = succeeded and self._migrated_from_legacy
+            if added_count > 0 or removed_num > 0 or migrated:
                 self.vid_index.save_index_by_name(*self._index_parts)
+                self._migrated_from_legacy = False
 
-            if added_count > 0 or removed_num > 0 or (succeeded and scan_complete):
+            if added_count > 0 or removed_num > 0 or migrated or (succeeded and scan_complete):
                 meta = _write_vid_index_meta(
                     huge_settings.graph_name,
                     huge_settings.graph_space,

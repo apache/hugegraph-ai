@@ -363,7 +363,7 @@ class TestBuildSemanticIndex(unittest.TestCase):
         index.save_index_by_name(self.temp_dir, "graph_vids")
 
         builder = BuildSemanticIndex(self.mock_embedding, FaissVectorIndex)
-        result = builder.run({"vertices": ["1:keep"]})
+        result = builder.run({"vertices": ["1:keep"], "vid_scan_complete": True})
 
         self.assertEqual(result["removed_vid_vector_num"], 1)
         self.assertEqual(result["added_vid_vector_num"], 0)
@@ -371,6 +371,114 @@ class TestBuildSemanticIndex(unittest.TestCase):
         reloaded = FaissVectorIndex.from_name(2, self.temp_dir, "graph_vids")
         self.assertEqual(reloaded.get_all_properties(), ["1:keep"])
         self.assertEqual(reloaded.search([0.0, 1.0], top_k=1), [])
+
+    def test_non_default_graphspace_falls_back_to_legacy_vid_index_and_migrates(self):
+        from hugegraph_llm.operators.index_op.build_semantic_index import (
+            legacy_vid_index_name_parts,
+            read_vid_index_meta,
+            resolve_existing_vid_index_parts,
+            vid_index_name_parts,
+        )
+        from hugegraph_llm.operators.index_op.semantic_id_query import SemanticIdQuery
+
+        self.mock_settings.graph_name = "app_graph"
+        self.mock_settings.graph_space = "tenant_a"
+        self.mock_embedding.get_embedding_dim.return_value = 2
+        self.mock_embedding.get_text_embedding.return_value = [1.0, 0.0]
+
+        with (
+            patch("hugegraph_llm.indices.vector_index.faiss_vector_store.resource_path", self.temp_dir),
+            patch("hugegraph_llm.operators.index_op.semantic_id_query.resource_path", self.temp_dir),
+            patch("hugegraph_llm.operators.index_op.semantic_id_query.huge_settings", self.mock_settings),
+            patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient"),
+        ):
+            legacy_parts = legacy_vid_index_name_parts("app_graph")
+            namespaced_parts = vid_index_name_parts("app_graph", "tenant_a")
+            legacy_index = FaissVectorIndex(2)
+            legacy_index.add([[1.0, 0.0]], ["1:alice"])
+            legacy_index.save_index_by_name(*legacy_parts)
+
+            # Before rebuild, SemanticIdQuery falls back to the legacy index instead of opening an empty one.
+            self.assertEqual(
+                resolve_existing_vid_index_parts(FaissVectorIndex, "app_graph", "tenant_a"),
+                legacy_parts,
+            )
+            query_op = SemanticIdQuery(self.mock_embedding, FaissVectorIndex, by="query", topk_per_query=5)
+            query_result = query_op.run({"query": "alice"})
+            self.assertEqual(query_result["match_vids"], ["1:alice"])
+
+            # Running BuildSemanticIndex migrates the legacy index to the namespaced path without re-embedding.
+            builder = BuildSemanticIndex(self.mock_embedding, FaissVectorIndex)
+            build_result = builder.run({"vertices": ["1:alice"], "vid_scan_complete": True})
+            self.assertEqual(build_result["added_vid_vector_num"], 0)
+            self.assertEqual(build_result["removed_vid_vector_num"], 0)
+            self.mock_embedding.get_texts_embeddings.assert_not_called()
+            self.assertTrue(FaissVectorIndex.exist(*namespaced_parts))
+            self.assertEqual(
+                resolve_existing_vid_index_parts(FaissVectorIndex, "app_graph", "tenant_a"),
+                namespaced_parts,
+            )
+            meta = read_vid_index_meta("app_graph", "tenant_a")
+            self.assertEqual(meta["graphspace"], "tenant_a")
+            self.assertEqual(meta["index_generation"], 1)
+
+    def test_non_default_graphspace_does_not_hijack_default_owned_legacy_index(self):
+        from hugegraph_llm.operators.index_op.build_semantic_index import (
+            _write_vid_index_meta,
+            legacy_vid_index_name_parts,
+            resolve_existing_vid_index_parts,
+        )
+
+        with patch("hugegraph_llm.indices.vector_index.faiss_vector_store.resource_path", self.temp_dir):
+            legacy_parts = legacy_vid_index_name_parts("shared_graph")
+            default_index = FaissVectorIndex(2)
+            default_index.add([[1.0, 0.0]], ["1:default_only"])
+            default_index.save_index_by_name(*legacy_parts)
+            _write_vid_index_meta(
+                "shared_graph",
+                "DEFAULT",
+                total_vids=1,
+                added_count=1,
+                removed_count=0,
+            )
+            self.assertIsNone(resolve_existing_vid_index_parts(FaissVectorIndex, "shared_graph", "tenant_b"))
+
+    def test_clean_all_graph_index_removes_legacy_index_for_non_default_graphspace(self):
+        from hugegraph_llm.operators.index_op.build_semantic_index import (
+            _write_vid_index_meta,
+            legacy_vid_index_name_parts,
+            vid_index_name_parts,
+        )
+        from hugegraph_llm.utils import graph_index_utils
+
+        self.mock_settings.graph_name = "clean_graph"
+        self.mock_settings.graph_space = "tenant_c"
+        legacy_parts = legacy_vid_index_name_parts("clean_graph")
+        ns_parts = vid_index_name_parts("clean_graph", "tenant_c")
+
+        with (
+            patch("hugegraph_llm.indices.vector_index.faiss_vector_store.resource_path", self.temp_dir),
+            patch("hugegraph_llm.config.resource_path", self.temp_dir),
+            patch.object(graph_index_utils, "huge_settings", self.mock_settings),
+            patch("hugegraph_llm.utils.vector_index_utils.get_vector_index_class", return_value=FaissVectorIndex),
+            patch.object(graph_index_utils.gr, "Info"),
+        ):
+            # Case 1: unowned legacy index + namespaced index are both cleaned.
+            idx = FaissVectorIndex(2)
+            idx.add([[1.0, 0.0]], ["1:v1"])
+            idx.save_index_by_name(*legacy_parts)
+            idx.save_index_by_name(*ns_parts)
+            graph_index_utils.clean_all_graph_index()
+            self.assertFalse(FaissVectorIndex.exist(*ns_parts))
+            self.assertFalse(FaissVectorIndex.exist(*legacy_parts))
+
+            # Case 2: DEFAULT-owned legacy index is preserved when cleaning tenant_c.
+            idx.save_index_by_name(*legacy_parts)
+            _write_vid_index_meta("clean_graph", "DEFAULT", total_vids=1, added_count=1, removed_count=0)
+            idx.save_index_by_name(*ns_parts)
+            graph_index_utils.clean_all_graph_index()
+            self.assertFalse(FaissVectorIndex.exist(*ns_parts))
+            self.assertTrue(FaissVectorIndex.exist(*legacy_parts))
 
 
 if __name__ == "__main__":

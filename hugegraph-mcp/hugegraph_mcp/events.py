@@ -131,11 +131,17 @@ class OutboxEventRelay:
         *,
         poll_interval_s: float = 0.5,
         initial_seq: int = 0,
+        prune_interval_s: float = 300.0,
+        outbox_max_age_s: float = 3600.0,
+        outbox_max_rows: int = 10_000,
     ) -> None:
         self._source = source
         self._event_bus = event_bus
         self._poll_interval_s = poll_interval_s
         self._last_seq = initial_seq
+        self._prune_interval_s = max(0.0, float(prune_interval_s))
+        self._outbox_max_age_s = max(0.0, float(outbox_max_age_s))
+        self._outbox_max_rows = max(0, int(outbox_max_rows))
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
 
@@ -153,10 +159,26 @@ class OutboxEventRelay:
                 dispatched += 1
         return dispatched
 
+    async def prune_once(self) -> int:
+        prune_fn = getattr(self._source, "prune_outbox", None)
+        if not callable(prune_fn):
+            return 0
+        return int(
+            await prune_fn(
+                max_age_seconds=self._outbox_max_age_s,
+                max_rows=self._outbox_max_rows,
+            )
+        )
+
     async def _run_loop(self) -> None:
+        next_prune_at = time.monotonic() + self._prune_interval_s if self._prune_interval_s > 0 else float("inf")
         while not self._stop_event.is_set():
             with contextlib.suppress(Exception):
                 await self.poll_once()
+            if self._prune_interval_s > 0 and time.monotonic() >= next_prune_at:
+                with contextlib.suppress(Exception):
+                    await self.prune_once()
+                next_prune_at = time.monotonic() + self._prune_interval_s
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self._poll_interval_s)
             except TimeoutError:

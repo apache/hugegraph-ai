@@ -100,3 +100,148 @@ def test_elicitation_accept_records_approval_and_checks_expiry_during_wait(tmp_p
     assert rec is not None
     assert rec.method == "stdio_elicitation"
     assert len(approvals.for_plan("wp-elicit-1")) == 1
+
+
+def test_modern_fastmcp_client_elicitation_accept_decline_cancel_and_unsupported(tmp_path, monkeypatch):
+    from fastmcp import Client
+    from fastmcp.client.elicitation import ElicitResult
+
+    from hugegraph_mcp import server
+
+    cfg, store, _plan = _save_issued_plan(tmp_path)
+    executed: list[str] = []
+
+    def _fake_confirm_write(*, plan_id: str) -> dict:
+        executed.append(plan_id)
+        return {"ok": True, "data": {"plan_id": plan_id, "status": "APPLIED"}, "error": None}
+
+    monkeypatch.setattr(server, "confirm_write", _fake_confirm_write)
+    mcp_server = server.create_server(cfg, toolset="core")
+
+    async def _run() -> None:
+        # 1. Client without elicitation capability gets clean ELICITATION_UNSUPPORTED without executing.
+        async with Client(mcp_server) as no_elicit_client:
+            res_unsup = await no_elicit_client.call_tool("confirm_write_tool", {"plan_id": "wp-elicit-1"})
+            assert res_unsup.data["ok"] is False
+            assert res_unsup.data["error"]["details"]["reason_code"] == "ELICITATION_UNSUPPORTED"
+            assert executed == []
+
+        # 2. Decline leaves plan ISSUED and does not execute.
+        async def _decline_handler(message, response_type, params, context):
+            assert "wp-elicit-1" in message
+            return ElicitResult(action="decline")
+
+        async with Client(mcp_server, elicitation_handler=_decline_handler) as decline_client:
+            res_declined = await decline_client.call_tool("confirm_write_tool", {"plan_id": "wp-elicit-1"})
+            assert res_declined.data["ok"] is False
+            assert res_declined.data["error"]["details"]["reason_code"] == "ELICITATION_DECLINED"
+            assert executed == []
+
+        # 3. Cancel leaves plan ISSUED and does not execute.
+        async def _cancel_handler(message, response_type, params, context):
+            return ElicitResult(action="cancel")
+
+        async with Client(mcp_server, elicitation_handler=_cancel_handler) as cancel_client:
+            res_cancelled = await cancel_client.call_tool("confirm_write_tool", {"plan_id": "wp-elicit-1"})
+            assert res_cancelled.data["ok"] is False
+            assert res_cancelled.data["error"]["details"]["reason_code"] == "ELICITATION_CANCELLED"
+            assert executed == []
+
+        # 4. Accept completes SEP-2322 InputRequiredResult round-trip and executes the write plan.
+        prompts_seen: list[str] = []
+
+        async def _accept_handler(message, response_type, params, context):
+            prompts_seen.append(message)
+            return True
+
+        async with Client(mcp_server, elicitation_handler=_accept_handler) as accept_client:
+            res_ok = await accept_client.call_tool("confirm_write_tool", {"plan_id": "wp-elicit-1"})
+            assert res_ok.data["ok"] is True
+            assert res_ok.data["data"]["status"] == "APPLIED"
+            assert prompts_seen and "wp-elicit-1" in prompts_seen[0]
+            assert executed == ["wp-elicit-1"]
+
+    asyncio.run(_run())
+    assert store.get_plan("wp-elicit-1").status is PlanStatus.ISSUED
+
+
+def test_elicitation_mode_rejects_legacy_confirmation_paths(tmp_path, monkeypatch):
+    from fastmcp import Client
+
+    from hugegraph_mcp import server
+
+    cfg = MCPConfig(
+        state_dir=tmp_path,
+        readonly=False,
+        confirmation_mode="elicitation",
+        transport="stdio",
+        core_profile="compat",
+    )
+    called: list[str] = []
+
+    def _forbid_exec(*args, **kwargs):
+        called.append("executed")
+        raise AssertionError("Legacy write workflow must not execute under elicitation mode")
+
+    monkeypatch.setattr(server, "manage_schema", _forbid_exec)
+    monkeypatch.setattr(server, "manage_graph_data", _forbid_exec)
+    monkeypatch.setattr(server, "mutate_graph_properties", _forbid_exec)
+
+    mcp_server = server.create_server(cfg, toolset="core")
+
+    async def _run() -> None:
+        async with Client(mcp_server) as client:
+            schema_res = await client.call_tool(
+                "apply_schema_tool",
+                {
+                    "mode": "apply",
+                    "operations": [{"type": "create_property_key", "name": "age", "data_type": "INT"}],
+                    "confirm": True,
+                },
+            )
+            assert schema_res.data["ok"] is False
+            assert schema_res.data["error"]["type"] == "FEATURE_DISABLED"
+            assert schema_res.data["error"]["details"]["reason_code"] == "ELICITATION_REQUIRED"
+
+            delete_res = await client.call_tool(
+                "delete_graph_data_tool",
+                {
+                    "change_plan": {"operations": [{"op": "delete_edge", "id": "e-1"}]},
+                    "dry_run": False,
+                    "confirm": True,
+                },
+            )
+            assert delete_res.data["ok"] is False
+            assert delete_res.data["error"]["type"] == "FEATURE_DISABLED"
+            assert delete_res.data["error"]["details"]["reason_code"] == "ELICITATION_REQUIRED"
+
+            mutate_res = await client.call_tool(
+                "mutate_graph_properties_tool",
+                {
+                    "target": "vertex",
+                    "operation": "append",
+                    "id": "1:alice",
+                    "properties": {"age": 30},
+                    "dry_run": False,
+                    "confirm": True,
+                },
+            )
+            assert mutate_res.data["ok"] is False
+            assert mutate_res.data["error"]["type"] == "FEATURE_DISABLED"
+            assert mutate_res.data["error"]["details"]["reason_code"] == "ELICITATION_REQUIRED"
+
+            ingest_res = await client.call_tool(
+                "import_graph_data_tool",
+                {
+                    "mode": "ingest",
+                    "graph_data": {"vertices": [], "edges": []},
+                    "dry_run": False,
+                    "confirm": True,
+                },
+            )
+            assert ingest_res.data["ok"] is False
+            assert ingest_res.data["error"]["type"] == "FEATURE_DISABLED"
+            assert ingest_res.data["error"]["details"]["reason_code"] == "ELICITATION_REQUIRED"
+
+    asyncio.run(_run())
+    assert called == []

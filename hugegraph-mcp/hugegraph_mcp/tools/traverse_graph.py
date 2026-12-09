@@ -297,7 +297,12 @@ def traverse_graph(
     try:
         client = _build_client(cfg)
         traverser = client.traverser()
-        budget = read_budget_from_config(cfg, max_items=effective_limit)
+        budget = read_budget_from_config(
+            cfg,
+            deadline_seconds=TRAVERSE_DEADLINE_SECONDS,
+            max_response_bytes=MAX_TRAVERSE_BYTES,
+            max_items=effective_limit,
+        )
         byte_budget = max(1, min(MAX_TRAVERSE_BYTES, budget.max_response_bytes))
         sess = getattr(client, "session", None) or getattr(client, "_session", None)
         guard = (
@@ -383,8 +388,8 @@ def traverse_graph(
                 "max_degree": max_degree,
                 "capacity": capacity,
                 "limit": effective_limit,
-                "max_response_bytes": min(MAX_TRAVERSE_BYTES, cfg.max_result_bytes),
-                "deadline_seconds": TRAVERSE_DEADLINE_SECONDS,
+                "max_response_bytes": byte_budget,
+                "deadline_seconds": budget.deadline_seconds,
             },
             "graph_target": {
                 "graph": cfg.graph,
@@ -428,6 +433,13 @@ def _traverse_with_snapshot_cursor(
     store = get_default_cursor_store()
     item_key = "paths" if operation == "paths" else "vertices"
     exhausted_backend = True
+    budget = read_budget_from_config(
+        cfg,
+        deadline_seconds=TRAVERSE_DEADLINE_SECONDS,
+        max_response_bytes=MAX_TRAVERSE_BYTES,
+        max_items=effective_limit,
+    )
+    byte_budget = max(1, min(MAX_TRAVERSE_BYTES, budget.max_response_bytes))
 
     if cursor is not None:
         try:
@@ -452,8 +464,6 @@ def _traverse_with_snapshot_cursor(
         try:
             client = _build_client(cfg)
             traverser = client.traverser()
-            budget = read_budget_from_config(cfg, max_items=effective_limit)
-            byte_budget = max(1, min(MAX_TRAVERSE_BYTES, budget.max_response_bytes))
             sess = getattr(client, "session", None) or getattr(client, "_session", None)
             guard = (
                 sess.request_guard(
@@ -564,8 +574,8 @@ def _traverse_with_snapshot_cursor(
                 "capacity": capacity,
                 "limit": effective_limit,
                 "page_size": page_size,
-                "max_response_bytes": min(MAX_TRAVERSE_BYTES, cfg.max_result_bytes),
-                "deadline_seconds": TRAVERSE_DEADLINE_SECONDS,
+                "max_response_bytes": byte_budget,
+                "deadline_seconds": budget.deadline_seconds,
             },
             "graph_target": {
                 "graph": cfg.graph,

@@ -50,6 +50,9 @@ def clean_all_graph_index():
     from ..config import index_settings, resource_path  # pylint: disable=import-outside-toplevel
     from ..operators.index_op.build_semantic_index import (  # pylint: disable=import-outside-toplevel
         _VID_META_FILE,
+        _legacy_vid_index_owned_by_other_graphspace,
+        effective_graphspace,
+        legacy_vid_index_name_parts,
         vid_index_name_parts,
     )
     from .vector_index_utils import get_vector_index_class  # pylint: disable=import-outside-toplevel
@@ -60,6 +63,13 @@ def clean_all_graph_index():
     meta_path = os.path.join(resource_path, *index_parts, _VID_META_FILE)
     if os.path.exists(meta_path):
         os.remove(meta_path)
+    space = effective_graphspace(huge_settings.graph_space)
+    if space != "DEFAULT" and not _legacy_vid_index_owned_by_other_graphspace(huge_settings.graph_name, space):
+        legacy_parts = legacy_vid_index_name_parts(huge_settings.graph_name)
+        vector_index.clean(*legacy_parts)
+        legacy_meta = os.path.join(resource_path, *legacy_parts, _VID_META_FILE)
+        if os.path.exists(legacy_meta):
+            os.remove(legacy_meta)
     vector_index.clean("gremlin_examples")
     log.warning("Clear graph index and text2gql index successfully!")
     gr.Info("Clear graph index and text2gql index successfully!")

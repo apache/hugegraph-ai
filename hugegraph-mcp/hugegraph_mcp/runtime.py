@@ -233,10 +233,17 @@ def create_runtime_lifespan(
             fanout_task = asyncio.create_task(_fanout_events(runtime))
             await asyncio.sleep(0)
             if isinstance(runtime.plan_store, OutboxSource):
+                initial_seq = 0
+                latest_seq_fn = getattr(runtime.plan_store, "latest_outbox_seq", None)
+                if callable(latest_seq_fn):
+                    initial_seq = int(await latest_seq_fn())
                 runtime.outbox_relay = OutboxEventRelay(
                     runtime.plan_store,
                     runtime.event_bus,
+                    initial_seq=initial_seq,
                 )
+                with contextlib.suppress(Exception):
+                    await runtime.outbox_relay.prune_once()
                 runtime.outbox_relay.start()
             runtime.ready = True
             artifact_sweep_task = asyncio.create_task(_sweep_expired_artifacts(runtime, artifact_sweep_interval_s))

@@ -120,6 +120,7 @@ ALTER TABLE event_outbox
     ADD COLUMN IF NOT EXISTS txid BIGINT NOT NULL DEFAULT txid_current();
 
 CREATE INDEX IF NOT EXISTS idx_event_outbox_created ON event_outbox (seq);
+CREATE INDEX IF NOT EXISTS idx_event_outbox_created_at ON event_outbox (created_at);
 CREATE INDEX IF NOT EXISTS idx_event_outbox_txid ON event_outbox (seq, txid);
 """
 
@@ -171,6 +172,57 @@ class PostgresPlanStore:
         if self._pool is None:
             self._pool = _create_psycopg_pool(self._dsn)
         return self._pool
+
+    async def latest_outbox_seq(self) -> int:
+        pool = self._require_pool()
+        conn = await pool.acquire()
+        try:
+            row = await conn.fetchone("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM event_outbox")
+            if row and row.get("max_seq") is not None:
+                return int(row["max_seq"])
+            return 0
+        finally:
+            await pool.release(conn)
+
+    async def prune_outbox(
+        self,
+        *,
+        max_age_seconds: float = 3600.0,
+        max_rows: int = 10_000,
+        batch_limit: int = 1000,
+    ) -> int:
+        pool = self._require_pool()
+        conn = await pool.acquire()
+        err: BaseException | None = None
+        try:
+            cutoff_age = max(0.0, float(max_age_seconds))
+            keep_rows = max(0, int(max_rows))
+            batch = max(1, int(batch_limit))
+            rows = await conn.fetchall(
+                """
+                WITH doomed AS (
+                    SELECT seq
+                    FROM event_outbox
+                    WHERE created_at < NOW() - (%s * INTERVAL '1 second')
+                       OR seq <= COALESCE(
+                           (SELECT seq FROM event_outbox ORDER BY seq DESC OFFSET %s LIMIT 1),
+                           0
+                       )
+                    ORDER BY seq ASC
+                    LIMIT %s
+                )
+                DELETE FROM event_outbox
+                WHERE seq IN (SELECT seq FROM doomed)
+                RETURNING seq
+                """,
+                (cutoff_age, keep_rows, batch),
+            )
+            return len(rows)
+        except BaseException as exc:
+            err = exc
+            raise
+        finally:
+            await pool.release(conn, err)
 
     async def fetch_outbox_since(
         self,

@@ -196,3 +196,135 @@ def test_read_schema_resource_skips_duplicate_truncation(monkeypatch: pytest.Mon
     payload = json.loads(raw_json)
     assert payload["schema_fingerprint"] == "fp-precomputed"
     assert payload["truncated"] is False
+
+
+def test_runtime_outbox_relay_starts_at_max_seq_and_prunes_history(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import hugegraph_mcp.runtime as runtime_mod
+    from hugegraph_mcp.events import ResourceEvent
+    from hugegraph_mcp.runtime import create_runtime_lifespan
+
+    old_events = [
+        (
+            seq,
+            ResourceEvent.create(
+                deployment="default",
+                graphspace="DEFAULT",
+                graph="hugegraph",
+                uri="hugegraph://default/DEFAULT/hugegraph/schema",
+                kind="updated",
+                resource_version=seq,
+            ),
+        )
+        for seq in (1, 2, 3)
+    ]
+    new_event = (
+        4,
+        ResourceEvent.create(
+            deployment="default",
+            graphspace="DEFAULT",
+            graph="hugegraph",
+            uri="hugegraph://default/DEFAULT/hugegraph/summary",
+            kind="updated",
+            resource_version=4,
+        ),
+    )
+
+    class _FakeOutboxPlanStore:
+        def __init__(self) -> None:
+            self.rows = list(old_events)
+            self.prune_calls: list[dict[str, Any]] = []
+
+        async def prepare(self) -> None:
+            return None
+
+        async def check_ready(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+        async def latest_outbox_seq(self) -> int:
+            return max((seq for seq, _ in self.rows), default=0)
+
+        async def fetch_outbox_since(self, after_seq: int, *, limit: int = 100):
+            return [(seq, ev) for seq, ev in self.rows if seq > after_seq][:limit]
+
+        async def prune_outbox(self, *, max_age_seconds: float = 3600.0, max_rows: int = 10_000) -> int:
+            self.prune_calls.append({"max_age_seconds": max_age_seconds, "max_rows": max_rows})
+            return 2
+
+    fake_store = _FakeOutboxPlanStore()
+    cfg = MCPConfig(state_dir=tmp_path)
+    original_build = runtime_mod.build_runtime
+
+    def _build_with_fake_store(config: MCPConfig | None = None):
+        rt = original_build(config)
+        rt.plan_store = fake_store  # type: ignore[assignment]
+        return rt
+
+    monkeypatch.setattr(runtime_mod, "build_runtime", _build_with_fake_store)
+
+    async def _run() -> None:
+        lifespan = create_runtime_lifespan(cfg)
+        async with lifespan(None) as rt:
+            assert rt.outbox_relay is not None
+            assert rt.outbox_relay.last_seq == 3
+            assert len(fake_store.prune_calls) == 1
+            await asyncio.sleep(0.05)
+            # Historical events (1..3) must not be replayed on startup.
+            assert rt.event_bus.recent_events() == []
+            # Subsequent events (>3) must still be delivered.
+            fake_store.rows.append(new_event)
+            dispatched = await rt.outbox_relay.poll_once()
+            assert dispatched == 1
+            assert rt.outbox_relay.last_seq == 4
+            assert [ev.resource_version for ev in rt.event_bus.recent_events()] == [4]
+
+    asyncio.run(_run())
+
+
+def test_postgres_plan_store_latest_outbox_seq_and_prune_outbox() -> None:
+    from hugegraph_mcp.stores.postgres import PostgresPlanStore
+
+    executed: list[tuple[str, tuple[Any, ...]]] = []
+
+    class _FakeConn:
+        async def execute(self, query: str, params: tuple[Any, ...] = ()) -> Any:
+            executed.append((query, params))
+
+        async def fetchone(self, query: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+            executed.append((query, params))
+            return {"max_seq": 42}
+
+        async def fetchall(self, query: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+            executed.append((query, params))
+            return [{"seq": 1}, {"seq": 2}]
+
+    class _FakePool:
+        def __init__(self) -> None:
+            self.released: list[BaseException | None] = []
+
+        async def acquire(self):
+            return _FakeConn()
+
+        async def release(self, conn, exc: BaseException | None = None) -> None:
+            self.released.append(exc)
+
+        async def close(self) -> None:
+            return None
+
+    pool = _FakePool()
+    store = PostgresPlanStore("postgresql://user:pass@localhost/db", pool=pool)
+
+    async def _run() -> None:
+        assert await store.latest_outbox_seq() == 42
+        pruned = await store.prune_outbox(max_age_seconds=120.0, max_rows=500, batch_limit=50)
+        assert pruned == 2
+
+    asyncio.run(_run())
+    assert "COALESCE(MAX(seq), 0)" in executed[0][0]
+    assert "DELETE FROM event_outbox" in executed[1][0]
+    assert executed[1][1] == (120.0, 500, 50)
+    assert pool.released == [None, None]

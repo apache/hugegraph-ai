@@ -162,3 +162,88 @@ def test_later_writer_cannot_publish_ahead_of_uncommitted_outbox_row():
             await store.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_live_postgres_outbox_startup_cursor_and_prune(tmp_path):
+    psycopg = pytest.importorskip("psycopg")
+    pytest.importorskip("psycopg_pool")
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+    from hugegraph_mcp.config import MCPConfig
+    from hugegraph_mcp.runtime import create_runtime_lifespan
+
+    deployment = f"outbox_prune_{uuid.uuid4().hex[:8]}"
+
+    async def run() -> None:
+        writer = PostgresPlanStore(PG_DSN, deployment_id=deployment)
+        try:
+            await writer.prepare()
+            old_evt = ResourceEvent.create(
+                deployment=deployment,
+                graphspace="DEFAULT",
+                graph="hugegraph",
+                uri=f"hugegraph://{deployment}/DEFAULT/hugegraph/schema",
+                kind="updated",
+                resource_version=1,
+            )
+            async with await psycopg.AsyncConnection.connect(PG_DSN) as conn:
+                await writer._insert_outbox_events(conn, [old_evt])
+                # Backdate the inserted event beyond default 1h retention so startup prune deletes it.
+                await conn.execute(
+                    "UPDATE event_outbox SET created_at = NOW() - INTERVAL '2 hours' WHERE event_id = %s",
+                    (old_evt.event_id,),
+                )
+                await conn.commit()
+
+            max_before = await writer.latest_outbox_seq()
+            assert max_before >= 1
+
+            cfg = MCPConfig(
+                state_dir=tmp_path,
+                plan_store_backend="postgres",
+                plan_store_dsn=PG_DSN,
+                deployment_id=deployment,
+            )
+            lifespan = create_runtime_lifespan(cfg)
+            async with lifespan(None) as rt:
+                assert rt.outbox_relay is not None
+                assert rt.outbox_relay.last_seq >= max_before
+                await asyncio.sleep(0.05)
+                # Startup must not replay historical events.
+                assert all(e.event_id != old_evt.event_id for e in rt.event_bus.recent_events())
+
+                # Backdated old event must have been pruned by startup prune_once().
+                async with await psycopg.AsyncConnection.connect(PG_DSN) as conn:
+                    cur = await conn.execute(
+                        "SELECT COUNT(*) FROM event_outbox WHERE event_id = %s",
+                        (old_evt.event_id,),
+                    )
+                    row = await cur.fetchone()
+                    assert row is not None and int(row[0]) == 0
+
+                # New event committed after startup must still be delivered.
+                new_evt = ResourceEvent.create(
+                    deployment=deployment,
+                    graphspace="DEFAULT",
+                    graph="hugegraph",
+                    uri=f"hugegraph://{deployment}/DEFAULT/hugegraph/summary",
+                    kind="updated",
+                    resource_version=2,
+                )
+                async with await psycopg.AsyncConnection.connect(PG_DSN) as conn:
+                    await writer._insert_outbox_events(conn, [new_evt])
+                    await conn.commit()
+
+                delivered = await rt.outbox_relay.poll_once()
+                assert delivered >= 1
+                assert any(e.event_id == new_evt.event_id for e in rt.event_bus.recent_events())
+
+                # Direct prune_outbox with max_rows=0 cleans up cleanly on real Postgres.
+                pruned = await writer.prune_outbox(max_age_seconds=0.0, max_rows=10_000, batch_limit=500)
+                assert pruned >= 1
+        finally:
+            await writer.close()
+
+    asyncio.run(run())

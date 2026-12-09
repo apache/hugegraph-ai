@@ -423,7 +423,8 @@ def test_live_e2e_phases_0_to_6_against_real_hugegraph_and_postgres(monkeypatch,
             return ElicitResult(action="decline", content=False)
 
         elicit_prop = f"e2e_elicit_{suffix}"
-        async with Client(elicit_server, elicitation_handler=_handler, mode="legacy") as e_client:
+        # Test modern 2026-07-28 default FastMCP Client (SEP-2322 InputRequiredResult) against real HugeGraph
+        async with Client(elicit_server, elicitation_handler=_handler) as e_client:
             prep_elicit = _extract_tool_json(
                 await e_client.call_tool(
                     "prepare_write_tool",
@@ -449,10 +450,14 @@ def test_live_e2e_phases_0_to_6_against_real_hugegraph_and_postgres(monkeypatch,
             assert declined["ok"] is False, declined
             assert len(prompts_seen) == 1, declined
 
-            schema_before = _extract_tool_json(await e_client.call_tool("inspect_schema_tool", {}))
-            assert schema_before["ok"] is True, schema_before
-            pk_names_before = {pk["name"] for pk in schema_before["data"]["summary"]["property_keys"]}
-            assert elicit_prop not in pk_names_before
+            schema_before = _extract_tool_json(
+                await e_client.call_tool(
+                    "inspect_schema_tool",
+                    {"filter_kind": "property_key", "filter_name": elicit_prop},
+                )
+            )
+            assert schema_before["ok"] is False, schema_before
+            assert schema_before["error"]["type"] == "NOT_FOUND"
 
             # Accept second -> executes real HugeGraph write
             decision["accept"] = True
@@ -461,10 +466,37 @@ def test_live_e2e_phases_0_to_6_against_real_hugegraph_and_postgres(monkeypatch,
             assert accepted["data"]["status"] == "APPLIED"
             assert len(prompts_seen) == 2
 
-            schema_after = _extract_tool_json(await e_client.call_tool("inspect_schema_tool", {}))
+            schema_after = _extract_tool_json(
+                await e_client.call_tool(
+                    "inspect_schema_tool",
+                    {"filter_kind": "property_key", "filter_name": elicit_prop},
+                )
+            )
             assert schema_after["ok"] is True, schema_after
-            pk_names_after = {pk["name"] for pk in schema_after["data"]["summary"]["property_keys"]}
-            assert elicit_prop in pk_names_after
+            assert schema_after["data"]["filtered"]["name"] == elicit_prop
+
+        # Verify compat-profile legacy confirmation cannot bypass elicitation mode against real HugeGraph
+        compat_elicit_cfg = dc_replace(elicit_cfg, core_profile="compat")
+        compat_elicit_server = server.create_server(compat_elicit_cfg)
+        async with Client(compat_elicit_server) as compat_client:
+            bypass_res = _extract_tool_json(
+                await compat_client.call_tool(
+                    "apply_schema_tool",
+                    {
+                        "mode": "apply",
+                        "operations": [
+                            {
+                                "type": "create_property_key",
+                                "name": f"e2e_bypass_{suffix}",
+                                "data_type": "TEXT",
+                            }
+                        ],
+                        "confirm": True,
+                    },
+                )
+            )
+            assert bypass_res["ok"] is False, bypass_res
+            assert bypass_res["error"]["details"]["reason_code"] == "ELICITATION_REQUIRED"
 
     asyncio.run(_run_elicitation_flow())
     monkeypatch.setenv("HUGEGRAPH_MCP_CONFIRMATION_MODE", "manual")

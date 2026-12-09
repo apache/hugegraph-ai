@@ -40,7 +40,7 @@ def graph_rag_query(
     topk_return_results: int = 20,
     vector_dis_threshold: float = 0.9,
     topk_per_keyword: int = 1,
-    gremlin_tmpl_num: int = 1,
+    gremlin_tmpl_num: int = -1,
     rerank_method: str = "bleu",
     near_neighbor_first: bool = False,
     custom_priority_info: str = "",
@@ -73,6 +73,10 @@ def graph_rag_query(
     cfg = MCPConfig.from_env()
     if not cfg.ai_graph_readonly:
         return _readonly_boundary_error()
+    if gremlin_tmpl_num >= 0 and not cfg.ai_generated_gremlin:
+        # Generated Gremlin is executed and materialized by HugeGraph-AI
+        # before this tool can apply its output guard.
+        return _generated_gremlin_disabled_error()
 
     bounded_max_graph_items, max_graph_warning = _bounded_limit(
         "max_graph_items",
@@ -351,6 +355,22 @@ def _graph_target_error(data: dict[str, Any], cfg: MCPConfig) -> dict[str, Any] 
             },
         )
     return None
+
+
+def _generated_gremlin_disabled_error() -> dict[str, Any]:
+    return envelope_err(
+        ErrorType.FEATURE_DISABLED,
+        "GraphRAG generated Gremlin execution is disabled.",
+        suggestion=(
+            "Configure HugeGraph-AI and the HugeGraph server with an execution timeout and "
+            "result/byte budget, then set HUGEGRAPH_MCP_AI_GENERATED_GREMLIN=true. "
+            "Use gremlin_tmpl_num=-1 to rely on the subgraph fallback instead."
+        ),
+        details={
+            "required_env": {"HUGEGRAPH_MCP_AI_GENERATED_GREMLIN": "true"},
+            "reason": "generated_gremlin_hard_budget_missing",
+        },
+    )
 
 
 def _readonly_boundary_error() -> dict[str, Any]:

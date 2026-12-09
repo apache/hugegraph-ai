@@ -219,6 +219,7 @@ Structured reads remain available. `generate_gremlin_tool(execute=false)` additi
 | `HUGEGRAPH_MCP_READONLY` | `true` | Disable all controlled writes when true |
 | `HUGEGRAPH_MCP_ALLOW_AI` | `false` | Allow HugeGraph-AI calls |
 | `HUGEGRAPH_MCP_AI_GRAPH_READONLY` | `false` | Assert that HugeGraph-AI uses a read-only HugeGraph principal; required before GraphRAG execution tools are enabled |
+| `HUGEGRAPH_MCP_AI_GENERATED_GREMLIN` | `false` | Allow HugeGraph-AI to execute generated Gremlin; enable only when the server has an execution timeout and result/byte budget |
 | `HUGEGRAPH_MCP_ADMIN_MODE` | `false` | Enable eligible admin/debug tools |
 | `HUGEGRAPH_AI_URL` | `http://127.0.0.1:8001` | HugeGraph-AI URL |
 | `HUGEGRAPH_AI_TOKEN` | unset | Optional HugeGraph-AI bearer token |
@@ -255,10 +256,11 @@ An unset, null, empty, or whitespace-only AI graphspace is equivalent to
 `GRAPH_SPACE=DEFAULT` for target validation. This comparison does not change
 stored configuration. The `graph_vids` index is scoped by graphspace and the
 full server endpoint, including any proxy path, so two targets cannot reuse
-each other's vertex ids. Rebuild the index once after upgrading; the builder
-removes the old bare-name index.
+each other's vertex ids. Rebuild the index once after upgrading; the old
+bare-name index is kept for older instances and is only removed by an explicit
+index clean.
 
-GraphRAG execution calls model-generated Gremlin inside the AI service, so it is disabled unless you configure the AI service with a HugeGraph principal that has read-only permissions and then set `HUGEGRAPH_MCP_AI_GRAPH_READONLY=true`. Never set this assertion when the AI service uses writable credentials. GraphRAG requests send the MCP target's graph, graphspace and server URL, and the AI service rejects a mismatch before executing the recall. When MCP and the AI service reach the same server under different hostnames, set `HUGEGRAPH_MCP_AI_GRAPH_URL` to the AI-side `GRAPH_URL`; otherwise both sides must use exactly the same endpoint spelling. For example, the Docker setup uses `http://server:8080` inside the AI container and `http://127.0.0.1:8080` on the host.
+GraphRAG execution calls model-generated Gremlin inside the AI service, so it is disabled unless you configure the AI service with a HugeGraph principal that has read-only permissions and then set `HUGEGRAPH_MCP_AI_GRAPH_READONLY=true`. Never set this assertion when the AI service uses writable credentials. GraphRAG requests send the MCP target's graph, graphspace and server URL, and the AI service rejects a mismatch before executing the recall. Generated Gremlin stays disabled (`gremlin_tmpl_num=-1`, subgraph fallback) unless `HUGEGRAPH_MCP_AI_GENERATED_GREMLIN=true` asserts a server-side execution timeout and result/byte budget. When MCP and the AI service reach the same server under different hostnames, set `HUGEGRAPH_MCP_AI_GRAPH_URL` to the AI-side `GRAPH_URL`; otherwise both sides must use exactly the same endpoint spelling. For example, the Docker setup uses `http://server:8080` inside the AI container and `http://127.0.0.1:8080` on the host.
 
 Refresh requires MCP writes enabled, admin mode, AI enabled, and `confirm=true`.
 For the current AI source, also set `ENABLE_LOGIN=true` and

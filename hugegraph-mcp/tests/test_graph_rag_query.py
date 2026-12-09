@@ -23,6 +23,7 @@ from hugegraph_mcp.tools import graph_rag_query as graph_rag_query_module
 @pytest.fixture(autouse=True)
 def _allow_ai_graph_readonly(monkeypatch):
     monkeypatch.setenv("HUGEGRAPH_MCP_AI_GRAPH_READONLY", "true")
+    monkeypatch.setenv("HUGEGRAPH_MCP_AI_GENERATED_GREMLIN", "true")
     monkeypatch.setattr(config_module, "_CONFIG_CACHE", None)
     yield
     monkeypatch.setattr(config_module, "_CONFIG_CACHE", None)
@@ -52,7 +53,7 @@ def _default_payload(**overrides):
         "topk_return_results": 20,
         "vector_dis_threshold": 0.9,
         "topk_per_keyword": 1,
-        "gremlin_tmpl_num": 1,
+        "gremlin_tmpl_num": -1,
         "rerank_method": "bleu",
         "near_neighbor_first": False,
         "custom_priority_info": "",
@@ -154,6 +155,32 @@ def test_graph_rag_query_rejects_invalid_parameters(monkeypatch, overrides, fiel
     assert result["error"]["type"] == ErrorType.VALIDATION_ERROR.value
     assert result["error"]["details"]["field"] == field
     post.assert_not_called()
+
+
+def test_graph_rag_query_disables_generated_gremlin_without_opt_in(monkeypatch):
+    monkeypatch.delenv("HUGEGRAPH_MCP_AI_GENERATED_GREMLIN", raising=False)
+    monkeypatch.setattr(config_module, "_CONFIG_CACHE", None)
+    post = Mock()
+    monkeypatch.setattr(graph_rag_query_module, "post", post)
+
+    result = graph_rag_query_module.graph_rag_query("query", gremlin_tmpl_num=1)
+
+    assert result["ok"] is False
+    assert result["error"]["type"] == ErrorType.FEATURE_DISABLED.value
+    assert result["error"]["details"]["reason"] == "generated_gremlin_hard_budget_missing"
+    post.assert_not_called()
+
+
+def test_graph_rag_query_defaults_to_subgraph_only(monkeypatch):
+    monkeypatch.delenv("HUGEGRAPH_MCP_AI_GENERATED_GREMLIN", raising=False)
+    monkeypatch.setattr(config_module, "_CONFIG_CACHE", None)
+    post = Mock(return_value=_recall_ok())
+    monkeypatch.setattr(graph_rag_query_module, "post", post)
+
+    result = graph_rag_query_module.graph_rag_query("query")
+
+    assert result["ok"] is True
+    post.assert_called_once_with("/rag/graph", json=_default_payload(query="query"))
 
 
 def test_graph_rag_query_accepts_non_positive_template_num(monkeypatch):

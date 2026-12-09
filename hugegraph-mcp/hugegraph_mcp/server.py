@@ -395,7 +395,7 @@ def graph_rag_query_tool(
     topk_return_results: int = 20,
     vector_dis_threshold: float = 0.9,
     topk_per_keyword: int = 1,
-    gremlin_tmpl_num: int = 1,
+    gremlin_tmpl_num: int = -1,
     rerank_method: str = "bleu",
     near_neighbor_first: bool = False,
     custom_priority_info: str = "",
@@ -408,7 +408,10 @@ def graph_rag_query_tool(
     ``graph_recall`` payload in the standard MCP envelope. Requires
     HUGEGRAPH_MCP_ALLOW_AI=true, HUGEGRAPH_MCP_AI_GRAPH_READONLY=true (the
     AI service must use a read-only HugeGraph principal), and a reachable
-    HugeGraph-AI service. No HugeGraph writes are performed by MCP itself.
+    HugeGraph-AI service. Generated Gremlin is disabled unless
+    HUGEGRAPH_MCP_AI_GENERATED_GREMLIN=true asserts a server-side execution
+    budget; the default uses the subgraph fallback. No HugeGraph writes are
+    performed by MCP itself.
     """
     return _call_public_tool(
         "graph_rag_query_tool",

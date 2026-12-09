@@ -86,7 +86,6 @@ class BuildSemanticIndex:
 
         if removed_num or added_vids:
             self.vid_index.save_index_by_name(self.index_name, "graph_vids")
-            self._remove_legacy_index()
         else:
             log.debug("No vertex index changes to save.")
         context.update(
@@ -96,13 +95,3 @@ class BuildSemanticIndex:
             }
         )
         return context
-
-    def _remove_legacy_index(self) -> None:
-        """Remove the pre-scoping index so it cannot serve another target."""
-
-        if self.index_name == self.graph_name:
-            return
-        try:
-            self.vid_index.clean(self.graph_name, "graph_vids")
-        except Exception as exc:  # pylint: disable=broad-exception-caught
-            log.warning("Unable to remove the legacy graph_vids index: %s", exc)

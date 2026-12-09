@@ -22,8 +22,8 @@ address the same ``graph_vids`` index.  The key includes the graphspace and the
 full HugeGraph endpoint (including a proxy path) because two deployments can
 serve graphs with the same name, and the Python client preserves proxy
 prefixes that may route to different servers.  Indexes built by older versions
-used the bare graph name; rebuild the index once after upgrading.  The builder
-and clean paths still remove that legacy name so it cannot be reused.
+used the bare graph name; rebuild the index once after upgrading.  The legacy
+name is retained for older instances and is only removed by an explicit clean.
 """
 
 import hashlib

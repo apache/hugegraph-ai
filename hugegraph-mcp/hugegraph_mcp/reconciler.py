@@ -20,6 +20,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from hugegraph_mcp.envelope import ErrorType, envelope_err
+from hugegraph_mcp.graph_routes import GraphRouteError
 from hugegraph_mcp.plan_store import (
     PlanStore,
     PlanTransitionError,
@@ -93,7 +94,14 @@ class WriteReconciler:
                 retryable=False,
                 details={"reason_code": "LEGACY_PLAN_NOT_RECONCILABLE"},
             )
-        target = resolve_target_from_config()
+        try:
+            target = resolve_target_from_config()
+        except GraphRouteError as exc:
+            return envelope_err(
+                ErrorType.VALIDATION_ERROR,
+                f"Invalid graph route configuration: {exc!s}",
+                retryable=False,
+            )
         mismatch = target_mismatch_details(target, record)
         if mismatch is not None:
             return envelope_err(

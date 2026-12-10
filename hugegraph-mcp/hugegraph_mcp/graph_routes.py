@@ -112,6 +112,8 @@ class GraphRouteRegistry:
                 raise GraphRouteError(f"Invalid HUGEGRAPH_MCP_GRAPH_ROUTES JSON: {exc}") from exc
             if not isinstance(parsed, list):
                 raise GraphRouteError("HUGEGRAPH_MCP_GRAPH_ROUTES must be a JSON array")
+            if not parsed:
+                raise GraphRouteError("HUGEGRAPH_MCP_GRAPH_ROUTES must define at least one graph route")
             for item in parsed:
                 if not isinstance(item, Mapping):
                     raise GraphRouteError("Each graph route entry must be a JSON object")
@@ -135,22 +137,21 @@ class GraphRouteRegistry:
                         readonly=effective.readonly or bool(item.get("readonly", False)),
                     )
                 )
+            return cls(routes, default_alias="default")
 
-        if not any(route.alias == "default" for route in routes):
-            routes.insert(
-                0,
-                GraphRoute(
-                    alias="default",
-                    deployment_id=effective.deployment_id,
-                    graph_url=effective.url,
-                    graphspace=effective.graphspace or "DEFAULT",
-                    graph_name=effective.graph,
-                    user=effective.user,
-                    password=effective.password,
-                    route_version=1,
-                    readonly=effective.readonly,
-                ),
+        routes.append(
+            GraphRoute(
+                alias="default",
+                deployment_id=effective.deployment_id,
+                graph_url=effective.url,
+                graphspace=effective.graphspace or "DEFAULT",
+                graph_name=effective.graph,
+                user=effective.user,
+                password=effective.password,
+                route_version=1,
+                readonly=effective.readonly,
             )
+        )
         return cls(routes, default_alias="default")
 
     def list_aliases(self) -> tuple[str, ...]:

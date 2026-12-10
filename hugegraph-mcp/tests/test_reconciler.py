@@ -236,12 +236,19 @@ def test_reconcile_fails_closed_when_plan_matches_non_default_alias(tmp_path, mo
         json.dumps(
             [
                 {
+                    "alias": "default",
+                    "graph_url": "http://127.0.0.1:8080",
+                    "graph_name": "graph_b",
+                    "graphspace": "DEFAULT",
+                    "user": "admin",
+                },
+                {
                     "alias": "alias_a",
                     "graph_url": "http://127.0.0.1:8080",
                     "graph_name": "hugegraph",
                     "graphspace": "DEFAULT",
                     "user": "admin",
-                }
+                },
             ]
         ),
     )
@@ -278,12 +285,19 @@ def test_reconcile_succeeds_when_bound_default_target_matches_plan(tmp_path, mon
         json.dumps(
             [
                 {
+                    "alias": "default",
+                    "graph_url": "http://127.0.0.1:8080",
+                    "graph_name": "hugegraph",
+                    "graphspace": "DEFAULT",
+                    "user": "admin",
+                },
+                {
                     "alias": "alias_b",
                     "graph_url": "http://127.0.0.1:8080",
                     "graph_name": "graph_b",
                     "graphspace": "DEFAULT",
                     "user": "admin",
-                }
+                },
             ]
         ),
     )

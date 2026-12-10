@@ -130,6 +130,7 @@ def test_default_registry_fails_closed_for_unverified_graph_creates():
 
 
 def test_executor_persists_vertex_ids_before_dependent_edge(monkeypatch, tmp_path):
+    monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
     plan = _import_plan()
     store = SQLitePlanStore(tmp_path / "state")
     store.save_plan(plan)

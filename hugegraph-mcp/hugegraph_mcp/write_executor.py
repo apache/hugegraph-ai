@@ -23,6 +23,8 @@ from dataclasses import replace
 from math import ceil
 
 from hugegraph_mcp.envelope import ErrorType, envelope_err, envelope_ok
+from hugegraph_mcp.graph_routes import GraphRouteError
+from hugegraph_mcp.guard import Capability, guard
 from hugegraph_mcp.plan_store import (
     PlanStore,
     PlanTransitionError,
@@ -70,6 +72,10 @@ class WriteExecutor:
         self.lease_seconds = lease_seconds
 
     def confirm(self, plan_id: str) -> dict:
+        violation = guard(Capability.DATA_WRITE)
+        if violation is not None:
+            return violation
+
         plan = self.store.get_plan(plan_id)
         if plan is None:
             return envelope_err(
@@ -85,7 +91,15 @@ class WriteExecutor:
             )
             return self._confirmation_result(plan_id)
 
-        mismatch = target_mismatch_details(resolve_target_from_config(), plan)
+        try:
+            active_target = resolve_target_from_config()
+        except GraphRouteError as exc:
+            return envelope_err(
+                ErrorType.VALIDATION_ERROR,
+                f"Invalid graph route configuration: {exc!s}",
+                retryable=False,
+            )
+        mismatch = target_mismatch_details(active_target, plan)
         if mismatch is not None:
             return envelope_err(
                 ErrorType.WRITE_CONFLICT,
@@ -311,10 +325,13 @@ register_schema_write_adapters(DEFAULT_WRITE_EXECUTOR_REGISTRY)
 
 
 def confirm_write(plan_id: str) -> dict:
-    try:
-        from hugegraph_mcp.config import get_effective_config
+    from hugegraph_mcp.config import get_effective_config
 
-        cfg = get_effective_config()
+    cfg = get_effective_config()
+    violation = guard(Capability.DATA_WRITE, cfg=cfg)
+    if violation is not None:
+        return violation
+    try:
         store = plan_store_from_config(cfg)
     except Exception as exc:
         return envelope_err(
@@ -383,6 +400,9 @@ def list_write_plans(*, status: str | None = None, limit: int = 20) -> dict:
 
 
 def cancel_write_plan(plan_id: str) -> dict:
+    violation = guard(Capability.DATA_WRITE)
+    if violation is not None:
+        return violation
     if not isinstance(plan_id, str) or not plan_id.strip():
         return envelope_err(
             ErrorType.VALIDATION_ERROR,

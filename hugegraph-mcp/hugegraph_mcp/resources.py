@@ -22,8 +22,8 @@ from typing import Any
 
 from hugegraph_mcp.artifacts import get_default_artifact_store
 from hugegraph_mcp.artifacts.base import ArtifactAccessError, ArtifactNotFoundError
-from hugegraph_mcp.authorization import authorize_actor_for_route, authorize_tool_access
-from hugegraph_mcp.config import MCPConfig, reset_request_config, set_request_config
+from hugegraph_mcp.authorization import authorize_actor_for_config, authorize_actor_identity_for_config
+from hugegraph_mcp.config import MCPConfig, get_effective_config, reset_request_config, set_request_config
 from hugegraph_mcp.graph_routes import GraphRouteRegistry
 from hugegraph_mcp.plan_store import SQLitePlanStore
 from hugegraph_mcp.resource_uri import (
@@ -43,14 +43,32 @@ from hugegraph_mcp.tools.inspect_graph import inspect_graph
 from hugegraph_mcp.tools.inspect_schema import inspect_schema
 
 
-def _resolve_target_guard(deployment: str, graphspace: str, graph: str, cfg: MCPConfig) -> MCPConfig:
-    actor = get_current_actor()
+def _authorize_resource_actor(cfg: MCPConfig, actor: Actor, *, write: bool = False) -> MCPConfig:
+    authorize_actor_identity_for_config(actor, cfg, write=write)
+    route = None
     if cfg.graph_routes_json:
         route = GraphRouteRegistry.from_config(cfg).resolve()
-        authorize_actor_for_route(actor, route)
-        cfg = route.to_config(cfg)
-    else:
-        authorize_tool_access(actor, is_write=False)
+    authorize_actor_for_config(actor, cfg, write=write, route=route)
+    if route is not None:
+        return route.to_config(cfg)
+    return cfg
+
+
+def _artifact_matches_target(manifest: Any, cfg: MCPConfig) -> bool:
+    target = getattr(manifest, "target_graph", None)
+    if not isinstance(target, dict) or not target:
+        return True
+    expected_gs = cfg.graphspace or "DEFAULT"
+    if "graph" in target and target["graph"] is not None and target["graph"] != cfg.graph:
+        return False
+    if "graphspace" in target and target["graphspace"] is not None and target["graphspace"] != expected_gs:
+        return False
+    return not ("url" in target and target["url"] is not None and target["url"] != cfg.url)
+
+
+def _resolve_target_guard(deployment: str, graphspace: str, graph: str, cfg: MCPConfig) -> MCPConfig:
+    actor = get_current_actor()
+    cfg = _authorize_resource_actor(cfg, actor, write=False)
     expected_dep = cfg.deployment_id
     expected_gs = cfg.graphspace or "DEFAULT"
     if deployment != expected_dep or graphspace != expected_gs or graph != cfg.graph:
@@ -77,7 +95,7 @@ async def read_schema_resource(
     runtime: RuntimeContainer | None = None,
 ) -> str:
     rt = runtime or get_current_runtime()
-    cfg = rt.config if rt is not None else MCPConfig.from_env()
+    cfg = rt.config if rt is not None else get_effective_config()
     uri = build_graph_resource_uri(deployment, graphspace, graph, "schema")
     parse_resource_uri(uri)
     cfg = _resolve_target_guard(deployment, graphspace, graph, cfg)
@@ -129,7 +147,7 @@ async def read_summary_resource(
     runtime: RuntimeContainer | None = None,
 ) -> str:
     rt = runtime or get_current_runtime()
-    cfg = rt.config if rt is not None else MCPConfig.from_env()
+    cfg = rt.config if rt is not None else get_effective_config()
     uri = build_graph_resource_uri(deployment, graphspace, graph, "summary")
     parse_resource_uri(uri)
     cfg = _resolve_target_guard(deployment, graphspace, graph, cfg)
@@ -183,10 +201,10 @@ async def read_embeddings_vid_resource(
     runtime: RuntimeContainer | None = None,
 ) -> str:
     rt = runtime or get_current_runtime()
-    cfg = rt.config if rt is not None else MCPConfig.from_env()
+    cfg = rt.config if rt is not None else get_effective_config()
     uri = build_graph_resource_uri(deployment, graphspace, graph, "embeddings_vid")
     parse_resource_uri(uri)
-    _resolve_target_guard(deployment, graphspace, graph, cfg)
+    cfg = _resolve_target_guard(deployment, graphspace, graph, cfg)
 
     cache_key = (deployment, graphspace, graph, "embeddings_vid", "public")
     now = time.time()
@@ -217,20 +235,22 @@ async def read_plan_resource(
     actor: Actor | None = None,
 ) -> str:
     rt = runtime or get_current_runtime()
+    cfg = rt.config if rt is not None else get_effective_config()
     effective_actor = actor or get_current_actor()
-    authorize_tool_access(effective_actor, is_write=False)
+    cfg = _authorize_resource_actor(cfg, effective_actor, write=False)
     uri = build_plan_resource_uri(plan_id)
     parse_resource_uri(uri)
 
-    store = (
-        rt.plan_store
-        if rt is not None
-        else SyncToAsyncPlanStoreAdapter(SQLitePlanStore.from_config(MCPConfig.from_env()))
-    )
+    store = rt.plan_store if rt is not None else SyncToAsyncPlanStoreAdapter(SQLitePlanStore.from_config(cfg))
     try:
         view = await store.read(plan_id, effective_actor)
     except PlanNotFoundError as exc:
         raise ValueError(f"Resource {uri} not found") from exc
+
+    expected_gs = cfg.graphspace or "DEFAULT"
+    view_gs = view.graphspace or "DEFAULT"
+    if view.graph != cfg.graph or view_gs != expected_gs:
+        raise ValueError(f"Resource {uri} not found")
 
     payload = {
         "uri": uri,
@@ -246,11 +266,11 @@ async def read_artifact_manifest_resource(
     actor: Actor | None = None,
 ) -> str:
     rt = runtime or get_current_runtime()
-    cfg = rt.config if rt is not None else MCPConfig.from_env()
+    cfg = rt.config if rt is not None else get_effective_config()
     uri = build_artifact_resource_uri(artifact_id)
     parse_resource_uri(uri)
     effective_actor = actor or get_current_actor()
-    authorize_tool_access(effective_actor, is_write=False)
+    cfg = _authorize_resource_actor(cfg, effective_actor, write=False)
     try:
         manifest = get_default_artifact_store(cfg).get_manifest(
             artifact_id,
@@ -259,6 +279,8 @@ async def read_artifact_manifest_resource(
         )
     except (ArtifactNotFoundError, ArtifactAccessError) as exc:
         raise ValueError(f"Resource {uri} not found") from exc
+    if not _artifact_matches_target(manifest, cfg):
+        raise ValueError(f"Resource {uri} not found")
     return json.dumps({"uri": uri, "manifest": manifest.to_dict()}, ensure_ascii=False, indent=2)
 
 
@@ -270,18 +292,20 @@ async def read_artifact_part_resource(
     actor: Actor | None = None,
 ) -> str:
     rt = runtime or get_current_runtime()
-    cfg = rt.config if rt is not None else MCPConfig.from_env()
+    cfg = rt.config if rt is not None else get_effective_config()
     uri = build_artifact_resource_uri(artifact_id, part_id=part_id)
     parse_resource_uri(uri)
     effective_actor = actor or get_current_actor()
-    authorize_tool_access(effective_actor, is_write=False)
+    cfg = _authorize_resource_actor(cfg, effective_actor, write=False)
     store = get_default_artifact_store(cfg)
     try:
-        store.get_manifest(
+        manifest = store.get_manifest(
             artifact_id,
             owner_key=effective_actor.principal_key,
             tenant=effective_actor.tenant,
         )
+        if not _artifact_matches_target(manifest, cfg):
+            raise ValueError(f"Resource {uri} not found")
         part = store.read_part(artifact_id, part_id, owner_key=effective_actor.principal_key)
     except (ArtifactNotFoundError, ArtifactAccessError) as exc:
         raise ValueError(f"Resource {uri} not found") from exc
@@ -368,24 +392,26 @@ def register_resources(mcp_app: Any) -> None:
             params: mcp_types.SubscribeRequestParams,
         ) -> mcp_types.EmptyResult:
             uri_str = str(params.uri)
-            parsed_uri = parse_resource_uri(uri_str)
             rt = get_current_runtime()
-            cfg = rt.config if rt is not None else MCPConfig.from_env()
+            cfg = rt.config if rt is not None else get_effective_config()
+            effective_actor = get_current_actor()
+            cfg = _authorize_resource_actor(cfg, effective_actor, write=False)
+            parsed_uri = parse_resource_uri(uri_str)
             if isinstance(parsed_uri, GraphResourceURI):
                 _resolve_target_guard(parsed_uri.deployment, parsed_uri.graphspace, parsed_uri.graph, cfg)
             elif isinstance(parsed_uri, PlanResourceURI):
                 raise InvalidResourceURIError(f"Resource subscriptions are not supported for plan URIs: {uri_str}")
             elif isinstance(parsed_uri, ArtifactResourceURI):
-                effective_actor = get_current_actor()
-                authorize_tool_access(effective_actor, is_write=False)
                 try:
-                    get_default_artifact_store(cfg).get_manifest(
+                    manifest = get_default_artifact_store(cfg).get_manifest(
                         parsed_uri.artifact_id,
                         owner_key=effective_actor.principal_key,
                         tenant=effective_actor.tenant,
                     )
                 except (ArtifactNotFoundError, ArtifactAccessError) as exc:
                     raise ValueError(f"Resource {uri_str} not found") from exc
+                if not _artifact_matches_target(manifest, cfg):
+                    raise ValueError(f"Resource {uri_str} not found")
             if rt is not None:
                 session = ctx.session
                 rt.subscription_manager.subscribe_session(_session_key(session), uri_str, session)
@@ -396,6 +422,8 @@ def register_resources(mcp_app: Any) -> None:
             params: mcp_types.UnsubscribeRequestParams,
         ) -> mcp_types.EmptyResult:
             rt = get_current_runtime()
+            cfg = rt.config if rt is not None else get_effective_config()
+            _authorize_resource_actor(cfg, get_current_actor(), write=False)
             if rt is not None:
                 session = ctx.session
                 rt.subscription_manager.unsubscribe(_session_key(session), str(params.uri))

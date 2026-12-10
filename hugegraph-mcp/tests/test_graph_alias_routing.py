@@ -138,13 +138,22 @@ def test_graph_route_registry_resolves_alias_and_default() -> None:
     cfg = _config_with_routes()
     registry = GraphRouteRegistry.from_config(cfg)
 
-    assert registry.list_aliases() == ("analytics", "default", "ingest")
+    assert registry.list_aliases() == ("analytics", "ingest")
     analytics = registry.resolve("analytics", expected_version=2)
     assert analytics.graph_name == "social_graph"
     assert analytics.graphspace == "PROD"
     assert analytics.readonly is True
 
-    default_route = registry.resolve()
+    # Explicitly configured routes without a "default" alias must fail closed on default resolution.
+    with pytest.raises(GraphRouteNotFoundError):
+        registry.resolve()
+    with pytest.raises(GraphRouteNotFoundError):
+        registry.resolve("default")
+
+    # Unset HUGEGRAPH_MCP_GRAPH_ROUTES still synthesizes the single-target "default" route.
+    default_registry = GraphRouteRegistry.from_config(MCPConfig.from_env({}))
+    assert default_registry.list_aliases() == ("default",)
+    default_route = default_registry.resolve()
     assert default_route.alias == "default"
     assert default_route.graph_name == "hugegraph"
 

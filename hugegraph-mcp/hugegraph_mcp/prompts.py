@@ -17,9 +17,26 @@ from __future__ import annotations
 
 from typing import Any
 
+from hugegraph_mcp.authorization import authorize_actor_for_config, authorize_actor_identity_for_config
+from hugegraph_mcp.config import MCPConfig, get_effective_config
+from hugegraph_mcp.graph_routes import GraphRouteRegistry
 from hugegraph_mcp.resource_uri import build_graph_resource_uri, build_plan_resource_uri
+from hugegraph_mcp.runtime import get_current_actor
 
 MAX_PROMPT_TEXT_CHARS = 2000
+
+
+def _authorize_prompt_access() -> MCPConfig:
+    cfg = get_effective_config()
+    actor = get_current_actor()
+    authorize_actor_identity_for_config(actor, cfg, write=False)
+    route = None
+    if cfg.graph_routes_json:
+        route = GraphRouteRegistry.from_config(cfg).resolve()
+    authorize_actor_for_config(actor, cfg, write=False, route=route)
+    if route is not None:
+        return route.to_config(cfg)
+    return cfg
 
 
 def _bounded_text(value: str, *, field_name: str, max_chars: int = MAX_PROMPT_TEXT_CHARS) -> str:
@@ -31,13 +48,11 @@ def _bounded_text(value: str, *, field_name: str, max_chars: int = MAX_PROMPT_TE
     return cleaned
 
 
-def _target_uris() -> tuple[str, str]:
-    from hugegraph_mcp.config import get_effective_config
-
-    cfg = get_effective_config()
-    deployment = cfg.deployment_id
-    graphspace = cfg.graphspace or "DEFAULT"
-    graph = cfg.graph
+def _target_uris(cfg: MCPConfig | None = None) -> tuple[str, str]:
+    effective_cfg = cfg or get_effective_config()
+    deployment = effective_cfg.deployment_id
+    graphspace = effective_cfg.graphspace or "DEFAULT"
+    graph = effective_cfg.graph
     return (
         build_graph_resource_uri(deployment, graphspace, graph, "schema"),
         build_graph_resource_uri(deployment, graphspace, graph, "summary"),
@@ -45,10 +60,11 @@ def _target_uris() -> tuple[str, str]:
 
 
 def render_explore_graph_prompt(question: str, depth: int = 2) -> str:
+    cfg = _authorize_prompt_access()
     clean_question = _bounded_text(question, field_name="question")
     if depth < 1 or depth > 3:
         raise ValueError("depth must be between 1 and 3")
-    schema_uri, summary_uri = _target_uris()
+    schema_uri, summary_uri = _target_uris(cfg)
     return (
         "You are assisting with read-only HugeGraph exploration.\n"
         f"1. Inspect schema context from `{schema_uri}` and graph summary from `{summary_uri}` "
@@ -62,9 +78,10 @@ def render_explore_graph_prompt(question: str, depth: int = 2) -> str:
 
 
 def render_design_graph_schema_prompt(use_case: str, constraints: str | None = None) -> str:
+    cfg = _authorize_prompt_access()
     clean_use_case = _bounded_text(use_case, field_name="use_case")
     clean_constraints = _bounded_text(constraints, field_name="constraints") if constraints is not None else "None"
-    schema_uri, _ = _target_uris()
+    schema_uri, _ = _target_uris(cfg)
     return (
         "You are designing an incremental HugeGraph schema update.\n"
         f"1. Read the current schema from `{schema_uri}` (truncate/filter large schemas via `inspect_schema_tool`).\n"
@@ -77,6 +94,7 @@ def render_design_graph_schema_prompt(use_case: str, constraints: str | None = N
 
 
 def render_review_write_plan_prompt(plan_id: str) -> str:
+    _authorize_prompt_access()
     clean_plan_id = _bounded_text(plan_id, field_name="plan_id", max_chars=128)
     plan_uri = build_plan_resource_uri(clean_plan_id)
     return (
@@ -89,6 +107,7 @@ def render_review_write_plan_prompt(plan_id: str) -> str:
 
 
 def render_investigate_write_status_prompt(plan_id: str) -> str:
+    _authorize_prompt_access()
     clean_plan_id = _bounded_text(plan_id, field_name="plan_id", max_chars=128)
     plan_uri = build_plan_resource_uri(clean_plan_id)
     return (
@@ -102,19 +121,17 @@ def render_investigate_write_status_prompt(plan_id: str) -> str:
 
 
 def render_ingest_text_to_graph_prompt(text_source: str, graph_goal: str | None = None) -> str:
+    cfg = _authorize_prompt_access()
     clean_text = _bounded_text(text_source, field_name="text_source")
     clean_goal = (
         _bounded_text(graph_goal, field_name="graph_goal") if graph_goal is not None else "General knowledge graph"
     )
-    from hugegraph_mcp.config import get_effective_config
-
-    cfg = get_effective_config()
     preview_call = (
         "`prepare_write_tool(kind='import', graph_data=...)`"
         if cfg.core_profile == "lean"
         else "`import_graph_data_tool(mode='ingest', graph_data=...)`"
     )
-    schema_uri, _ = _target_uris()
+    schema_uri, _ = _target_uris(cfg)
     return (
         "Guide an end-to-end text-to-graph extraction and preview pipeline in HugeGraph.\n"
         f"1. Inspect the target schema from `{schema_uri}` (or `inspect_schema_tool`).\n"
@@ -130,11 +147,12 @@ def render_ingest_text_to_graph_prompt(text_source: str, graph_goal: str | None 
 
 
 def render_optimize_gremlin_query_prompt(query: str, symptom: str | None = None) -> str:
+    cfg = _authorize_prompt_access()
     clean_query = _bounded_text(query, field_name="query")
     clean_symptom = (
         _bounded_text(symptom, field_name="symptom") if symptom is not None else "Slow or unbounded traversal"
     )
-    schema_uri, _ = _target_uris()
+    schema_uri, _ = _target_uris(cfg)
     return (
         "Optimize and bound a read-only HugeGraph Gremlin query.\n"
         f"1. Check available vertex/edge labels and indexes from `{schema_uri}`.\n"

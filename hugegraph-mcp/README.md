@@ -277,16 +277,18 @@ Structured reads remain available. `generate_gremlin_tool(execute=false)` additi
 | `HUGEGRAPH_MCP_HTTP_HOST` | `127.0.0.1` | Bind host for HTTP/SSE transports |
 | `HUGEGRAPH_MCP_HTTP_PORT` | `8000` | Bind port for HTTP/SSE transports; range `1..65535` |
 | `HUGEGRAPH_MCP_HTTP_PATH` | `/mcp` | Endpoint path for HTTP transport |
-| `HUGEGRAPH_MCP_REQUIRE_AUTH` | `true` | Require Bearer authentication on HTTP/SSE transports (`0`/`false`/`no` disables auth; `/healthz` and `/readyz` remain unauthenticated) |
-| `HUGEGRAPH_MCP_BEARER_SECRET` | unset | Optional static shared-secret Bearer token for HTTP/SSE transports (takes precedence over OAuth2/JWKS when set) |
-| `HUGEGRAPH_MCP_BEARER_SCOPES` | `mcp:read,mcp:write` | Comma-separated scopes granted to requests authenticated via `HUGEGRAPH_MCP_BEARER_SECRET` (include `mcp:admin` to authorize HTTP admin tools) |
+| `HUGEGRAPH_MCP_REQUIRE_AUTH` | `true` | Require Bearer authentication on HTTP/SSE transports (`0`/`false`/`no`/`off` disables auth; `/healthz` and `/readyz` remain unauthenticated) |
+| `HUGEGRAPH_MCP_BEARER_SECRET` | unset | Optional static shared-secret Bearer token for HTTP/SSE transports (takes precedence over OAuth2/JWKS when non-empty after trimming) |
+| `HUGEGRAPH_MCP_BEARER_SCOPES` | `mcp:read` (readonly) or `mcp:read,mcp:write` (writable) | Comma-separated scopes granted to requests authenticated via `HUGEGRAPH_MCP_BEARER_SECRET` (explicit empty value fails closed with no scopes; include `mcp:admin` to authorize HTTP admin tools) |
 | `HUGEGRAPH_MCP_DEPLOYMENT` | `default` | Deployment identifier used in MCP Resource URIs |
 | `HUGEGRAPH_MCP_EVENT_BUS` | `memory` | In-process event bus backend for resource invalidation notifications |
-| `HUGEGRAPH_MCP_GRAPH_ROUTES` | unset | JSON route definitions. Public graph tools use the `default` route's connection and enforce its tenant, scope and readonly policy. The global readonly setting also applies. Tool arguments do not select other aliases. |
+| `HUGEGRAPH_MCP_GRAPH_ROUTES` | unset | JSON route definitions. When set, an explicit `default` route must be defined for public tools/resources/prompts (no unrestricted `default` route is synthesized); global readonly and server-level policies also apply. Tool arguments do not select other aliases. |
+| `HUGEGRAPH_MCP_ALLOWED_TENANTS` | unset | Optional comma-separated server-level tenant allowlist enforced on authenticated non-stdio requests (HTTP 403 at middleware and `AUTHORIZATION_FAILED` across tools, resources, and prompts) regardless of `HUGEGRAPH_MCP_GRAPH_ROUTES` |
 | `HUGEGRAPH_MCP_OAUTH_ISSUER` | unset | Expected OAuth2/OIDC token `iss` claim for bearer verification |
 | `HUGEGRAPH_MCP_OAUTH_AUDIENCE` | unset | Expected OAuth2/OIDC token `aud` claim (required for fail-closed verification when OAuth/JWKS is configured) |
 | `HUGEGRAPH_MCP_OAUTH_JWKS_URL` | unset | Remote JWKS URL for RS256/ES256 bearer token verification |
 | `HUGEGRAPH_MCP_OAUTH_JWKS_JSON` | unset | Inline JWKS JSON string (takes precedence over remote fetch when set) |
+| `HUGEGRAPH_MCP_OAUTH_REQUIRED_SCOPES` | unset | Optional comma-separated scopes required for OAuth JWT verification and authenticated non-stdio tool, resource, and prompt access regardless of `HUGEGRAPH_MCP_GRAPH_ROUTES` |
 
 Boolean values accept `1/true/yes/on` and `0/false/no/off`, case-insensitively. Invalid values use safe defaults. Invalid, non-finite, or out-of-range numeric values use the documented defaults.
 

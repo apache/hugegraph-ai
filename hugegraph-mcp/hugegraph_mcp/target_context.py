@@ -78,7 +78,7 @@ def resolve_authorized_target(
     write: bool = False,
 ) -> ResolvedTarget:
     """Resolve ``alias`` via ``GraphRouteRegistry`` and enforce actor authorization if provided."""
-    from hugegraph_mcp.authorization import authorize_actor_for_route
+    from hugegraph_mcp.authorization import authorize_actor_for_config
     from hugegraph_mcp.graph_routes import GraphRouteRegistry
 
     effective = cfg or get_effective_config()
@@ -87,7 +87,7 @@ def resolve_authorized_target(
         expected_version=expected_route_version,
     )
     if actor is not None:
-        authorize_actor_for_route(actor, route, write=write)
+        authorize_actor_for_config(actor, effective, write=write, route=route)
     return route.to_resolved_target()
 
 

@@ -63,10 +63,12 @@ CONFIG_ENV_NAMES = (
     "HUGEGRAPH_MCP_CORE_PROFILE",
     "HUGEGRAPH_MCP_CONFIRMATION_MODE",
     "HUGEGRAPH_MCP_GRAPH_ROUTES",
+    "HUGEGRAPH_MCP_ALLOWED_TENANTS",
     "HUGEGRAPH_MCP_OAUTH_ISSUER",
     "HUGEGRAPH_MCP_OAUTH_AUDIENCE",
     "HUGEGRAPH_MCP_OAUTH_JWKS_URL",
     "HUGEGRAPH_MCP_OAUTH_JWKS_JSON",
+    "HUGEGRAPH_MCP_OAUTH_REQUIRED_SCOPES",
     "XDG_STATE_HOME",
 )
 _CONFIG_CACHE: tuple[tuple[tuple[str, str | None], ...], "MCPConfig"] | None = None
@@ -128,10 +130,12 @@ class MCPConfig:
     core_profile: str = DEFAULT_CORE_PROFILE
     confirmation_mode: str = DEFAULT_CONFIRMATION_MODE
     graph_routes_json: str | None = None
+    allowed_tenants: frozenset[str] = frozenset()
     oauth_issuer: str | None = None
     oauth_audience: str | None = None
     oauth_jwks_url: str | None = None
     oauth_jwks_json: str | None = None
+    oauth_required_scopes: frozenset[str] = frozenset()
     warnings: tuple[str, ...] = field(default_factory=tuple)
 
     @classmethod
@@ -242,10 +246,12 @@ class MCPConfig:
             core_profile=resolve_core_profile(env.get("HUGEGRAPH_MCP_CORE_PROFILE")),
             confirmation_mode=resolve_confirmation_mode(env.get("HUGEGRAPH_MCP_CONFIRMATION_MODE")),
             graph_routes_json=_optional_non_empty(env.get("HUGEGRAPH_MCP_GRAPH_ROUTES")),
+            allowed_tenants=_parse_csv_set(env.get("HUGEGRAPH_MCP_ALLOWED_TENANTS")),
             oauth_issuer=_optional_non_empty(env.get("HUGEGRAPH_MCP_OAUTH_ISSUER")),
             oauth_audience=_optional_non_empty(env.get("HUGEGRAPH_MCP_OAUTH_AUDIENCE")),
             oauth_jwks_url=_optional_non_empty(env.get("HUGEGRAPH_MCP_OAUTH_JWKS_URL")),
             oauth_jwks_json=_optional_non_empty(env.get("HUGEGRAPH_MCP_OAUTH_JWKS_JSON")),
+            oauth_required_scopes=_parse_csv_set(env.get("HUGEGRAPH_MCP_OAUTH_REQUIRED_SCOPES")),
             warnings=tuple(warnings),
         )
         for warning in config.warnings:
@@ -294,11 +300,11 @@ def _parse_graph_path(graph_path: str) -> tuple[str, str]:
     return _non_empty(graphspace, "DEFAULT"), _non_empty(graph, "hugegraph")
 
 
-def _parse_bool(
+def parse_bool(
     value: str | None,
     env_name: str,
     safe_default: bool,
-    warnings: list[str],
+    warnings: list[str] | None = None,
 ) -> bool:
     if value is None:
         return safe_default
@@ -307,8 +313,27 @@ def _parse_bool(
         return True
     if normalized in FALSE_VALUES:
         return False
-    warnings.append(f"Invalid boolean configuration: {env_name}; using safe default")
+    message = f"Invalid boolean configuration: {env_name}; using safe default"
+    if warnings is not None:
+        warnings.append(message)
+    else:
+        LOGGER.warning(message)
     return safe_default
+
+
+def _parse_bool(
+    value: str | None,
+    env_name: str,
+    safe_default: bool,
+    warnings: list[str],
+) -> bool:
+    return parse_bool(value, env_name, safe_default, warnings)
+
+
+def _parse_csv_set(value: str | None) -> frozenset[str]:
+    if value is None:
+        return frozenset()
+    return frozenset(part.strip() for part in value.split(",") if part.strip())
 
 
 def _parse_numeric_field(value: str | None, field_name: str) -> int | float:

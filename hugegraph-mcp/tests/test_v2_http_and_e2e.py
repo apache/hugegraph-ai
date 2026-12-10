@@ -132,11 +132,12 @@ def test_outbox_relay_and_subscription_delivery():
 
 
 def test_confirm_write_tool_invalidates_cache_and_tracks_runtime(monkeypatch, tmp_path: Path):
-    cfg = MCPConfig(state_dir=tmp_path, deployment_id="local")
+    from hugegraph_mcp.runtime import reset_current_runtime, set_current_runtime
+
+    cfg = MCPConfig(state_dir=tmp_path, deployment_id="local", readonly=False)
     rt = build_runtime(cfg)
     rt.resource_cache.set(("local", "DEFAULT", "hugegraph", "schema", "public"), {"cached": True}, now=10**12)
 
-    monkeypatch.setattr("hugegraph_mcp.server.get_current_runtime", lambda: rt)
     monkeypatch.setattr(
         "hugegraph_mcp.server.confirm_write",
         lambda plan_id: {
@@ -147,18 +148,23 @@ def test_confirm_write_tool_invalidates_cache_and_tracks_runtime(monkeypatch, tm
     )
 
     async def run_and_verify():
-        res = server.confirm_write_tool("wp_123")
-        assert res["ok"] is True
-        await asyncio.sleep(0)
-        assert (
-            rt.resource_cache.get(("local", "DEFAULT", "hugegraph", "schema", "public"), now=10**12, ttl_s=30) is None
-        )
-        events = rt.event_bus.recent_events()
-        assert len(events) == 2
-        assert {e.uri for e in events} == {
-            "hugegraph://local/DEFAULT/hugegraph/schema",
-            "hugegraph://local/DEFAULT/hugegraph/summary",
-        }
+        rt_tok = set_current_runtime(rt)
+        try:
+            res = server.confirm_write_tool("wp_123")
+            assert res["ok"] is True
+            await asyncio.sleep(0)
+            assert (
+                rt.resource_cache.get(("local", "DEFAULT", "hugegraph", "schema", "public"), now=10**12, ttl_s=30)
+                is None
+            )
+            events = rt.event_bus.recent_events()
+            assert len(events) == 2
+            assert {e.uri for e in events} == {
+                "hugegraph://local/DEFAULT/hugegraph/schema",
+                "hugegraph://local/DEFAULT/hugegraph/summary",
+            }
+        finally:
+            reset_current_runtime(rt_tok)
 
     asyncio.run(run_and_verify())
 

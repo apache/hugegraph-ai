@@ -269,16 +269,18 @@ Schema 和图数据 dry-run 在操作数超过 200 或 payload 超过 1 MiB 时�
 | `HUGEGRAPH_MCP_HTTP_HOST` | `127.0.0.1` | HTTP/SSE 传输监听地址 |
 | `HUGEGRAPH_MCP_HTTP_PORT` | `8000` | HTTP/SSE 传输监听端口；范围 `1..65535` |
 | `HUGEGRAPH_MCP_HTTP_PATH` | `/mcp` | HTTP 传输端点路径 |
-| `HUGEGRAPH_MCP_REQUIRE_AUTH` | `true` | HTTP/SSE 传输是否强制要求 Bearer 认证（设为 `0`/`false`/`no` 关闭；`/healthz` 与 `/readyz` 保持免认证） |
-| `HUGEGRAPH_MCP_BEARER_SECRET` | 未设置 | 可选的 HTTP/SSE 静态共享密钥 Bearer Token（配置后优先于 OAuth2/JWKS） |
-| `HUGEGRAPH_MCP_BEARER_SCOPES` | `mcp:read,mcp:write` | 使用 `HUGEGRAPH_MCP_BEARER_SECRET` 认证时授予的逗号分隔权限作用域列表（HTTP 管理员工具需额外包含 `mcp:admin`） |
+| `HUGEGRAPH_MCP_REQUIRE_AUTH` | `true` | HTTP/SSE 传输是否强制要求 Bearer 认证（设为 `0`/`false`/`no`/`off` 关闭；`/healthz` 与 `/readyz` 保持免认证） |
+| `HUGEGRAPH_MCP_BEARER_SECRET` | 未设置 | 可选的 HTTP/SSE 静态共享密钥 Bearer Token（去除空白后非空时生效，且优先于 OAuth2/JWKS） |
+| `HUGEGRAPH_MCP_BEARER_SCOPES` | `mcp:read`（只读）或 `mcp:read,mcp:write`（可写） | 使用 `HUGEGRAPH_MCP_BEARER_SECRET` 认证时授予的逗号分隔权限作用域列表（显式设为空白时 fail-closed 为无作用域；HTTP 管理员工具需额外包含 `mcp:admin`） |
 | `HUGEGRAPH_MCP_DEPLOYMENT` | `default` | MCP Resource URI 中的部署标识 |
 | `HUGEGRAPH_MCP_EVENT_BUS` | `memory` | 用于资源失效通知的进程内事件总线后端 |
-| `HUGEGRAPH_MCP_GRAPH_ROUTES` | 未设置 | JSON 路由定义。公开图工具使用 `default` 路由的连接，并检查租户、作用域和只读策略。全局只读设置也生效。工具参数不支持切换其他别名。 |
+| `HUGEGRAPH_MCP_GRAPH_ROUTES` | 未设置 | JSON 路由定义。配置后必须显式包含 `default` 路由供公开工具/资源/提示词使用（不会静默合成无限制的 `default` 路由）；全局只读与服务端策略同时生效。工具参数不支持切换其他别名。 |
+| `HUGEGRAPH_MCP_ALLOWED_TENANTS` | 未设置 | 可选的逗号分隔服务端租户白名单，对已认证的非 stdio 请求生效（HTTP 中间件返回 403，工具/资源/提示词返回 `AUTHORIZATION_FAILED`），不依赖 `HUGEGRAPH_MCP_GRAPH_ROUTES` |
 | `HUGEGRAPH_MCP_OAUTH_ISSUER` | 未设置 | Bearer 校验期望的 OAuth2/OIDC `iss` 声明 |
 | `HUGEGRAPH_MCP_OAUTH_AUDIENCE` | 未设置 | Bearer 校验期望的 OAuth2/OIDC `aud` 声明（配置 OAuth/JWKS 时必填以保持 fail-closed） |
 | `HUGEGRAPH_MCP_OAUTH_JWKS_URL` | 未设置 | RS256/ES256 Bearer Token 校验的远程 JWKS URL |
 | `HUGEGRAPH_MCP_OAUTH_JWKS_JSON` | 未设置 | 内联 JWKS JSON 字符串（配置后优先于远程拉取） |
+| `HUGEGRAPH_MCP_OAUTH_REQUIRED_SCOPES` | 未设置 | 可选的逗号分隔必需作用域列表，用于 OAuth JWT 校验以及已认证的非 stdio 工具/资源/提示词访问控制，不依赖 `HUGEGRAPH_MCP_GRAPH_ROUTES` |
 
 布尔值不区分大小写，支持 `1/true/yes/on` 和 `0/false/no/off`。非法值采用安全默认值；非法、非有限或越界的数值采用文档默认值。
 

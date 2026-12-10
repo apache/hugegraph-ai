@@ -35,9 +35,19 @@ from hugegraph_mcp.auth_middleware import (
     BearerTokenVerifier,
     StaticSecretBearerVerifier,
 )
-from hugegraph_mcp.authorization import authorize_actor_for_route, authorize_tool_access
+from hugegraph_mcp.authorization import (
+    ReadonlyViolationError,
+    authorize_actor_for_config,
+    authorize_actor_identity_for_config,
+)
 from hugegraph_mcp.backend_capabilities import BackendFeature, profile_for
-from hugegraph_mcp.config import MCPConfig, get_effective_config, reset_request_config, set_request_config
+from hugegraph_mcp.config import (
+    MCPConfig,
+    get_effective_config,
+    parse_bool,
+    reset_request_config,
+    set_request_config,
+)
 from hugegraph_mcp.confirmation_policy import requires_interactive_confirmation
 from hugegraph_mcp.elicitation import confirm_plan_via_elicitation
 from hugegraph_mcp.envelope import ErrorType, envelope_err
@@ -289,15 +299,14 @@ def _is_write_tool_call(tool_name: str, kwargs: dict[str, Any]) -> bool:
     spec = _TOOL_SPECS.get(tool_name)
     if spec is not None and spec.requires_write:
         return True
-    if tool_name == "prepare_write_tool":
-        return True
+    if tool_name == "apply_schema_tool":
+        return bool(kwargs.get("confirm")) or kwargs.get("mode") == "apply"
     if tool_name in {
-        "apply_schema_tool",
         "mutate_graph_properties_tool",
         "import_graph_data_tool",
         "delete_graph_data_tool",
     }:
-        return bool(kwargs.get("confirm")) or kwargs.get("mode") == "apply"
+        return bool(kwargs.get("confirm")) or kwargs.get("dry_run") is False
     return False
 
 
@@ -307,54 +316,36 @@ def _call_public_tool(tool_name: str, func, *args, **kwargs) -> dict[str, Any]:
     token = None
     is_write = _is_write_tool_call(tool_name, kwargs)
     actor = get_current_actor()
-    if base_cfg.graph_routes_json:
-        try:
+    route = None
+    try:
+        authorize_actor_identity_for_config(actor, base_cfg, write=is_write)
+        if base_cfg.graph_routes_json:
             route = GraphRouteRegistry.from_config(base_cfg).resolve(None)
-        except GraphRouteError as exc:
-            return envelope_err(
-                ErrorType.VALIDATION_ERROR,
-                f"Invalid graph route configuration: {exc!s}",
-                source=tool_name,
-                details={"tool": tool_name},
-                duration_ms=(time.perf_counter() - start) * 1000.0,
-            )
-
-        try:
-            authorize_actor_for_route(actor, route, write=is_write)
-        except ActorAuthorizationError as exc:
-            error_type = (
-                ErrorType.READONLY_VIOLATION
-                if is_write and (base_cfg.readonly or route.readonly)
-                else ErrorType.AUTHORIZATION_FAILED
-            )
-            return envelope_err(
-                error_type,
-                str(exc),
-                source=tool_name,
-                details={"tool": tool_name, "subject": actor.subject, "tenant": actor.tenant},
-                readonly=bool(base_cfg.readonly or route.readonly)
-                if error_type == ErrorType.READONLY_VIOLATION
-                else None,
-                duration_ms=(time.perf_counter() - start) * 1000.0,
-            )
-
-        route_cfg = route.to_config(base_cfg)
-        token = set_request_config(route_cfg)
-    else:
-        try:
-            authorize_tool_access(actor, is_write=is_write)
-        except ActorAuthorizationError as exc:
-            error_type = (
-                ErrorType.READONLY_VIOLATION if is_write and base_cfg.readonly else ErrorType.AUTHORIZATION_FAILED
-            )
-            return envelope_err(
-                error_type,
-                str(exc),
-                source=tool_name,
-                details={"tool": tool_name, "subject": actor.subject, "tenant": actor.tenant},
-                readonly=bool(base_cfg.readonly) if error_type == ErrorType.READONLY_VIOLATION else None,
-                duration_ms=(time.perf_counter() - start) * 1000.0,
-            )
+        authorize_actor_for_config(actor, base_cfg, write=is_write, route=route)
+        if route is not None:
+            route_cfg = route.to_config(base_cfg)
+            token = set_request_config(route_cfg)
+    except GraphRouteError as exc:
+        return envelope_err(
+            ErrorType.VALIDATION_ERROR,
+            f"Invalid graph route configuration: {exc!s}",
+            source=tool_name,
+            details={"tool": tool_name},
+            duration_ms=(time.perf_counter() - start) * 1000.0,
+        )
+    except ActorAuthorizationError as exc:
+        is_readonly_violation = isinstance(exc, ReadonlyViolationError)
+        error_type = ErrorType.READONLY_VIOLATION if is_readonly_violation else ErrorType.AUTHORIZATION_FAILED
+        return envelope_err(
+            error_type,
+            str(exc),
+            source=tool_name,
+            details={"tool": tool_name, "subject": actor.subject, "tenant": actor.tenant},
+            readonly=bool(base_cfg.readonly or (route is not None and route.readonly))
+            if is_readonly_violation
+            else None,
+            duration_ms=(time.perf_counter() - start) * 1000.0,
+        )
     try:
         result = func(*args, **kwargs)
         return _align_public_tool_envelope(
@@ -390,6 +381,7 @@ def _call_legacy_write_tool(
     persists_or_mutates = (
         bool(kwargs.get("confirm"))
         or kwargs.get("mode") == "apply"
+        or kwargs.get("dry_run") is False
         or (tool_name == "apply_schema_tool" and kwargs.get("mode") == "dry_run")
         or tool_name == "delete_graph_data_tool"
     )
@@ -1432,12 +1424,13 @@ def create_http_app(
     target_mcp = create_server(cfg) if config is not None else mcp
     transport = "streamable-http" if cfg.transport in {"http", "streamable-http"} else cfg.transport
     if verifier is None:
-        secret = os.getenv("HUGEGRAPH_MCP_BEARER_SECRET")
+        secret = (os.getenv("HUGEGRAPH_MCP_BEARER_SECRET") or "").strip()
         if secret:
-            raw_scopes = os.getenv("HUGEGRAPH_MCP_BEARER_SCOPES", "")
-            scopes = frozenset(s.strip() for s in raw_scopes.split(",") if s.strip()) or frozenset(
-                {"mcp:read", "mcp:write"}
-            )
+            raw_scopes = os.getenv("HUGEGRAPH_MCP_BEARER_SCOPES")
+            if raw_scopes is None:
+                scopes = frozenset({"mcp:read"}) if cfg.readonly else frozenset({"mcp:read", "mcp:write"})
+            else:
+                scopes = frozenset(s.strip() for s in raw_scopes.split(",") if s.strip())
             verifier = StaticSecretBearerVerifier(secret, scopes=scopes)
         elif cfg.oauth_issuer and (cfg.oauth_jwks_url or cfg.oauth_jwks_json):
             from hugegraph_mcp.oauth_verifier import OAuthBearerVerifier
@@ -1447,6 +1440,7 @@ def create_http_app(
                 audience=cfg.oauth_audience,
                 jwks_url=cfg.oauth_jwks_url,
                 jwks_payload=cfg.oauth_jwks_json,
+                required_scopes=tuple(sorted(cfg.oauth_required_scopes)),
             )
     return target_mcp.http_app(
         path=cfg.http_path,
@@ -1457,6 +1451,7 @@ def create_http_app(
                 require_auth=require_auth,
                 verifier=verifier,
                 runtime_getter=lambda: getattr(target_mcp, "_hugegraph_runtime", None),
+                allowed_tenants=cfg.allowed_tenants,
             )
         ],
     )
@@ -1479,7 +1474,11 @@ def main() -> None:
         return
     import uvicorn
 
-    require_auth = os.getenv("HUGEGRAPH_MCP_REQUIRE_AUTH", "true").strip().lower() not in {"0", "false", "no"}
+    require_auth = parse_bool(
+        os.getenv("HUGEGRAPH_MCP_REQUIRE_AUTH"),
+        "HUGEGRAPH_MCP_REQUIRE_AUTH",
+        True,
+    )
     app = create_http_app(cfg, require_auth=require_auth)
     if sys.platform == "win32" and cfg.plan_store_backend == "postgres":
         import asyncio

@@ -215,6 +215,7 @@ def test_live_postgres_sync_bridge_write_executor_and_reconcile(monkeypatch):
     from hugegraph_mcp.write_executor import WriteExecutor, WriteExecutorRegistry
     from hugegraph_mcp.write_plan import ApplyReceipt, ApplyStatus
 
+    monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
     monkeypatch.setenv("HUGEGRAPH_MCP_PLAN_STORE", "postgres")
     monkeypatch.setenv("HUGEGRAPH_MCP_PLAN_STORE_DSN", PG_DSN)
     monkeypatch.setenv("HUGEGRAPH_MCP_WRITE_INSTANCE_COUNT", "2")

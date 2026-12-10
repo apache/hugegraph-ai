@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import hmac
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from mcp.server.auth.middleware.auth_context import auth_context_var
@@ -83,11 +83,15 @@ class ActorContextMiddleware:
         require_auth: bool = True,
         verifier: BearerTokenVerifier | None = None,
         runtime_getter: Callable[[], RuntimeContainer | None] | None = None,
+        allowed_tenants: Iterable[str] | None = None,
     ) -> None:
         self.app = app
         self._require_auth = require_auth
         self._verifier = verifier
         self._runtime_getter = runtime_getter
+        self._allowed_tenants: frozenset[str] = (
+            frozenset(t.strip() for t in allowed_tenants if t and t.strip()) if allowed_tenants else frozenset()
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -131,6 +135,17 @@ class ActorContextMiddleware:
                 return
 
             actor = actor_from_claims(claims)
+            if self._allowed_tenants and not actor.is_anonymous and actor.tenant not in self._allowed_tenants:
+                response = JSONResponse(
+                    {
+                        "error": "forbidden",
+                        "message": f"Tenant {actor.tenant!r} is not authorized for this server",
+                    },
+                    status_code=403,
+                )
+                await response(scope, receive, send)
+                return
+
             actor_token = set_current_actor(actor)
             sdk_auth_token = None
             forwarded_scope: Scope = scope

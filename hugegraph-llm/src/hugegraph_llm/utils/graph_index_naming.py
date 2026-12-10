@@ -63,6 +63,16 @@ def graph_vids_index_name(graph_name: str, graphspace: Optional[str], url: str) 
     return f"{graph_name}_{digest}"
 
 
+def graph_index_provenance(graph_name: str, graphspace: Optional[str], url: str) -> dict:
+    """Describe the target an on-disk vector index belongs to."""
+
+    return {
+        "graph": str(graph_name or "").strip(),
+        "graphspace": str(graphspace or "").strip() or "DEFAULT",
+        "server": _normalize_server(url),
+    }
+
+
 def graph_vids_index_names(graph_name: str, graphspace: Optional[str], url: str) -> List[str]:
     """Return the scoped index name followed by the legacy bare name.
 

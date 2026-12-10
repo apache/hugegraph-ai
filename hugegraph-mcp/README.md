@@ -256,10 +256,12 @@ An unset, null, empty, or whitespace-only AI graphspace is equivalent to
 `GRAPH_SPACE=DEFAULT` for target validation. This comparison does not change
 stored configuration. The `graph_vids` index is scoped by graphspace and the
 full server endpoint, including any proxy path, so two targets cannot reuse
-each other's vertex ids. On upgrade, the first lookup/build copies a legacy
-FAISS index to the scoped name; other vector backends need a rebuild. The old
-bare-name index is kept for older instances and is only removed by an explicit
-index clean.
+each other's vertex ids. On upgrade, a legacy FAISS index is adopted only when
+it records the same graph, graphspace and server; an index without that
+provenance requires `GRAPH_INDEX_ALLOW_LEGACY_ADOPTION=true` after the operator
+verifies it. Adoption copies to a temporary directory and publishes it
+atomically; other vector backends need a rebuild. The old bare-name index is
+kept for older instances and is only removed by an explicit index clean.
 
 GraphRAG execution calls model-generated Gremlin inside the AI service, so it is disabled unless you configure the AI service with a HugeGraph principal that has read-only permissions and then set `HUGEGRAPH_MCP_AI_GRAPH_READONLY=true`. Never set this assertion when the AI service uses writable credentials. GraphRAG requests send the MCP target's graph, graphspace and server URL, and the AI service rejects a mismatch before executing the recall. Generated Gremlin stays disabled (`gremlin_tmpl_num=-1`, subgraph fallback) unless `HUGEGRAPH_MCP_AI_GENERATED_GREMLIN=true` asserts a server-side execution timeout and result/byte budget. When MCP and the AI service reach the same server under different hostnames, set `HUGEGRAPH_MCP_AI_GRAPH_URL` to the AI-side `GRAPH_URL`; otherwise both sides must use exactly the same endpoint spelling. For example, the Docker setup uses `http://server:8080` inside the AI container and `http://127.0.0.1:8080` on the host.
 

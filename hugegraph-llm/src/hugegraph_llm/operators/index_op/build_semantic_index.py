@@ -24,8 +24,8 @@ from hugegraph_llm.config import huge_settings
 from hugegraph_llm.indices.vector_index.base import VectorStoreBase
 from hugegraph_llm.models.embeddings.base import BaseEmbedding
 from hugegraph_llm.operators.hugegraph_op.schema_manager import SchemaManager
-from hugegraph_llm.utils.graph_index_migration import copy_legacy_faiss_index
-from hugegraph_llm.utils.graph_index_naming import graph_vids_index_names
+from hugegraph_llm.utils.graph_index_migration import copy_legacy_faiss_index, write_index_provenance
+from hugegraph_llm.utils.graph_index_naming import graph_index_provenance, graph_vids_index_names
 from hugegraph_llm.utils.log import log
 
 
@@ -42,9 +42,17 @@ class BuildSemanticIndex:
             graphspace = huge_settings.graph_space
             url = huge_settings.graph_url
         index_names = graph_vids_index_names(self.graph_name, graphspace, url)
-        copy_legacy_faiss_index(vector_index, index_names[0], index_names[1])
+        self.provenance = graph_index_provenance(self.graph_name, graphspace, url)
+        copy_legacy_faiss_index(
+            vector_index,
+            index_names[0],
+            index_names[1],
+            self.provenance,
+            allow_unverified=huge_settings.graph_index_allow_legacy_adoption,
+        )
         self.index_name = index_names[0]
         self.vid_index = vector_index.from_name(embedding.get_embedding_dim(), self.index_name, "graph_vids")
+        write_index_provenance(self.index_name, self.provenance)
         self.embedding = embedding
         self.sm = SchemaManager(self.graph_name, connection=graph_client_config)
 
@@ -89,6 +97,7 @@ class BuildSemanticIndex:
 
         if removed_num or added_vids:
             self.vid_index.save_index_by_name(self.index_name, "graph_vids")
+            write_index_provenance(self.index_name, self.provenance)
         else:
             log.debug("No vertex index changes to save.")
         context.update(

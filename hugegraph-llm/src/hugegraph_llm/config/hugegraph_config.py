@@ -62,6 +62,8 @@ class HugeGraphConfig(BaseConfig):
     # vector config
     vector_dis_threshold: float = 0.9
     topk_per_keyword: int = 1
+    # Adopt a pre-scoping graph_vids index only after verifying its target.
+    graph_index_allow_legacy_adoption: bool = False
 
     # rerank config
     topk_return_results: int = 20

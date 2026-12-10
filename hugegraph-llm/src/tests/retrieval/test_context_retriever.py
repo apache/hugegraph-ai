@@ -91,14 +91,53 @@ def test_context_retriever_coverage_status_and_sanitized_logs(caplog):
     assert graph_res["index_generation"] is None
     assert "topsecret999" not in caplog.text
 
-    # Vector mode with an existing legacy index (index_generation=0) reports legacy, not missing.
-    legacy_res = retrieve_evidence_context(
+    # Vector mode without verified index generation fails closed as missing without calling vector search.
+    vector_search = Mock(return_value=["1:alice"])
+    unverified_res = retrieve_evidence_context(
+        query="alice",
+        mode="vector",
+        top_k=5,
+        seed_ids=None,
+        graph_target={"graph": "hugegraph", "graphspace": "DEFAULT"},
+        vector_search_fn=vector_search,
+        vid_index_meta={"index_generation": 0, "refreshed_at": None},
+    )
+    assert unverified_res["coverage_status"] == "missing"
+    assert unverified_res["evidence"] == []
+    assert unverified_res["index_generation"] == 0
+    assert "refresh" in unverified_res["hint"].lower() or "rebuild" in unverified_res["hint"].lower()
+    vector_search.assert_not_called()
+
+    # Hybrid mode with missing/unverified index does not invoke vector search or query graph with foreign VIDs.
+    hybrid_graph_api = Mock()
+    hybrid_traverser_api = Mock()
+    hybrid_missing_res = retrieve_evidence_context(
+        query="alice",
+        mode="hybrid",
+        top_k=5,
+        seed_ids=None,
+        graph_target={"graph": "hugegraph", "graphspace": "tenant_a"},
+        graph_api=hybrid_graph_api,
+        traverser_api=hybrid_traverser_api,
+        vector_search_fn=None,
+        vid_index_meta={"index_generation": 0, "refreshed_at": None},
+    )
+    assert hybrid_missing_res["coverage_status"] == "missing"
+    assert hybrid_missing_res["evidence"] == []
+    assert "hint" in hybrid_missing_res
+    hybrid_graph_api.get_vertices_by_id.assert_not_called()
+    hybrid_traverser_api.k_neighbor.assert_not_called()
+
+    # Explicit coverage_status="ready" (e.g. verified canonical remote collection on fresh replica) is allowed.
+    remote_ready_res = retrieve_evidence_context(
         query="alice",
         mode="vector",
         top_k=5,
         seed_ids=None,
         graph_target={"graph": "hugegraph", "graphspace": "DEFAULT"},
         vector_search_fn=lambda _q, _k: ["1:alice"],
-        vid_index_meta={"index_generation": 0, "refreshed_at": None},
+        vid_index_meta={"index_generation": 0, "refreshed_at": None, "coverage_status": "ready"},
     )
-    assert legacy_res["coverage_status"] == "legacy"
+    assert remote_ready_res["coverage_status"] == "ready"
+    assert [item["vid"] for item in remote_ready_res["evidence"]] == ["1:alice"]
+    assert "hint" not in remote_ready_res

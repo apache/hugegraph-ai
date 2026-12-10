@@ -87,17 +87,35 @@ def retrieve_evidence_context(
         raise ValueError(f"Unsupported retrieval mode: {mode!r}")
 
     meta = dict(vid_index_meta or {})
+    missing_hint: str | None = None
+    verified_vector_search_fn: Callable[[str, int], list[Any]] | None = None
     if mode == "graph":
         index_generation = None
         refreshed_at = None
         coverage_status = "live_graph"
     else:
-        index_generation = meta.get("index_generation")
-        refreshed_at = meta.get("refreshed_at")
-        if vector_search_fn is None:
+        raw_generation = meta.get("index_generation")
+        has_verified_generation = (
+            isinstance(raw_generation, int) and not isinstance(raw_generation, bool) and raw_generation >= 1
+        )
+        explicit_status = meta.get("coverage_status")
+        if (
+            vector_search_fn is None
+            or explicit_status == "missing"
+            or (not has_verified_generation and explicit_status != "ready")
+        ):
+            index_generation = 0
+            refreshed_at = None
             coverage_status = "missing"
+            missing_hint = (
+                "VID embedding index is missing or unverified for the target graph and graphspace. "
+                "Refresh or rebuild VID embeddings before retrying vector or hybrid retrieval."
+            )
         else:
-            coverage_status = meta.get("coverage_status") or ("ready" if index_generation else "legacy")
+            index_generation = raw_generation if has_verified_generation else 0
+            refreshed_at = meta.get("refreshed_at")
+            coverage_status = meta.get("coverage_status") or "ready"
+            verified_vector_search_fn = vector_search_fn
 
     evidence: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -105,8 +123,8 @@ def retrieve_evidence_context(
     partial_errors: list[dict[str, Any]] = []
     graph_exceptions: list[Exception] = []
 
-    if mode in {"vector", "hybrid"} and vector_search_fn is not None and query.strip():
-        vector_vids = vector_search_fn(query.strip(), top_k)
+    if mode in {"vector", "hybrid"} and verified_vector_search_fn is not None and query.strip():
+        vector_vids = verified_vector_search_fn(query.strip(), top_k)
         for rank, vid in enumerate(vector_vids, start=1):
             key = f"vertex:{vid!r}"
             if key in seen_ids:
@@ -215,6 +233,8 @@ def retrieve_evidence_context(
         "refreshed_at": refreshed_at,
         "coverage_status": coverage_status,
     }
+    if missing_hint is not None:
+        result["hint"] = missing_hint
     if partial_errors:
         result["partial_errors"] = partial_errors
     if context is not None:

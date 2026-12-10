@@ -218,6 +218,7 @@ def vid_embeddings_search_api(req: VidEmbeddingsSearchRequest):
     with runtime_config_lock:
         target_graph = huge_settings.graph_name
         target_graphspace = _effective_graphspace(huge_settings.graph_space)
+        target_graph_url = getattr(huge_settings, "graph_url", None)
         cur_vector_index = index_settings.cur_vector_index
     if req.expected_graph != target_graph or _effective_graphspace(req.expected_graphspace) != target_graphspace:
         return _envelope_err(
@@ -232,6 +233,8 @@ def vid_embeddings_search_api(req: VidEmbeddingsSearchRequest):
             Embeddings,
         )
         from hugegraph_llm.operators.index_op.build_semantic_index import (  # pylint: disable=import-outside-toplevel
+            _vector_index_backend_name,
+            normalize_graph_url,
             read_vid_index_meta,
             resolve_existing_vid_index_parts,
         )
@@ -239,19 +242,23 @@ def vid_embeddings_search_api(req: VidEmbeddingsSearchRequest):
             get_vector_index_class,
         )
 
+        normalized_url = normalize_graph_url(target_graph_url)
         vector_index_class = get_vector_index_class(cur_vector_index)
-        embedding = Embeddings().get_embedding()
-        index_parts = resolve_existing_vid_index_parts(vector_index_class, target_graph, target_graphspace)
+        index_parts = resolve_existing_vid_index_parts(
+            vector_index_class,
+            target_graph,
+            target_graphspace,
+            graph_url=normalized_url,
+        )
         if index_parts is None:
-            meta = read_vid_index_meta(target_graph, target_graphspace)
             envelope = _envelope_ok(
                 {
                     "vids": [],
                     "count": 0,
                     "query": query_text,
                     "top_k": req.top_k,
-                    "index_generation": meta.get("index_generation", 0),
-                    "refreshed_at": meta.get("refreshed_at"),
+                    "index_generation": 0,
+                    "refreshed_at": None,
                     "graph": target_graph,
                     "graphspace": target_graphspace,
                 },
@@ -259,6 +266,7 @@ def vid_embeddings_search_api(req: VidEmbeddingsSearchRequest):
             )
             envelope["meta"]["duration_ms"] = (time.perf_counter() - start) * 1000.0
             return envelope
+        embedding = Embeddings().get_embedding()
         vid_index = vector_index_class.from_name(embedding.get_embedding_dim(), *index_parts, read_only=True)
         query_vector = embedding.get_text_embedding(query_text)
         raw_results = vid_index.search(query_vector, top_k=req.top_k) or []
@@ -270,7 +278,12 @@ def vid_embeddings_search_api(req: VidEmbeddingsSearchRequest):
                 ranked_vids.append(item)
                 if len(ranked_vids) >= req.top_k:
                     break
-        meta = read_vid_index_meta(target_graph, target_graphspace)
+        meta = read_vid_index_meta(
+            target_graph,
+            target_graphspace,
+            graph_url=normalized_url,
+            backend=_vector_index_backend_name(vector_index_class),
+        )
         envelope = _envelope_ok(
             {
                 "vids": ranked_vids,
@@ -343,9 +356,10 @@ def retrieve_context_api(req: RetrieveContextRequest):
     with runtime_config_lock:
         target_graph = huge_settings.graph_name
         target_graphspace = _effective_graphspace(huge_settings.graph_space)
+        target_graph_url = getattr(huge_settings, "graph_url", None)
         cur_vector_index = index_settings.cur_vector_index
         connection = {
-            "url": huge_settings.graph_url,
+            "url": target_graph_url,
             "graph": target_graph,
             "user": huge_settings.graph_user,
             "pwd": huge_settings.graph_pwd,
@@ -361,26 +375,47 @@ def retrieve_context_api(req: RetrieveContextRequest):
     client = None
     try:
         from hugegraph_llm.operators.index_op.build_semantic_index import (  # pylint: disable=import-outside-toplevel
+            _is_local_faiss_store,
+            _vector_index_backend_name,
+            normalize_graph_url,
             read_vid_index_meta,
             resolve_existing_vid_index_parts,
         )
         from hugegraph_llm.retrieval import retrieve_evidence_context  # pylint: disable=import-outside-toplevel
         from hugegraph_llm.utils.hugegraph_utils import get_hg_client  # pylint: disable=import-outside-toplevel
 
-        if req.mode in {"graph", "hybrid"}:
-            client = get_hg_client(connection=connection)
-        meta = read_vid_index_meta(target_graph, target_graphspace)
+        normalized_url = normalize_graph_url(target_graph_url)
+        vector_index_class = None
+        backend_name = None
         vector_search_fn = None
         if req.mode in {"vector", "hybrid"}:
-            from hugegraph_llm.models.embeddings.init_embedding import (  # pylint: disable=import-outside-toplevel
-                Embeddings,
-            )
             from hugegraph_llm.utils.vector_index_utils import (  # pylint: disable=import-outside-toplevel
                 get_vector_index_class,
             )
 
             vector_index_class = get_vector_index_class(cur_vector_index)
-            index_parts = resolve_existing_vid_index_parts(vector_index_class, target_graph, target_graphspace)
+            backend_name = _vector_index_backend_name(vector_index_class)
+
+        if req.mode == "graph":
+            client = get_hg_client(connection=connection)
+
+        meta = read_vid_index_meta(
+            target_graph,
+            target_graphspace,
+            graph_url=normalized_url,
+            backend=backend_name,
+        )
+        if req.mode in {"vector", "hybrid"} and vector_index_class is not None:
+            from hugegraph_llm.models.embeddings.init_embedding import (  # pylint: disable=import-outside-toplevel
+                Embeddings,
+            )
+
+            index_parts = resolve_existing_vid_index_parts(
+                vector_index_class,
+                target_graph,
+                target_graphspace,
+                graph_url=normalized_url,
+            )
             if index_parts is not None:
                 embedding = Embeddings().get_embedding()
                 embed_dim = embedding.get_embedding_dim()
@@ -390,6 +425,19 @@ def retrieve_context_api(req: RetrieveContextRequest):
                     return vid_index.search(embedding.get_text_embedding(q), top_k=k) or []
 
                 vector_search_fn = _vector_search
+                if not meta.get("index_generation") and not _is_local_faiss_store(vector_index_class):
+                    meta = {**meta, "coverage_status": "ready"}
+            else:
+                meta = {
+                    "graph": target_graph,
+                    "graphspace": target_graphspace,
+                    "graph_url": normalized_url,
+                    "index_generation": 0,
+                    "refreshed_at": None,
+                }
+
+        if req.mode == "hybrid" and (req.seed_ids or vector_search_fn is not None):
+            client = get_hg_client(connection=connection)
 
         result = retrieve_evidence_context(
             query=req.query,
@@ -406,7 +454,13 @@ def retrieve_context_api(req: RetrieveContextRequest):
             f"{err.get('stage', 'unknown')}: {err.get('error_type', 'Error')} (count={err.get('count', 1)})"
             for err in result.get("partial_errors", [])
         ]
-        envelope = _envelope_ok(result, warnings=warnings, request_id=request_id)
+        next_actions: list[str] = []
+        if result.get("coverage_status") == "missing":
+            next_actions.append(
+                "Refresh or rebuild VID embeddings for the configured graph and graphspace "
+                "before retrying vector or hybrid retrieval."
+            )
+        envelope = _envelope_ok(result, warnings=warnings, next_actions=next_actions, request_id=request_id)
         envelope["meta"]["duration_ms"] = (time.perf_counter() - start) * 1000.0
         return envelope
     except Exception as exc:  # pylint: disable=broad-except

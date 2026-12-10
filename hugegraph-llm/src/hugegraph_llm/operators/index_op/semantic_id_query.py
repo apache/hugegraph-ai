@@ -44,7 +44,10 @@ class SemanticIdQuery:
         vector_dis_threshold: float = huge_settings.vector_dis_threshold,
     ):
         resolved_parts = resolve_existing_vid_index_parts(
-            vector_index, huge_settings.graph_name, huge_settings.graph_space
+            vector_index,
+            huge_settings.graph_name,
+            huge_settings.graph_space,
+            graph_url=getattr(huge_settings, "graph_url", None),
         )
         index_parts = resolved_parts or vid_index_name_parts(huge_settings.graph_name, huge_settings.graph_space)
         self.index_dir = str(os.path.join(resource_path, *index_parts))

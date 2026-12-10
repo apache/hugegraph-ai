@@ -46,6 +46,7 @@ class TestBuildSemanticIndex(unittest.TestCase):
         self.mock_settings = self.patcher1.start()
         self.mock_settings.graph_name = "test_graph"
         self.mock_settings.graph_space = None
+        self.mock_settings.graph_url = "http://127.0.0.1:8080"
         self.patcher_res = patch("hugegraph_llm.operators.index_op.build_semantic_index.resource_path", self.temp_dir)
         self.patcher_res.start()
 
@@ -87,8 +88,8 @@ class TestBuildSemanticIndex(unittest.TestCase):
         self.assertEqual(builder.embedding, self.mock_embedding)
         self.assertEqual(builder.vid_index, self.mock_vector_store)
 
-        # Verify from_name was called with correct parameters
-        self.mock_vector_store_class.from_name.assert_called_once_with(384, "test_graph", "graph_vids")
+        # Verify from_name was called with canonical namespaced parameters (including DEFAULT)
+        self.mock_vector_store_class.from_name.assert_called_once_with(384, "7_DEFAULT", "test_graph", "graph_vids_ns")
 
     def test_extract_names(self):
         # Create a builder
@@ -160,7 +161,9 @@ class TestBuildSemanticIndex(unittest.TestCase):
 
                 self.assertEqual(result["added_vid_vector_num"], len(vertices))
                 self.assertEqual(progress.update.call_count, 2)
-                loaded_index = FaissVectorIndex.from_name(1, self.mock_settings.graph_name, "graph_vids")
+                from hugegraph_llm.operators.index_op.build_semantic_index import vid_index_name_parts
+
+                loaded_index = FaissVectorIndex.from_name(1, *vid_index_name_parts(self.mock_settings.graph_name, None))
                 for i in (0, 500, 1000):
                     self.assertEqual(loaded_index.search([float(i)], top_k=1), [f"person:vid{i}"])
 
@@ -188,9 +191,11 @@ class TestBuildSemanticIndex(unittest.TestCase):
             self.assertEqual(result["index_generation"], 1)
             self.assertIsNotNone(result["refreshed_at"])
 
-            # Verify that add and save_index_by_name were called
+            # Verify that add and save_index_by_name were called with canonical namespaced parts
             self.mock_vector_store.add.assert_called_once()
-            self.mock_vector_store.save_index_by_name.assert_called_once_with("test_graph", "graph_vids")
+            self.mock_vector_store.save_index_by_name.assert_called_once_with(
+                "7_DEFAULT", "test_graph", "graph_vids_ns"
+            )
 
     def test_run_without_primary_key_strategy(self):
         # Change schema to non-PRIMARY_KEY strategy
@@ -306,10 +311,13 @@ class TestBuildSemanticIndex(unittest.TestCase):
         self.assertEqual(self.mock_vector_store.add.call_count, 3)
         added_chunks = [len(call.args[1]) for call in self.mock_vector_store.add.call_args_list]
         self.assertEqual(added_chunks, [2, 2, 1])
-        self.mock_vector_store.save_index_by_name.assert_called_once_with("test_graph", "graph_vids")
+        self.mock_vector_store.save_index_by_name.assert_called_once_with("7_DEFAULT", "test_graph", "graph_vids_ns")
 
     def test_run_persists_completed_windows_on_partial_failure(self):
-        from hugegraph_llm.operators.index_op.build_semantic_index import read_vid_index_meta
+        from hugegraph_llm.operators.index_op.build_semantic_index import (
+            read_vid_index_meta,
+            vid_index_name_parts,
+        )
 
         vertices = [f"person:vid{i}" for i in range(5)]
         self.mock_embedding.get_embedding_dim.return_value = 1
@@ -331,13 +339,16 @@ class TestBuildSemanticIndex(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "embedding quota exceeded"):
                     builder.run(context)
 
-            loaded_index = FaissVectorIndex.from_name(1, "test_graph", "graph_vids", read_only=True)
+            loaded_index = FaissVectorIndex.from_name(1, *vid_index_name_parts("test_graph", None), read_only=True)
             self.assertEqual(len(loaded_index.get_all_properties()), 2)
 
         meta = read_vid_index_meta("test_graph", None)
         self.assertEqual(meta["index_generation"], 1)
         self.assertEqual(meta["added_vid_vector_num"], 2)
         self.assertEqual(meta["total_vids"], 2)
+        self.assertEqual(meta["graph_url"], "http://127.0.0.1:8080")
+        self.assertEqual(meta["backend"], "FaissVectorIndex")
+        self.assertEqual(meta["embed_dim"], 1)
         self.assertEqual(context["added_vid_vector_num"], 2)
 
     def test_run_does_not_save_or_bump_meta_when_first_window_fails_without_removals(self):
@@ -356,11 +367,27 @@ class TestBuildSemanticIndex(unittest.TestCase):
         self.assertEqual(meta["index_generation"], 0)
 
     def test_run_persists_faiss_removals_without_additions(self):
+        from hugegraph_llm.operators.index_op.build_semantic_index import (
+            _write_vid_index_meta,
+            vid_index_name_parts,
+        )
+
         self.mock_settings.graph_name = self.temp_dir
         self.mock_embedding.get_embedding_dim.return_value = 2
+        canonical_parts = vid_index_name_parts(self.temp_dir, None)
         index = FaissVectorIndex(2)
         index.add([[1.0, 0.0], [0.0, 1.0]], ["1:keep", "1:remove"])
-        index.save_index_by_name(self.temp_dir, "graph_vids")
+        index.save_index_by_name(*canonical_parts)
+        _write_vid_index_meta(
+            self.temp_dir,
+            None,
+            total_vids=2,
+            added_count=2,
+            removed_count=0,
+            graph_url=self.mock_settings.graph_url,
+            backend="FaissVectorIndex",
+            embed_dim=2,
+        )
 
         builder = BuildSemanticIndex(self.mock_embedding, FaissVectorIndex)
         result = builder.run({"vertices": ["1:keep"], "vid_scan_complete": True})
@@ -368,11 +395,24 @@ class TestBuildSemanticIndex(unittest.TestCase):
         self.assertEqual(result["removed_vid_vector_num"], 1)
         self.assertEqual(result["added_vid_vector_num"], 0)
         self.mock_embedding.get_texts_embeddings.assert_not_called()
-        reloaded = FaissVectorIndex.from_name(2, self.temp_dir, "graph_vids")
+        reloaded = FaissVectorIndex.from_name(2, *canonical_parts)
         self.assertEqual(reloaded.get_all_properties(), ["1:keep"])
         self.assertEqual(reloaded.search([0.0, 1.0], top_k=1), [])
 
-    def test_non_default_graphspace_falls_back_to_legacy_vid_index_and_migrates(self):
+    def test_normalize_graph_url(self):
+        from hugegraph_llm.operators.index_op.build_semantic_index import normalize_graph_url
+
+        self.assertEqual(normalize_graph_url("127.0.0.1:8080"), "http://127.0.0.1:8080")
+        self.assertEqual(normalize_graph_url("HTTP://127.0.0.1:8080///"), "http://127.0.0.1:8080")
+        self.assertEqual(normalize_graph_url("https://HG.Example.COM:443/API/"), "https://hg.example.com/API")
+        self.assertEqual(normalize_graph_url("http://Example.COM:80/"), "http://example.com")
+        self.assertEqual(normalize_graph_url("http://user:secret@Example.COM:8080/"), "http://example.com:8080")
+        self.assertEqual(normalize_graph_url("http://[2001:DB8::1]:8080/"), "http://[2001:db8::1]:8080")
+        self.assertIsNone(normalize_graph_url(None))
+        self.assertIsNone(normalize_graph_url("   "))
+        self.assertIsNone(normalize_graph_url(MagicMock()))
+
+    def test_unowned_legacy_vid_index_is_never_reused_or_migrated_by_any_graphspace(self):
         from hugegraph_llm.operators.index_op.build_semantic_index import (
             legacy_vid_index_name_parts,
             read_vid_index_meta,
@@ -382,9 +422,10 @@ class TestBuildSemanticIndex(unittest.TestCase):
         from hugegraph_llm.operators.index_op.semantic_id_query import SemanticIdQuery
 
         self.mock_settings.graph_name = "app_graph"
-        self.mock_settings.graph_space = "tenant_a"
+        self.mock_settings.graph_url = "http://127.0.0.1:8080"
         self.mock_embedding.get_embedding_dim.return_value = 2
         self.mock_embedding.get_text_embedding.return_value = [1.0, 0.0]
+        self.mock_embedding.get_texts_embeddings.side_effect = lambda batch: [[0.0, 1.0] for _ in batch]
 
         with (
             patch("hugegraph_llm.indices.vector_index.faiss_vector_store.resource_path", self.temp_dir),
@@ -393,58 +434,172 @@ class TestBuildSemanticIndex(unittest.TestCase):
             patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient"),
         ):
             legacy_parts = legacy_vid_index_name_parts("app_graph")
-            namespaced_parts = vid_index_name_parts("app_graph", "tenant_a")
             legacy_index = FaissVectorIndex(2)
-            legacy_index.add([[1.0, 0.0]], ["1:alice"])
+            legacy_index.add([[1.0, 0.0]], ["1:legacy_foreign"])
             legacy_index.save_index_by_name(*legacy_parts)
 
-            # Before rebuild, SemanticIdQuery falls back to the legacy index instead of opening an empty one.
-            self.assertEqual(
-                resolve_existing_vid_index_parts(FaissVectorIndex, "app_graph", "tenant_a"),
-                legacy_parts,
-            )
-            query_op = SemanticIdQuery(self.mock_embedding, FaissVectorIndex, by="query", topk_per_query=5)
-            query_result = query_op.run({"query": "alice"})
-            self.assertEqual(query_result["match_vids"], ["1:alice"])
+            for space in ("DEFAULT", "tenant_a", "tenant_b"):
+                self.mock_settings.graph_space = space
+                self.assertIsNone(resolve_existing_vid_index_parts(FaissVectorIndex, "app_graph", space))
+                query_op = SemanticIdQuery(self.mock_embedding, FaissVectorIndex, by="query", topk_per_query=5)
+                self.assertIsNone(query_op.vector_index)
+                self.assertEqual(query_op.run({"query": "alice"})["match_vids"], [])
 
-            # Running BuildSemanticIndex migrates the legacy index to the namespaced path without re-embedding.
+            # Building for tenant_a builds a fresh canonical index without copying legacy VIDs.
+            self.mock_settings.graph_space = "tenant_a"
+            namespaced_parts = vid_index_name_parts("app_graph", "tenant_a")
             builder = BuildSemanticIndex(self.mock_embedding, FaissVectorIndex)
-            build_result = builder.run({"vertices": ["1:alice"], "vid_scan_complete": True})
-            self.assertEqual(build_result["added_vid_vector_num"], 0)
+            build_result = builder.run({"vertices": ["1:tenant_a_live"], "vid_scan_complete": True})
+            self.assertEqual(build_result["added_vid_vector_num"], 1)
             self.assertEqual(build_result["removed_vid_vector_num"], 0)
-            self.mock_embedding.get_texts_embeddings.assert_not_called()
             self.assertTrue(FaissVectorIndex.exist(*namespaced_parts))
+            loaded = FaissVectorIndex.from_name(2, *namespaced_parts, read_only=True)
+            self.assertEqual(loaded.get_all_properties(), ["1:tenant_a_live"])
             self.assertEqual(
                 resolve_existing_vid_index_parts(FaissVectorIndex, "app_graph", "tenant_a"),
                 namespaced_parts,
             )
+            # Legacy remains untouched and is still not resolved by DEFAULT or tenant_b.
+            self.assertTrue(FaissVectorIndex.exist(*legacy_parts))
+            self.assertIsNone(resolve_existing_vid_index_parts(FaissVectorIndex, "app_graph", "DEFAULT"))
+            self.assertIsNone(resolve_existing_vid_index_parts(FaissVectorIndex, "app_graph", "tenant_b"))
             meta = read_vid_index_meta("app_graph", "tenant_a")
+            self.assertEqual(meta["graph"], "app_graph")
             self.assertEqual(meta["graphspace"], "tenant_a")
+            self.assertEqual(meta["graph_url"], "http://127.0.0.1:8080")
+            self.assertEqual(meta["backend"], "FaissVectorIndex")
+            self.assertEqual(meta["embed_dim"], 2)
             self.assertEqual(meta["index_generation"], 1)
+            self.assertEqual(meta["total_vids"], 1)
 
-    def test_non_default_graphspace_does_not_hijack_default_owned_legacy_index(self):
+    def test_canonical_faiss_missing_corrupt_or_mismatched_meta_fails_closed(self):
+        import json
+
         from hugegraph_llm.operators.index_op.build_semantic_index import (
-            _write_vid_index_meta,
-            legacy_vid_index_name_parts,
+            _VID_META_FILE,
+            read_vid_index_meta,
             resolve_existing_vid_index_parts,
+            vid_index_name_parts,
         )
 
         with patch("hugegraph_llm.indices.vector_index.faiss_vector_store.resource_path", self.temp_dir):
-            legacy_parts = legacy_vid_index_name_parts("shared_graph")
-            default_index = FaissVectorIndex(2)
-            default_index.add([[1.0, 0.0]], ["1:default_only"])
-            default_index.save_index_by_name(*legacy_parts)
-            _write_vid_index_meta(
-                "shared_graph",
-                "DEFAULT",
-                total_vids=1,
-                added_count=1,
-                removed_count=0,
-            )
-            self.assertIsNone(resolve_existing_vid_index_parts(FaissVectorIndex, "shared_graph", "tenant_b"))
+            for space in ("DEFAULT", "tenant_b"):
+                canonical_parts = vid_index_name_parts("shared_graph", space)
+                idx = FaissVectorIndex(2)
+                idx.add([[1.0, 0.0]], ["1:v1"])
+                idx.save_index_by_name(*canonical_parts)
+                meta_path = os.path.join(self.temp_dir, *canonical_parts, _VID_META_FILE)
 
-    def test_clean_all_graph_index_removes_legacy_index_for_non_default_graphspace(self):
+                # 1. Missing vid_index_meta.json -> unknown ownership -> fail closed.
+                if os.path.exists(meta_path):
+                    os.remove(meta_path)
+                self.assertIsNone(resolve_existing_vid_index_parts(FaissVectorIndex, "shared_graph", space))
+
+                # 2. Corrupt JSON -> fail closed.
+                with open(meta_path, "w", encoding="utf-8") as fh:
+                    fh.write("{corrupt")
+                self.assertIsNone(resolve_existing_vid_index_parts(FaissVectorIndex, "shared_graph", space))
+                self.assertEqual(read_vid_index_meta("shared_graph", space)["index_generation"], 0)
+
+                base_valid = {
+                    "graph": "shared_graph",
+                    "graphspace": space,
+                    "graph_url": "http://127.0.0.1:8080",
+                    "backend": "FaissVectorIndex",
+                    "embed_dim": 2,
+                    "index_generation": 1,
+                    "refreshed_at": "2026-12-10T00:00:00+00:00",
+                    "total_vids": 1,
+                }
+                # 3. Mismatched graph, graphspace, graph_url, backend, or zero generation -> fail closed.
+                invalid_variants = [
+                    {**base_valid, "graph": "other_graph"},
+                    {**base_valid, "graphspace": "other_space"},
+                    {**base_valid, "graph_url": "http://other-server:8080"},
+                    {**base_valid, "graph_url": None},
+                    {**base_valid, "backend": "MilvusVectorIndex"},
+                    {**base_valid, "index_generation": 0},
+                ]
+                for variant in invalid_variants:
+                    with open(meta_path, "w", encoding="utf-8") as fh:
+                        json.dump(variant, fh)
+                    self.assertIsNone(resolve_existing_vid_index_parts(FaissVectorIndex, "shared_graph", space))
+                    self.assertEqual(
+                        read_vid_index_meta("shared_graph", space, backend="FaissVectorIndex")["index_generation"],
+                        0,
+                    )
+
+                # 4. Valid matching metadata (even with trailing slash/case diff in URL) -> resolves.
+                with open(meta_path, "w", encoding="utf-8") as fh:
+                    json.dump({**base_valid, "graph_url": "HTTP://127.0.0.1:8080/"}, fh)
+                self.assertEqual(
+                    resolve_existing_vid_index_parts(FaissVectorIndex, "shared_graph", space),
+                    canonical_parts,
+                )
+
+    def test_build_semantic_index_incomplete_scan_cannot_poison_from_legacy_or_old_url(self):
         from hugegraph_llm.operators.index_op.build_semantic_index import (
+            legacy_vid_index_name_parts,
+            read_vid_index_meta,
+            vid_index_name_parts,
+        )
+
+        self.mock_settings.graph_name = "poison_graph"
+        self.mock_settings.graph_space = "tenant_p"
+        self.mock_settings.graph_url = "http://server-a:8080"
+        self.mock_embedding.get_embedding_dim.return_value = 2
+        self.mock_embedding.get_texts_embeddings.side_effect = lambda batch: [[0.5, 0.5] for _ in batch]
+
+        with patch("hugegraph_llm.indices.vector_index.faiss_vector_store.resource_path", self.temp_dir):
+            # Seed unowned legacy index with foreign VIDs.
+            legacy_parts = legacy_vid_index_name_parts("poison_graph")
+            legacy_idx = FaissVectorIndex(2)
+            legacy_idx.add([[1.0, 0.0]], ["1:legacy_poison"])
+            legacy_idx.save_index_by_name(*legacy_parts)
+
+            canonical_parts = vid_index_name_parts("poison_graph", "tenant_p")
+            # Build with incomplete scan: must start clean and NEVER copy legacy_poison.
+            builder_a = BuildSemanticIndex(self.mock_embedding, FaissVectorIndex)
+            builder_a.run(
+                {
+                    "vertices": ["1:server_a_vid"],
+                    "vid_scan_complete": False,
+                    "vid_scan_incomplete_reason": "truncated",
+                }
+            )
+            loaded_a = FaissVectorIndex.from_name(2, *canonical_parts, read_only=True)
+            self.assertEqual(loaded_a.get_all_properties(), ["1:server_a_vid"])
+
+            # Switch graph_url to server-b and run with incomplete scan: must NOT retain server_a_vid.
+            self.mock_settings.graph_url = "http://server-b:8080"
+            builder_b = BuildSemanticIndex(self.mock_embedding, FaissVectorIndex)
+            builder_b.run(
+                {
+                    "vertices": ["1:server_b_vid"],
+                    "vid_scan_complete": False,
+                    "vid_scan_incomplete_reason": "truncated",
+                }
+            )
+            loaded_b = FaissVectorIndex.from_name(2, *canonical_parts, read_only=True)
+            self.assertEqual(loaded_b.get_all_properties(), ["1:server_b_vid"])
+            meta_b = read_vid_index_meta("poison_graph", "tenant_p")
+            self.assertEqual(meta_b["graph_url"], "http://server-b:8080")
+            self.assertEqual(meta_b["total_vids"], 1)
+
+            # Switch graph_url to server-c whose graph is empty (complete scan): stale file must be overwritten.
+            self.mock_settings.graph_url = "http://server-c:8080"
+            builder_c = BuildSemanticIndex(self.mock_embedding, FaissVectorIndex)
+            builder_c.run({"vertices": [], "vid_scan_complete": True})
+            loaded_c = FaissVectorIndex.from_name(2, *canonical_parts, read_only=True)
+            self.assertEqual(loaded_c.get_all_properties(), [])
+            meta_c = read_vid_index_meta("poison_graph", "tenant_p")
+            self.assertEqual(meta_c["graph_url"], "http://server-c:8080")
+            self.assertEqual(meta_c["total_vids"], 0)
+            self.assertEqual(meta_c["index_generation"], 1)
+
+    def test_clean_all_graph_index_never_deletes_unowned_legacy_or_other_target(self):
+        from hugegraph_llm.operators.index_op.build_semantic_index import (
+            _VID_META_FILE,
             _write_vid_index_meta,
             legacy_vid_index_name_parts,
             vid_index_name_parts,
@@ -452,9 +607,8 @@ class TestBuildSemanticIndex(unittest.TestCase):
         from hugegraph_llm.utils import graph_index_utils
 
         self.mock_settings.graph_name = "clean_graph"
-        self.mock_settings.graph_space = "tenant_c"
+        self.mock_settings.graph_url = "http://server-a:8080"
         legacy_parts = legacy_vid_index_name_parts("clean_graph")
-        ns_parts = vid_index_name_parts("clean_graph", "tenant_c")
 
         with (
             patch("hugegraph_llm.indices.vector_index.faiss_vector_store.resource_path", self.temp_dir),
@@ -463,99 +617,253 @@ class TestBuildSemanticIndex(unittest.TestCase):
             patch("hugegraph_llm.utils.vector_index_utils.get_vector_index_class", return_value=FaissVectorIndex),
             patch.object(graph_index_utils.gr, "Info"),
         ):
-            # Case 1a: unmigrated non-default graphspace (no canonical index yet) cleans unowned legacy index.
             idx = FaissVectorIndex(2)
             idx.add([[1.0, 0.0]], ["1:v1"])
             idx.save_index_by_name(*legacy_parts)
-            graph_index_utils.clean_all_graph_index()
-            self.assertFalse(FaissVectorIndex.exist(*legacy_parts))
 
-            # Case 1b: migrated non-default graphspace (canonical exists) cleans ONLY canonical and preserves legacy.
-            idx.save_index_by_name(*legacy_parts)
-            idx.save_index_by_name(*ns_parts)
+            for space in ("DEFAULT", "tenant_c"):
+                self.mock_settings.graph_space = space
+                ns_parts = vid_index_name_parts("clean_graph", space)
+                idx.save_index_by_name(*ns_parts)
+                _write_vid_index_meta(
+                    "clean_graph",
+                    space,
+                    total_vids=1,
+                    added_count=1,
+                    removed_count=0,
+                    graph_url="http://server-a:8080",
+                    backend="FaissVectorIndex",
+                    embed_dim=2,
+                )
+
+                # 1st click: deletes ONLY the verified canonical index & its meta; legacy is preserved.
+                graph_index_utils.clean_all_graph_index()
+                self.assertFalse(FaissVectorIndex.exist(*ns_parts))
+                self.assertFalse(os.path.exists(os.path.join(self.temp_dir, *ns_parts, _VID_META_FILE)))
+                self.assertTrue(FaissVectorIndex.exist(*legacy_parts))
+
+                # 2nd click (when canonical no longer exists): legacy MUST STILL be preserved!
+                graph_index_utils.clean_all_graph_index()
+                self.assertTrue(FaissVectorIndex.exist(*legacy_parts))
+
+            # Canonical index owned by server-a must NOT be deleted after switching graph_url to server-b.
+            self.mock_settings.graph_space = "DEFAULT"
+            default_parts = vid_index_name_parts("clean_graph", "DEFAULT")
+            idx.save_index_by_name(*default_parts)
+            _write_vid_index_meta(
+                "clean_graph",
+                "DEFAULT",
+                total_vids=1,
+                added_count=1,
+                removed_count=0,
+                graph_url="http://server-a:8080",
+                backend="FaissVectorIndex",
+                embed_dim=2,
+            )
+            self.mock_settings.graph_url = "http://server-b:8080"
             graph_index_utils.clean_all_graph_index()
-            self.assertFalse(FaissVectorIndex.exist(*ns_parts))
+            self.assertTrue(FaissVectorIndex.exist(*default_parts))
             self.assertTrue(FaissVectorIndex.exist(*legacy_parts))
 
-            # Case 2: DEFAULT-owned legacy index is preserved even when canonical does not exist.
-            _write_vid_index_meta("clean_graph", "DEFAULT", total_vids=1, added_count=1, removed_count=0)
-            graph_index_utils.clean_all_graph_index()
-            self.assertTrue(FaissVectorIndex.exist(*legacy_parts))
-
-    def test_remote_vector_store_does_not_mutate_legacy_collection_in_place(self):
-        from hugegraph_llm.operators.index_op.build_semantic_index import (
-            legacy_vid_index_name_parts,
-            resolve_existing_vid_index_parts,
-            vid_index_name_parts,
-        )
-
-        self.mock_settings.graph_name = "remote_graph"
-        self.mock_settings.graph_space = "tenant_r"
-        opened_parts: list[tuple[str, ...]] = []
-        legacy = legacy_vid_index_name_parts("remote_graph")
-        canonical = vid_index_name_parts("remote_graph", "tenant_r")
-
-        class _FakeRemoteStore(VectorStoreBase):
-            @staticmethod
-            def exist(*name: str) -> bool:
-                return tuple(name) == legacy
-
-            @staticmethod
-            def from_name(embed_dim: int, *name: str, read_only: bool = False):
-                opened_parts.append(tuple(name))
-                return MagicMock(spec=VectorStoreBase)
-
-            def add(self, vectors, props):
-                pass
-
-            def remove(self, props):
-                return 0
-
-            def search(self, query_vector, top_k, dis_threshold=0.9):
-                return []
-
-            def get_all_properties(self):
-                return []
-
-            def save_index_by_name(self, *name: str):
-                pass
-
-            def get_vector_index_info(self):
-                return {}
-
-            @staticmethod
-            def clean(*name: str):
-                pass
-
-        # Read fallback still resolves legacy when unowned.
-        self.assertEqual(resolve_existing_vid_index_parts(_FakeRemoteStore, "remote_graph", "tenant_r"), legacy)
-        # Write builder must open canonical namespaced collection directly (never legacy in place).
-        BuildSemanticIndex(self.mock_embedding, _FakeRemoteStore)
-        self.assertEqual(opened_parts, [canonical])
-
-    def test_corrupt_legacy_meta_fails_closed_and_traversal_graphspace_rejected(self):
+    def test_remote_vector_stores_isolate_canonical_and_never_read_or_delete_legacy(self):
         from hugegraph_llm.operators.index_op.build_semantic_index import (
             _VID_META_FILE,
+            _write_vid_index_meta,
             legacy_vid_index_name_parts,
             resolve_existing_vid_index_parts,
             vid_index_name_parts,
         )
+        from hugegraph_llm.utils import graph_index_utils
+
+        self.mock_settings.graph_name = "remote_graph"
+        self.mock_settings.graph_url = "http://server-a:8080"
+        legacy = legacy_vid_index_name_parts("remote_graph")
+        default_canonical = vid_index_name_parts("remote_graph", "DEFAULT")
+        tenant_canonical = vid_index_name_parts("remote_graph", "tenant_r")
+
+        for store_name in ("_FakeMilvusStore", "_FakeQdrantStore"):
+            with self.subTest(store=store_name):
+                collections: dict[tuple[str, ...], list[str]] = {legacy: ["1:legacy_foreign"]}
+                opened_parts: list[tuple[str, ...]] = []
+                cleaned_parts: list[tuple[str, ...]] = []
+
+                def _make_store(cls_name: str):
+                    class _FakeRemote(VectorStoreBase):
+                        def __init__(self, key: tuple[str, ...]):
+                            self._key = key
+
+                        @staticmethod
+                        def exist(*name: str) -> bool:
+                            return tuple(name) in collections
+
+                        @staticmethod
+                        def from_name(embed_dim: int, *name: str, read_only: bool = False):
+                            key = tuple(name)
+                            opened_parts.append(key)
+                            if key not in collections:
+                                if read_only:
+                                    raise FileNotFoundError(key)
+                                collections[key] = []
+                            return _FakeRemote(key)
+
+                        def add(self, vectors, props):
+                            collections[self._key].extend(props)
+
+                        def remove(self, props):
+                            before = len(collections[self._key])
+                            collections[self._key] = [p for p in collections[self._key] if p not in props]
+                            return before - len(collections[self._key])
+
+                        def search(self, query_vector, top_k, dis_threshold=0.9):
+                            return list(collections[self._key][:top_k])
+
+                        def get_all_properties(self):
+                            return list(collections[self._key])
+
+                        def save_index_by_name(self, *name: str):
+                            pass
+
+                        def get_vector_index_info(self):
+                            return {"vector_info": {"graph_vid_vector_num": len(collections[self._key])}}
+
+                        @staticmethod
+                        def clean(*name: str):
+                            key = tuple(name)
+                            cleaned_parts.append(key)
+                            collections.pop(key, None)
+
+                    _FakeRemote.__name__ = cls_name
+                    return _FakeRemote
+
+                remote_cls = _make_store(store_name)
+                # Fresh replica (no local vid_index_meta.json): neither DEFAULT nor tenant_r falls back to legacy.
+                self.assertIsNone(resolve_existing_vid_index_parts(remote_cls, "remote_graph", "DEFAULT"))
+                self.assertIsNone(resolve_existing_vid_index_parts(remote_cls, "remote_graph", "tenant_r"))
+
+                # Build DEFAULT canonical collection directly (never legacy in place).
+                self.mock_settings.graph_space = "DEFAULT"
+                self.mock_embedding.get_texts_embeddings.side_effect = lambda batch: [[1.0, 0.0] for _ in batch]
+                builder = BuildSemanticIndex(self.mock_embedding, remote_cls)
+                builder.run({"vertices": ["1:default_vid"], "vid_scan_complete": True})
+                self.assertEqual(opened_parts[-1], default_canonical)
+                self.assertEqual(collections[legacy], ["1:legacy_foreign"])
+                self.assertEqual(collections[default_canonical], ["1:default_vid"])
+
+                # Simulate fresh replica (delete local vid_index_meta.json): DEFAULT canonical still resolves,
+                # tenant_r still does NOT resolve DEFAULT or legacy!
+                meta_path = os.path.join(self.temp_dir, *default_canonical, _VID_META_FILE)
+                os.remove(meta_path)
+                self.assertEqual(
+                    resolve_existing_vid_index_parts(remote_cls, "remote_graph", "DEFAULT"),
+                    default_canonical,
+                )
+                self.assertIsNone(resolve_existing_vid_index_parts(remote_cls, "remote_graph", "tenant_r"))
+
+                # Conflicting local vid_index_meta.json (different graph_url) fails closed on reads,
+                # and BuildSemanticIndex cleans & rebuilds canonical cleanly.
+                _write_vid_index_meta(
+                    "remote_graph",
+                    "DEFAULT",
+                    total_vids=1,
+                    added_count=1,
+                    removed_count=0,
+                    graph_url="http://server-a:8080",
+                    backend=store_name,
+                    embed_dim=2,
+                )
+                self.mock_settings.graph_url = "http://server-b:8080"
+                self.assertIsNone(resolve_existing_vid_index_parts(remote_cls, "remote_graph", "DEFAULT"))
+                rebuilder = BuildSemanticIndex(self.mock_embedding, remote_cls)
+                rebuilder.run({"vertices": ["1:server_b_vid"], "vid_scan_complete": False})
+                self.assertIn(default_canonical, cleaned_parts)
+                self.assertEqual(collections[default_canonical], ["1:server_b_vid"])
+                self.assertEqual(collections[legacy], ["1:legacy_foreign"])
+
+                # clean_all_graph_index (2 consecutive calls) deletes ONLY canonical, NEVER legacy!
+                with (
+                    patch.object(graph_index_utils, "huge_settings", self.mock_settings),
+                    patch("hugegraph_llm.utils.vector_index_utils.get_vector_index_class", return_value=remote_cls),
+                    patch.object(graph_index_utils.gr, "Info"),
+                ):
+                    graph_index_utils.clean_all_graph_index()
+                    graph_index_utils.clean_all_graph_index()
+                self.assertNotIn(default_canonical, collections)
+                self.assertIn(legacy, collections)
+                self.assertNotIn(legacy, cleaned_parts)
+                self.assertNotIn(tenant_canonical, cleaned_parts)
+                self.mock_settings.graph_url = "http://server-a:8080"
+
+    def test_get_graph_index_info_flow_ignores_unowned_legacy_and_mismatched_url(self):
+        import json
+
+        from hugegraph_llm.flows.get_graph_index_info import GetGraphIndexInfoFlow
+        from hugegraph_llm.operators.index_op.build_semantic_index import (
+            _write_vid_index_meta,
+            legacy_vid_index_name_parts,
+            vid_index_name_parts,
+        )
+
+        self.mock_settings.graph_name = "info_graph"
+        self.mock_settings.graph_space = "DEFAULT"
+        self.mock_settings.graph_url = "http://server-a:8080"
+        self.mock_embedding.get_embedding_dim.return_value = 2
+
+        fake_pipeline = MagicMock()
+        fake_pipeline.getGParamWithNoEmpty.return_value.to_json.side_effect = lambda: {"vertex_num": 5}
+
+        with (
+            patch("hugegraph_llm.indices.vector_index.faiss_vector_store.resource_path", self.temp_dir),
+            patch("hugegraph_llm.flows.get_graph_index_info.huge_settings", self.mock_settings),
+            patch("hugegraph_llm.utils.vector_index_utils.get_vector_index_class", return_value=FaissVectorIndex),
+            patch("hugegraph_llm.flows.get_graph_index_info.Embeddings") as mock_emb_cls,
+        ):
+            mock_emb_cls.return_value.get_embedding.return_value = self.mock_embedding
+            legacy_parts = legacy_vid_index_name_parts("info_graph")
+            legacy_idx = FaissVectorIndex(2)
+            legacy_idx.add([[1.0, 0.0]], ["1:legacy_only"])
+            legacy_idx.save_index_by_name(*legacy_parts)
+
+            # Unowned legacy index must NOT be reported for DEFAULT or tenant_a.
+            for space in ("DEFAULT", "tenant_a"):
+                self.mock_settings.graph_space = space
+                info = json.loads(GetGraphIndexInfoFlow().post_deal(fake_pipeline))
+                self.assertNotIn("vid_index", info)
+                self.assertEqual(info["vid_index_meta"]["index_generation"], 0)
+
+            # Verified canonical index IS reported, then disappears after graph_url switch.
+            self.mock_settings.graph_space = "DEFAULT"
+            canonical_parts = vid_index_name_parts("info_graph", "DEFAULT")
+            canonical_idx = FaissVectorIndex(2)
+            canonical_idx.add([[1.0, 0.0], [0.0, 1.0]], ["1:a", "1:b"])
+            canonical_idx.save_index_by_name(*canonical_parts)
+            _write_vid_index_meta(
+                "info_graph",
+                "DEFAULT",
+                total_vids=2,
+                added_count=2,
+                removed_count=0,
+                graph_url="http://server-a:8080",
+                backend="FaissVectorIndex",
+                embed_dim=2,
+            )
+            ok_info = json.loads(GetGraphIndexInfoFlow().post_deal(fake_pipeline))
+            self.assertEqual(ok_info["vid_index"]["vector_info"]["graph_vid_vector_num"], 2)
+            self.assertEqual(ok_info["vid_index_meta"]["index_generation"], 1)
+
+            self.mock_settings.graph_url = "http://server-b:8080"
+            switched_info = json.loads(GetGraphIndexInfoFlow().post_deal(fake_pipeline))
+            self.assertNotIn("vid_index", switched_info)
+            self.assertEqual(switched_info["vid_index_meta"]["index_generation"], 0)
+
+    def test_traversal_graphspace_rejected(self):
+        from hugegraph_llm.operators.index_op.build_semantic_index import vid_index_name_parts
 
         with self.assertRaises(ValueError):
             vid_index_name_parts("g", "../escape")
         with self.assertRaises(ValueError):
             vid_index_name_parts("g", "a/b")
-
-        with patch("hugegraph_llm.indices.vector_index.faiss_vector_store.resource_path", self.temp_dir):
-            legacy = legacy_vid_index_name_parts("corrupt_graph")
-            idx = FaissVectorIndex(2)
-            idx.add([[1.0, 0.0]], ["1:a"])
-            idx.save_index_by_name(*legacy)
-            meta_path = os.path.join(self.temp_dir, *legacy, _VID_META_FILE)
-            with open(meta_path, "w", encoding="utf-8") as fh:
-                fh.write("{not valid json")
-            # Corrupt metadata fails closed so non-DEFAULT cannot hijack legacy index.
-            self.assertIsNone(resolve_existing_vid_index_parts(FaissVectorIndex, "corrupt_graph", "tenant_x"))
+        with self.assertRaises(ValueError):
+            vid_index_name_parts("../g", "DEFAULT")
 
 
 if __name__ == "__main__":

@@ -21,6 +21,8 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 from tqdm import tqdm
 
@@ -33,6 +35,7 @@ from hugegraph_llm.utils.log import log
 
 _VID_META_FILE = "vid_index_meta.json"
 _EMBED_WINDOW_SIZE = 10_000
+_UNSET_GRAPH_URL: Any = object()
 
 
 def _validate_path_segment(value: str, *, field_name: str, allow_separators: bool = False) -> str:
@@ -43,6 +46,41 @@ def _validate_path_segment(value: str, *, field_name: str, allow_separators: boo
     if not allow_separators and ("/" in value or "\\" in value):
         raise ValueError(f"{field_name} must not contain path separators")
     return value
+
+
+def normalize_graph_url(url: Optional[str]) -> Optional[str]:
+    """Normalize a HugeGraph server URL for ownership provenance checks.
+
+    Strips whitespace and trailing slashes, lowercases scheme and host, omits
+    default HTTP/HTTPS ports, and strips any embedded userinfo credentials.
+    """
+    if not isinstance(url, str):
+        return None
+    raw = url.strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    if not scheme:
+        return None
+    path = parsed.path.rstrip("/")
+    try:
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        netloc = parsed.netloc.rsplit("@", 1)[-1].lower()
+        return f"{scheme}://{netloc}{path}"
+    if hostname is None:
+        netloc = parsed.netloc.rsplit("@", 1)[-1].lower()
+        return f"{scheme}://{netloc}{path}"
+    host_display = f"[{hostname}]" if ":" in hostname else hostname
+    if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        netloc = f"{host_display}:{port}"
+    else:
+        netloc = host_display
+    return f"{scheme}://{netloc}{path}"
 
 
 def effective_graphspace(graph_space: Optional[str]) -> str:
@@ -58,86 +96,185 @@ def legacy_vid_index_name_parts(graph_name: str) -> tuple[str, ...]:
 
 def vid_index_name_parts(graph_name: str, graph_space: Optional[str] = None) -> tuple[str, ...]:
     space = effective_graphspace(graph_space)
-    if space == "DEFAULT":
-        return legacy_vid_index_name_parts(graph_name)
     _validate_path_segment(str(graph_name), field_name="graph_name", allow_separators=True)
     return (f"{len(space)}_{space}", graph_name, "graph_vids_ns")
 
 
-def _legacy_vid_index_owned_by_other_graphspace(graph_name: str, space: str) -> bool:
-    """Return True if the legacy path records metadata for another graphspace or cannot be verified."""
-    legacy_meta = os.path.join(resource_path, *legacy_vid_index_name_parts(graph_name), _VID_META_FILE)
-    if not os.path.exists(legacy_meta):
+def _is_local_faiss_store(vector_index_class: Any) -> bool:
+    return isinstance(vector_index_class, type) and issubclass(vector_index_class, FaissVectorIndex)
+
+
+def _vector_index_backend_name(vector_index_class: Any) -> Optional[str]:
+    if isinstance(vector_index_class, type):
+        return vector_index_class.__name__
+    name = getattr(vector_index_class, "__name__", None)
+    return name if isinstance(name, str) and name.strip() else None
+
+
+def _resolve_expected_graph_url(graph_url: Any) -> Optional[str]:
+    if graph_url is _UNSET_GRAPH_URL:
+        return normalize_graph_url(getattr(huge_settings, "graph_url", None))
+    return normalize_graph_url(graph_url)
+
+
+def _vid_index_meta_path(graph_name: str, graph_space: Optional[str] = None) -> str:
+    parts = vid_index_name_parts(graph_name, graph_space)
+    return os.path.join(resource_path, *parts, _VID_META_FILE)
+
+
+def _remove_vid_index_meta(graph_name: str, graph_space: Optional[str] = None) -> None:
+    meta_path = _vid_index_meta_path(graph_name, graph_space)
+    if os.path.exists(meta_path):
+        os.remove(meta_path)
+
+
+def _read_raw_vid_index_meta(meta_path: str) -> tuple[bool, Optional[Dict[str, Any]]]:
+    """Return ``(exists, parsed_dict_or_none)`` without throwing on corrupt files."""
+    if not os.path.exists(meta_path):
+        return False, None
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return True, data
+        return True, None
+    except Exception:  # pylint: disable=broad-except
+        return True, None
+
+
+def _is_valid_vid_index_meta(
+    data: Any,
+    *,
+    graph_name: str,
+    space: str,
+    graph_url: Optional[str],
+    backend: Optional[str] = None,
+) -> bool:
+    if not isinstance(data, dict):
+        return False
+
+    recorded_graph = data.get("graph")
+    if not isinstance(recorded_graph, str) or recorded_graph != graph_name:
+        return False
+
+    recorded_space = data.get("graphspace")
+    if not isinstance(recorded_space, str) or not recorded_space.strip():
         return False
     try:
-        with open(legacy_meta, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            return True
-        recorded = data.get("graphspace")
-        if isinstance(recorded, str) and recorded.strip():
-            return effective_graphspace(recorded) != space
-        return True
-    except Exception:  # pylint: disable=broad-except
-        # Fail closed when legacy ownership metadata exists but is unreadable or corrupt.
-        return True
+        if effective_graphspace(recorded_space) != space:
+            return False
+    except ValueError:
+        return False
+
+    raw_recorded_url = data.get("graph_url")
+    if raw_recorded_url is not None and not isinstance(raw_recorded_url, str):
+        return False
+    recorded_url = normalize_graph_url(raw_recorded_url)
+    expected_url = normalize_graph_url(graph_url)
+    if recorded_url != expected_url:
+        return False
+
+    recorded_backend = data.get("backend")
+    if recorded_backend is not None:
+        if not isinstance(recorded_backend, str) or not recorded_backend.strip():
+            return False
+        if backend is not None and recorded_backend != backend:
+            return False
+
+    generation = data.get("index_generation")
+    if isinstance(generation, bool) or not isinstance(generation, int) or generation < 1:
+        return False
+
+    return True
 
 
 def resolve_existing_vid_index_parts(
     vector_index_class: type[VectorStoreBase],
     graph_name: str,
     graph_space: Optional[str] = None,
+    *,
+    graph_url: Any = _UNSET_GRAPH_URL,
 ) -> Optional[tuple[str, ...]]:
-    """Return the existing VID index name parts, falling back to legacy un-namespaced storage.
+    """Return verified canonical VID index name parts, or ``None`` if absent or unverified.
 
-    Pre-namespacing deployments stored non-``DEFAULT`` graphspace VID indexes under
-    ``(graph_name, "graph_vids")`` without a ``vid_index_meta.json`` owner file.
-    When the namespaced index does not yet exist, fall back to that legacy index
-    unless it is explicitly owned by another graphspace (e.g. ``DEFAULT``).
+    Ownership checks are strictly fail-closed:
+    - Never falls back to un-namespaced legacy ``(graph_name, "graph_vids")`` storage
+      for either ``DEFAULT`` or non-``DEFAULT`` graphspaces.
+    - For local ``FaissVectorIndex``, requires a valid ``vid_index_meta.json`` matching
+      ``(graph_name, graph_space, graph_url)`` (and backend when recorded).
+    - For remote vector stores (Milvus/Qdrant), the namespaced canonical collection
+      isolates ``(graph_space, graph_name)`` across replicas without a local sidecar;
+      if a local ``vid_index_meta.json`` is present and corrupt or conflicting, fails closed.
     """
-    canonical = vid_index_name_parts(graph_name, graph_space)
+    space = effective_graphspace(graph_space)
+    canonical = vid_index_name_parts(graph_name, space)
     exist_fn = getattr(vector_index_class, "exist", None)
-    if not callable(exist_fn):
+    if not callable(exist_fn) or not exist_fn(*canonical):
         return None
-    if exist_fn(*canonical):
-        return canonical
-    space = effective_graphspace(graph_space)
-    if space != "DEFAULT":
-        legacy = legacy_vid_index_name_parts(graph_name)
-        if exist_fn(*legacy) and not _legacy_vid_index_owned_by_other_graphspace(graph_name, space):
-            log.info(
-                "Falling back to legacy VID index %s for graphspace '%s' until rebuilt.",
-                "/".join(legacy),
-                space,
+
+    expected_url = _resolve_expected_graph_url(graph_url)
+    backend = _vector_index_backend_name(vector_index_class)
+    meta_path = _vid_index_meta_path(graph_name, space)
+    meta_exists, raw_meta = _read_raw_vid_index_meta(meta_path)
+
+    if _is_local_faiss_store(vector_index_class):
+        if not meta_exists or not _is_valid_vid_index_meta(
+            raw_meta,
+            graph_name=graph_name,
+            space=space,
+            graph_url=expected_url,
+            backend=backend,
+        ):
+            log.warning(
+                "Refusing to use local VID index %s: missing, corrupt, or mismatched ownership metadata.",
+                "/".join(canonical),
             )
-            return legacy
-    return None
+            return None
+        return canonical
+
+    if meta_exists and not _is_valid_vid_index_meta(
+        raw_meta,
+        graph_name=graph_name,
+        space=space,
+        graph_url=expected_url,
+        backend=backend,
+    ):
+        log.warning(
+            "Refusing to use remote VID index %s: local ownership metadata is corrupt or mismatched.",
+            "/".join(canonical),
+        )
+        return None
+    return canonical
 
 
-def read_vid_index_meta(graph_name: str, graph_space: Optional[str] = None) -> Dict[str, Any]:
+def read_vid_index_meta(
+    graph_name: str,
+    graph_space: Optional[str] = None,
+    *,
+    graph_url: Any = _UNSET_GRAPH_URL,
+    backend: Optional[str] = None,
+) -> Dict[str, Any]:
     space = effective_graphspace(graph_space)
-    parts = vid_index_name_parts(graph_name, graph_space)
-    meta_path = os.path.join(resource_path, *parts, _VID_META_FILE)
-    if not os.path.exists(meta_path):
-        return {
-            "graph": graph_name,
-            "graphspace": space,
-            "index_generation": 0,
-            "refreshed_at": None,
-        }
-    try:
-        with open(meta_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            return data
-    except Exception:  # pylint: disable=broad-except
-        pass
-    return {
+    expected_url = _resolve_expected_graph_url(graph_url)
+    default_meta = {
         "graph": graph_name,
         "graphspace": space,
+        "graph_url": expected_url,
         "index_generation": 0,
         "refreshed_at": None,
     }
+    meta_path = _vid_index_meta_path(graph_name, space)
+    meta_exists, data = _read_raw_vid_index_meta(meta_path)
+    if not meta_exists or not _is_valid_vid_index_meta(
+        data,
+        graph_name=graph_name,
+        space=space,
+        graph_url=expected_url,
+        backend=backend,
+    ):
+        return default_meta
+    assert data is not None
+    return data
 
 
 def _write_vid_index_meta(
@@ -147,14 +284,21 @@ def _write_vid_index_meta(
     total_vids: int,
     added_count: int,
     removed_count: int,
+    graph_url: Any = _UNSET_GRAPH_URL,
+    backend: Optional[str] = None,
+    embed_dim: Optional[int] = None,
 ) -> Dict[str, Any]:
     space = effective_graphspace(graph_space)
-    parts = vid_index_name_parts(graph_name, graph_space)
-    prev = read_vid_index_meta(graph_name, graph_space)
+    effective_url = _resolve_expected_graph_url(graph_url)
+    parts = vid_index_name_parts(graph_name, space)
+    prev = read_vid_index_meta(graph_name, space, graph_url=effective_url, backend=backend)
     generation = int(prev.get("index_generation") or 0) + 1
     meta = {
         "graph": graph_name,
         "graphspace": space,
+        "graph_url": effective_url,
+        "backend": backend,
+        "embed_dim": embed_dim,
         "index_generation": generation,
         "refreshed_at": datetime.now(timezone.utc).isoformat(),
         "total_vids": total_vids,
@@ -163,30 +307,85 @@ def _write_vid_index_meta(
     }
     meta_dir = os.path.join(resource_path, *parts)
     os.makedirs(meta_dir, exist_ok=True)
-    with open(os.path.join(meta_dir, _VID_META_FILE), "w", encoding="utf-8") as f:
-        json.dump(meta, f, ensure_ascii=False, indent=2)
+    meta_file = os.path.join(meta_dir, _VID_META_FILE)
+    tmp_file = os.path.join(meta_dir, f".{_VID_META_FILE}.{os.getpid()}.{uuid4().hex}.tmp")
+    try:
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_file, meta_file)
+    except Exception:
+        if os.path.exists(tmp_file):
+            try:
+                os.remove(tmp_file)
+            except OSError:
+                pass
+        raise
     return meta
 
 
 class BuildSemanticIndex:
     def __init__(self, embedding: BaseEmbedding, vector_index: type[VectorStoreBase]):
-        self._index_parts = vid_index_name_parts(huge_settings.graph_name, huge_settings.graph_space)
-        # Copy-on-save migration from a legacy un-namespaced index is only safe for local
-        # FaissVectorIndex, where save_index_by_name(*self._index_parts) writes to a new path
-        # without mutating the legacy store in place. Remote stores (Milvus/Qdrant) mutate
-        # the opened collection immediately on add()/remove(), so always target canonical parts.
-        supports_copy_on_save = isinstance(vector_index, type) and issubclass(vector_index, FaissVectorIndex)
-        if supports_copy_on_save:
-            resolved_parts = resolve_existing_vid_index_parts(
-                vector_index, huge_settings.graph_name, huge_settings.graph_space
+        self._graph_name = huge_settings.graph_name
+        self._graph_space = huge_settings.graph_space
+        self._graph_url = normalize_graph_url(getattr(huge_settings, "graph_url", None))
+        self._index_parts = vid_index_name_parts(self._graph_name, self._graph_space)
+        self._vector_index_class = vector_index
+        self._backend_name = _vector_index_backend_name(vector_index)
+        raw_dim = embedding.get_embedding_dim()
+        self._embed_dim = raw_dim if isinstance(raw_dim, int) and not isinstance(raw_dim, bool) else None
+        self._rebuilt_from_fresh = False
+
+        if _is_local_faiss_store(vector_index):
+            verified_parts = resolve_existing_vid_index_parts(
+                vector_index,
+                self._graph_name,
+                self._graph_space,
+                graph_url=self._graph_url,
             )
-            load_parts = resolved_parts or self._index_parts
+            if verified_parts is not None:
+                existing_meta = read_vid_index_meta(
+                    self._graph_name,
+                    self._graph_space,
+                    graph_url=self._graph_url,
+                    backend=self._backend_name,
+                )
+                if (
+                    existing_meta.get("embed_dim") is not None
+                    and self._embed_dim is not None
+                    and existing_meta.get("embed_dim") != self._embed_dim
+                ):
+                    self._rebuilt_from_fresh = True
+                self.vid_index = vector_index.from_name(raw_dim, *self._index_parts)
+            else:
+                # Never seed from legacy or unverified indexes; build clean in memory.
+                self.vid_index = vector_index(raw_dim)
+                self._rebuilt_from_fresh = True
+        elif isinstance(vector_index, type) and issubclass(vector_index, VectorStoreBase):
+            exist_fn = getattr(vector_index, "exist", None)
+            canonical_exists = callable(exist_fn) and bool(exist_fn(*self._index_parts))
+            if canonical_exists:
+                verified_parts = resolve_existing_vid_index_parts(
+                    vector_index,
+                    self._graph_name,
+                    self._graph_space,
+                    graph_url=self._graph_url,
+                )
+                if verified_parts is None:
+                    log.warning(
+                        "Rebuilding remote VID index %s from scratch due to corrupt or mismatched ownership metadata.",
+                        "/".join(self._index_parts),
+                    )
+                    vector_index.clean(*self._index_parts)
+                    _remove_vid_index_meta(self._graph_name, self._graph_space)
+                    self._rebuilt_from_fresh = True
+            else:
+                self._rebuilt_from_fresh = True
+            self.vid_index = vector_index.from_name(raw_dim, *self._index_parts)
         else:
-            load_parts = self._index_parts
-        self._migrated_from_legacy = load_parts != self._index_parts
-        self.vid_index = vector_index.from_name(embedding.get_embedding_dim(), *load_parts)
+            self.vid_index = vector_index.from_name(raw_dim, *self._index_parts)
+
         self.embedding = embedding
-        self.sm = SchemaManager(huge_settings.graph_name)
+        self.sm = SchemaManager(self._graph_name)
 
     def _extract_names(self, vertices: list[Any]) -> list[str]:
         names = []
@@ -248,19 +447,23 @@ class BuildSemanticIndex:
                 log.debug("No update vertices to build vector index.")
             succeeded = True
         finally:
-            migrated = succeeded and scan_complete and self._migrated_from_legacy
-            if added_count > 0 or removed_num > 0 or migrated:
+            should_save = (
+                added_count > 0 or removed_num > 0 or (succeeded and scan_complete and self._rebuilt_from_fresh)
+            )
+            if should_save:
                 self.vid_index.save_index_by_name(*self._index_parts)
-                if migrated or added_count > 0 or removed_num > 0:
-                    self._migrated_from_legacy = False
+                self._rebuilt_from_fresh = False
 
-            if added_count > 0 or removed_num > 0 or migrated or (succeeded and scan_complete):
+            if should_save or (succeeded and scan_complete):
                 meta = _write_vid_index_meta(
-                    huge_settings.graph_name,
-                    huge_settings.graph_space,
+                    self._graph_name,
+                    self._graph_space,
                     total_vids=len(self.vid_index.get_all_properties()),
                     added_count=added_count,
                     removed_count=removed_num,
+                    graph_url=self._graph_url,
+                    backend=self._backend_name,
+                    embed_dim=self._embed_dim,
                 )
                 context.update(
                     {

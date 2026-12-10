@@ -52,21 +52,39 @@ class GetGraphIndexInfoFlow(BaseFlow):
 
         try:
             from hugegraph_llm.operators.index_op.build_semantic_index import (  # pylint: disable=import-outside-toplevel
+                _vector_index_backend_name,
+                effective_graphspace,
+                normalize_graph_url,
                 read_vid_index_meta,
                 resolve_existing_vid_index_parts,
             )
 
             vector_index_class = get_vector_index_class(index_settings.cur_vector_index)
-            embedding = Embeddings().get_embedding()
+            graph_url = getattr(huge_settings, "graph_url", None)
             index_parts = resolve_existing_vid_index_parts(
-                vector_index_class, huge_settings.graph_name, huge_settings.graph_space
+                vector_index_class,
+                huge_settings.graph_name,
+                huge_settings.graph_space,
+                graph_url=graph_url,
             )
             if index_parts is not None:
+                embedding = Embeddings().get_embedding()
                 vector_index = vector_index_class.from_name(embedding.get_embedding_dim(), *index_parts, read_only=True)
                 graph_summary_info["vid_index"] = vector_index.get_vector_index_info()
-            graph_summary_info["vid_index_meta"] = read_vid_index_meta(
-                huge_settings.graph_name, huge_settings.graph_space
-            )
+                graph_summary_info["vid_index_meta"] = read_vid_index_meta(
+                    huge_settings.graph_name,
+                    huge_settings.graph_space,
+                    graph_url=graph_url,
+                    backend=_vector_index_backend_name(vector_index_class),
+                )
+            else:
+                graph_summary_info["vid_index_meta"] = {
+                    "graph": huge_settings.graph_name,
+                    "graphspace": effective_graphspace(huge_settings.graph_space),
+                    "graph_url": normalize_graph_url(graph_url),
+                    "index_generation": 0,
+                    "refreshed_at": None,
+                }
         except Exception:  # pylint: disable=broad-except
             # If vector index doesn't exist or fails to load, just return graph summary
             pass

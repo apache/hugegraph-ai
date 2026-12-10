@@ -19,6 +19,18 @@
 
 import pytest
 from pyhugegraph.client import PyHugeClient
+from pyhugegraph.utils.exceptions import UnsupportedOperationError
+
+
+class _VersionResponse:
+    def __init__(self, core):
+        self._core = core
+
+    def json(self):
+        return {"versions": {"core": self._core}}
+
+    def raise_for_status(self):
+        pass
 
 
 def client():
@@ -62,6 +74,29 @@ def test_use_graphspace_switches_resolved_requests_and_aliases():
             "graph": "S2-g1",
             "g": "__g_S2-g1",
         }
+    finally:
+        huge.close()
+
+
+def test_use_graphspace_rejects_legacy_server_and_keeps_target(monkeypatch):
+    monkeypatch.setattr(
+        "pyhugegraph.utils.huge_config.requests.get",
+        lambda *_args, **_kwargs: _VersionResponse("1.6.0"),
+    )
+    huge = PyHugeClient("http://example.test", "g1", "admin", "password")
+    try:
+        resolve = "http://example.test/graphs/g1/graph/vertices"
+        assert huge.graph().session.resolve("graph/vertices") == resolve
+
+        with pytest.raises(UnsupportedOperationError, match="does not support graph spaces"):
+            huge.use_graphspace("S2")
+
+        assert huge.cfg.graphspace is None
+        assert huge.cfg.gs_supported is False
+        assert huge.graph().session.resolve("graph/vertices") == resolve
+
+        huge.use_graph("g2")
+        assert huge.graph().session.resolve("graph/vertices") == ("http://example.test/graphs/g2/graph/vertices")
     finally:
         huge.close()
 

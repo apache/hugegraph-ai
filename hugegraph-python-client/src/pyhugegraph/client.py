@@ -32,6 +32,7 @@ from pyhugegraph.api.task import TaskManager
 from pyhugegraph.api.traverser import TraverserManager
 from pyhugegraph.api.variable import VariableManager
 from pyhugegraph.api.version import VersionManager
+from pyhugegraph.utils.exceptions import UnsupportedOperationError
 from pyhugegraph.utils.huge_config import HGraphConfig
 from pyhugegraph.utils.huge_requests import HGraphSession
 
@@ -79,8 +80,11 @@ class PyHugeClient:
         """Switch this client to another graph space on the same server."""
         if not isinstance(graphspace, str) or not graphspace.strip():
             raise ValueError("graphspace must be a non-empty string")
+        if not self.cfg.gs_supported:
+            raise UnsupportedOperationError(
+                "This server does not support graph spaces; the current graph remains unchanged"
+            )
         self.cfg.graphspace = graphspace
-        self.cfg.gs_supported = True
 
     def schema(self) -> SchemaManager:
         return self._manager(SchemaManager)

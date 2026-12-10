@@ -24,7 +24,8 @@ from hugegraph_llm.config import huge_settings
 from hugegraph_llm.indices.vector_index.base import VectorStoreBase
 from hugegraph_llm.models.embeddings.base import BaseEmbedding
 from hugegraph_llm.operators.hugegraph_op.schema_manager import SchemaManager
-from hugegraph_llm.utils.graph_index_naming import graph_vids_index_name
+from hugegraph_llm.utils.graph_index_migration import copy_legacy_faiss_index
+from hugegraph_llm.utils.graph_index_naming import graph_vids_index_names
 from hugegraph_llm.utils.log import log
 
 
@@ -40,7 +41,9 @@ class BuildSemanticIndex:
             self.graph_name = huge_settings.graph_name
             graphspace = huge_settings.graph_space
             url = huge_settings.graph_url
-        self.index_name = graph_vids_index_name(self.graph_name, graphspace, url)
+        index_names = graph_vids_index_names(self.graph_name, graphspace, url)
+        copy_legacy_faiss_index(vector_index, index_names[0], index_names[1])
+        self.index_name = index_names[0]
         self.vid_index = vector_index.from_name(embedding.get_embedding_dim(), self.index_name, "graph_vids")
         self.embedding = embedding
         self.sm = SchemaManager(self.graph_name, connection=graph_client_config)

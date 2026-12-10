@@ -256,7 +256,8 @@ An unset, null, empty, or whitespace-only AI graphspace is equivalent to
 `GRAPH_SPACE=DEFAULT` for target validation. This comparison does not change
 stored configuration. The `graph_vids` index is scoped by graphspace and the
 full server endpoint, including any proxy path, so two targets cannot reuse
-each other's vertex ids. Rebuild the index once after upgrading; the old
+each other's vertex ids. On upgrade, the first lookup/build copies a legacy
+FAISS index to the scoped name; other vector backends need a rebuild. The old
 bare-name index is kept for older instances and is only removed by an explicit
 index clean.
 

@@ -144,6 +144,8 @@ The server registers 6 MCP Resource templates (graph resources under `hugegraph:
 | `artifact://{artifact_id}` | `hugegraph_artifact_manifest` | Owner-authorized manifest for an immutable extraction or preview artifact |
 | `artifact://{artifact_id}/parts/{part_id}` | `hugegraph_artifact_part` | Bounded part slice of an immutable MCP artifact |
 
+> Resource change notifications currently use MCP `resources/subscribe` (`2025-11-25` protocol); MCP `2026-07-28` `subscriptions/listen` and durable Streamable HTTP `event_store` replay are not yet enabled (per-instance caches still invalidate in real time via PostgreSQL outbox relay).
+
 ### Prompts
 
 | Prompt | Arguments | Description |
@@ -301,6 +303,7 @@ To enable AI-backed tools (`search_vid_embeddings_tool`, `refresh_vid_embeddings
 1. Set `HUGEGRAPH_MCP_ALLOW_AI=true`, `HUGEGRAPH_AI_URL`, and `HUGEGRAPH_AI_TOKEN` (if bearer auth is enabled) on MCP.
 2. Configure `GRAPH_URL`, `GRAPH_NAME`, and `GRAPH_SPACE` directly on the HugeGraph-AI service so they point to the same target graph as MCP (an unset or blank `GRAPH_SPACE` maps to `DEFAULT`; `HUGEGRAPH_AI_GRAPH_URL` is ignored).
 3. For `refresh_vid_embeddings_tool` (`POST /v1/vid-embeddings/refresh`), enable `HUGEGRAPH_MCP_READONLY=false`, `HUGEGRAPH_MCP_ADMIN_MODE=true`, and pass `confirm=true` on MCP; on HugeGraph-AI, enable `ENABLE_LOGIN=true`, `HUGEGRAPH_LLM_ENABLE_THIN_WRITES=true`, and configure `USER_TOKEN` matching `HUGEGRAPH_AI_TOKEN`.
+4. **VID index upgrade note**: All GraphSpaces (including `DEFAULT`) use isolated namespaced VID indexes with strict ownership verification (`graph`, `graphspace`, normalized `graph_url`). Pre-upgrade un-namespaced legacy `graph_vids` indexes with unknown ownership fail closed (`coverage_status="missing"`) and are never silently reused or deleted; run `refresh_vid_embeddings_tool(confirm=True)` (or rebuild VID embeddings on HugeGraph-AI) once after upgrading.
 
 ## License
 

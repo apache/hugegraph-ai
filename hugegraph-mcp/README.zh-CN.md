@@ -143,6 +143,8 @@ Windows PowerShell：
 | `artifact://{artifact_id}` | `hugegraph_artifact_manifest` | 不可变抽取/预览 Artifact 的清单视图（按操作者与租户校验） |
 | `artifact://{artifact_id}/parts/{part_id}` | `hugegraph_artifact_part` | 不可变 MCP Artifact 的有界分片读取视图 |
 
+> 资源变更通知当前使用 MCP `resources/subscribe`（`2025-11-25` 协议）；MCP `2026-07-28` 的 `subscriptions/listen` 与持久化 Streamable HTTP `event_store` 断流重放暂未启用（PostgreSQL 多实例仍通过 Outbox Relay 实时失效本地缓存）。
+
 ### Prompts
 
 | Prompt | 参数 | 说明 |
@@ -293,6 +295,7 @@ Schema 和图数据 dry-run 在操作数超过 200 或 payload 超过 1 MiB 时�
 1. 在 MCP 侧设置 `HUGEGRAPH_MCP_ALLOW_AI=true`、`HUGEGRAPH_AI_URL`，以及 `HUGEGRAPH_AI_TOKEN`（若 AI 服务开启认证）。
 2. 在 HugeGraph-AI 服务侧配置与 MCP 一致的 `GRAPH_URL`、`GRAPH_NAME` 与 `GRAPH_SPACE`（未设置或空白 `GRAPH_SPACE` 视为 `DEFAULT`；`HUGEGRAPH_AI_GRAPH_URL` 已失效）。
 3. 使用 `refresh_vid_embeddings_tool`（调用 `POST /v1/vid-embeddings/refresh`）时，需在 MCP 开启 `HUGEGRAPH_MCP_READONLY=false`、`HUGEGRAPH_MCP_ADMIN_MODE=true` 并传入 `confirm=true`；同时在 AI 服务侧开启 `ENABLE_LOGIN=true`、`HUGEGRAPH_LLM_ENABLE_THIN_WRITES=true`，并配置与 `HUGEGRAPH_AI_TOKEN` 一致的 `USER_TOKEN`。
+4. **VID 索引升级说明**：所有 GraphSpace（含 `DEFAULT`）均使用隔离命名空间 VID 索引并强校验归属元数据（`graph`、`graphspace`、归一化 `graph_url`）。升级前无归属元数据的旧 `graph_vids` 索引默认 fail-closed（返回 `coverage_status="missing"`），不会被静默复用或删除；升级后请显式执行一次 `refresh_vid_embeddings_tool(confirm=True)`（或在 HugeGraph-AI 侧重建 VID 索引）。
 
 ## License
 

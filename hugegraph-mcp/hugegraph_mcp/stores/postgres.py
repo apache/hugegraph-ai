@@ -192,6 +192,22 @@ class PostgresPlanStore:
                 return int(row["max_seq"])
             return 0
 
+    async def min_outbox_seq(self) -> int | None:
+        async with self._connection() as conn:
+            row = await conn.fetchone("SELECT MIN(seq) AS min_seq FROM event_outbox")
+            if row and row.get("min_seq") is not None:
+                return int(row["min_seq"])
+            return None
+
+    async def publish_outbox_events(
+        self,
+        events: tuple[ResourceEvent, ...] | list[ResourceEvent],
+    ) -> list[int]:
+        if not events:
+            return []
+        async with self._connection() as conn:
+            return await self._insert_outbox_events(conn, events)
+
     async def prune_outbox(
         self,
         *,
@@ -558,12 +574,13 @@ class PostgresPlanStore:
                   AND owner_subject = %s
                   AND status IN ('ISSUED', 'EXECUTING', 'PARTIAL', 'UNKNOWN')
                   AND version = %s
-                RETURNING version
+                RETURNING version, graphspace, graph, payload_json
                 """,
                 (reason, plan_id, actor.issuer, actor.tenant, actor.subject, expected_version),
             )
             if row is None:
                 raise LeaseConflictError(f"Cannot mark plan {plan_id!r} uncertain: terminal status or version mismatch")
+            await self._emit_plan_outbox_events(conn, row, PlanStatus.UNKNOWN)
             return await self._read_with_conn(conn, plan_id, actor)
         except BaseException as exc:
             err = exc
@@ -782,7 +799,7 @@ class PostgresPlanStore:
                       AND owner_tenant = %s
                       AND owner_subject = %s
                       AND status = %s
-                    RETURNING version
+                    RETURNING version, graphspace, graph, payload_json
                     """,
                     (
                         target.value,
@@ -811,7 +828,7 @@ class PostgresPlanStore:
                       AND owner_tenant = %s
                       AND owner_subject = %s
                       AND status = %s
-                    RETURNING version
+                    RETURNING version, graphspace, graph, payload_json
                     """,
                     (
                         target.value,
@@ -825,6 +842,13 @@ class PostgresPlanStore:
                 )
             if row is None:
                 raise PlanTransitionError("plan status did not match expected state")
+            if target in {
+                PlanStatus.APPLIED,
+                PlanStatus.ALREADY_APPLIED,
+                PlanStatus.PARTIAL,
+                PlanStatus.UNKNOWN,
+            }:
+                await self._emit_plan_outbox_events(conn, row, target)
         except BaseException as exc:
             err = exc
             raise
@@ -1106,19 +1130,21 @@ class PostgresPlanStore:
         self,
         conn: AsyncDBConnection,
         events: tuple[ResourceEvent, ...] | list[ResourceEvent],
-    ) -> None:
+    ) -> list[int]:
         if not events:
-            return
+            return []
         # Serialize outbox seq allocation with commit order across all writers so
         # concurrent transactions cannot commit a higher seq before a lower seq.
         await conn.execute("SELECT pg_advisory_xact_lock(%s)", (self._OUTBOX_ADVISORY_LOCK_KEY,))
+        inserted_seqs: list[int] = []
         for event in events:
-            await conn.execute(
+            cur = await conn.execute(
                 """
                 INSERT INTO event_outbox (
                     event_id, deployment, graphspace, graph, uri, kind, resource_version
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (event_id) DO NOTHING
+                RETURNING seq
                 """,
                 (
                     event.event_id,
@@ -1130,6 +1156,23 @@ class PostgresPlanStore:
                     event.resource_version,
                 ),
             )
+            row: Any = None
+            if cur is not None and callable(getattr(cur, "fetchone", None)):
+                try:
+                    row = await cur.fetchone()
+                finally:
+                    close_fn = getattr(cur, "close", None)
+                    if callable(close_fn):
+                        res = close_fn()
+                        if asyncio.iscoroutine(res):
+                            await res
+            elif isinstance(cur, dict | tuple | list):
+                row = cur
+            if isinstance(row, dict) and row.get("seq") is not None:
+                inserted_seqs.append(int(row["seq"]))
+            elif isinstance(row, tuple | list) and row and row[0] is not None:
+                inserted_seqs.append(int(row[0]))
+        return inserted_seqs
 
     async def _emit_plan_outbox_events(
         self,
@@ -1137,7 +1180,12 @@ class PostgresPlanStore:
         plan_row: dict[str, Any],
         aggregate: PlanStatus,
     ) -> None:
-        if aggregate not in {PlanStatus.APPLIED, PlanStatus.PARTIAL, PlanStatus.UNKNOWN}:
+        if aggregate not in {
+            PlanStatus.APPLIED,
+            PlanStatus.ALREADY_APPLIED,
+            PlanStatus.PARTIAL,
+            PlanStatus.UNKNOWN,
+        }:
             return
         from hugegraph_mcp.events import ResourceEvent
         from hugegraph_mcp.resource_uri import build_graph_resource_uri
@@ -1174,7 +1222,7 @@ class PostgresPlanStore:
         try:
             row = await conn.fetchone(
                 """
-                SELECT status, payload_json,
+                SELECT status, graphspace, graph, payload_json,
                        (lease_expires_at IS NOT NULL AND lease_expires_at > NOW()) AS lease_active
                 FROM write_plans
                 WHERE plan_id = %s AND owner_issuer = %s AND owner_tenant = %s AND owner_subject = %s
@@ -1200,6 +1248,7 @@ class PostgresPlanStore:
                     (PlanStatus.UNKNOWN.value, plan_id, PlanStatus.EXECUTING.value),
                 )
                 effective_status = PlanStatus.UNKNOWN.value
+                await self._emit_plan_outbox_events(conn, row, PlanStatus.UNKNOWN)
             elif status in {PlanStatus.UNKNOWN, PlanStatus.LEGACY_UNKNOWN, PlanStatus.PARTIAL}:
                 await conn.execute(
                     """
@@ -1493,3 +1542,9 @@ class PostgresSyncPlanStore:
 
     def record_reconciliation_receipt(self, receipt: ApplyReceipt) -> None:
         self._run(lambda s: s.record_reconciliation_receipt(receipt, self._actor))
+
+    def publish_outbox_events(
+        self,
+        events: tuple[ResourceEvent, ...] | list[ResourceEvent],
+    ) -> list[int]:
+        return self._run(lambda s: s.publish_outbox_events(events))

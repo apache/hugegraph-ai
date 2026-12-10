@@ -19,7 +19,9 @@ server.py 只负责参数校验和 mode 分发，具体业务逻辑委托给 too
 
 import asyncio
 import contextvars
+import logging
 import os
+import sys
 import threading
 import time
 from importlib.metadata import version as distribution_version
@@ -51,7 +53,7 @@ from hugegraph_mcp.config import (
 from hugegraph_mcp.confirmation_policy import requires_interactive_confirmation
 from hugegraph_mcp.elicitation import confirm_plan_via_elicitation
 from hugegraph_mcp.envelope import ErrorType, envelope_err
-from hugegraph_mcp.events import ResourceEvent
+from hugegraph_mcp.events import OutboxSource, ResourceEvent
 from hugegraph_mcp.graph_routes import GraphRouteError, GraphRouteRegistry
 from hugegraph_mcp.gremlin_tools import execute_gremlin_read, execute_gremlin_write
 from hugegraph_mcp.guard import Capability
@@ -95,6 +97,7 @@ from hugegraph_mcp.write_executor import (
 
 _INITIAL_CONFIG = MCPConfig.from_env()
 READONLY = _INITIAL_CONFIG.is_readonly()
+logger = logging.getLogger(__name__)
 ACTIVE_TOOLSET = resolve_toolset(os.getenv("HUGEGRAPH_MCP_TOOLSET"))
 ACTIVE_CORE_PROFILE = resolve_core_profile(os.getenv("HUGEGRAPH_MCP_CORE_PROFILE"))
 MCP_TOOL_CONTRACT_VERSION = tool_contract_version(ACTIVE_TOOLSET, ACTIVE_CORE_PROFILE)
@@ -706,8 +709,8 @@ def confirm_write_tool(plan_id: str) -> dict:
     status = str(data.get("status") or error_details.get("status") or "")
     if result.get("ok") is True or status in {"PARTIAL", "UNKNOWN"}:
         event_kind = "invalidated" if status in {"PARTIAL", "UNKNOWN"} else "updated"
-        _invalidate_and_publish_resource("schema", event_kind=event_kind)
-        _invalidate_and_publish_resource("summary", event_kind=event_kind)
+        _invalidate_and_publish_resource("schema", event_kind=event_kind, already_persisted_in_outbox=True)
+        _invalidate_and_publish_resource("summary", event_kind=event_kind, already_persisted_in_outbox=True)
     return result
 
 
@@ -723,8 +726,8 @@ def reconcile_write_tool(plan_id: str) -> dict:
     status = str(data.get("status") or "")
     if result.get("ok") is True and status in {"APPLIED", "ALREADY_APPLIED", "PARTIAL", "UNKNOWN"}:
         event_kind = "invalidated" if status in {"PARTIAL", "UNKNOWN"} else "updated"
-        _invalidate_and_publish_resource("schema", event_kind=event_kind)
-        _invalidate_and_publish_resource("summary", event_kind=event_kind)
+        _invalidate_and_publish_resource("schema", event_kind=event_kind, already_persisted_in_outbox=True)
+        _invalidate_and_publish_resource("summary", event_kind=event_kind, already_persisted_in_outbox=True)
     return result
 
 
@@ -1290,34 +1293,142 @@ def _next_resource_version() -> int:
         return candidate
 
 
-def _invalidate_and_publish_resource(kind: str, *, event_kind: str = "updated") -> None:
-    """Invalidate cached graph resources and publish an out-of-band update event if runtime is active."""
+def _dispatch_outbox_invalidation(rt: Any, event: ResourceEvent | None) -> None:
+    """Persist a non-plan event into the shared outbox (if provided) and wake the local relay."""
+
+    async def _persist_and_nudge() -> None:
+        if event is not None:
+            publish_fn = getattr(rt.plan_store, "publish_outbox_events", None)
+            if callable(publish_fn):
+                try:
+                    await publish_fn([event])
+                except Exception:
+                    logger.warning(
+                        "Failed to publish resource event %s to shared outbox",
+                        event.uri,
+                        exc_info=True,
+                    )
+                    return
+            else:
+                logger.warning(
+                    "OutboxSource %s does not support publish_outbox_events; skipping outbox publish for %s",
+                    type(rt.plan_store).__name__,
+                    event.uri,
+                )
+        if rt.outbox_relay is not None:
+            rt.outbox_relay.trigger_poll()
+
+    if event is None:
+        if rt.outbox_relay is not None:
+            rt.outbox_relay.trigger_poll()
+        return
+
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+
+    if running_loop is not None:
+        if rt._loop is not None and rt._loop is not running_loop and not rt._loop.is_closed() and rt._loop.is_running():
+            asyncio.run_coroutine_threadsafe(_persist_and_nudge(), rt._loop)
+        else:
+            task = running_loop.create_task(_persist_and_nudge())
+            _BACKGROUND_TASKS.add(task)
+            task.add_done_callback(_BACKGROUND_TASKS.discard)
+        return
+
+    if rt._loop is not None and not rt._loop.is_closed() and rt._loop.is_running():
+        fut = asyncio.run_coroutine_threadsafe(_persist_and_nudge(), rt._loop)
+        try:
+            fut.result(timeout=5.0)
+        except Exception:
+            logger.warning(
+                "Timed out or failed persisting outbox event %s on runtime loop",
+                event.uri,
+                exc_info=True,
+            )
+        return
+
+    async def _persist_ephemeral() -> None:
+        from hugegraph_mcp.stores.postgres import PostgresPlanStore
+
+        if isinstance(rt.plan_store, PostgresPlanStore) and rt.plan_store._pool is None:
+            temp_store = PostgresPlanStore(rt.plan_store._dsn, deployment_id=rt.plan_store._deployment_id)
+            try:
+                await temp_store.prepare()
+                await temp_store.publish_outbox_events([event])
+            finally:
+                await temp_store.close()
+            return
+        publish_fn = getattr(rt.plan_store, "publish_outbox_events", None)
+        if callable(publish_fn):
+            await publish_fn([event])
+
+    try:
+        if sys.platform == "win32":
+            asyncio.run(_persist_ephemeral(), loop_factory=asyncio.SelectorEventLoop)
+        else:
+            asyncio.run(_persist_ephemeral())
+    except Exception:
+        logger.warning("Failed to publish outbox event %s in synchronous fallback", event.uri, exc_info=True)
+    if rt.outbox_relay is not None:
+        rt.outbox_relay.trigger_poll()
+
+
+def _invalidate_and_publish_resource(
+    kind: str,
+    *,
+    event_kind: str = "updated",
+    already_persisted_in_outbox: bool = False,
+) -> None:
+    """Invalidate cached graph resources and publish a change event if runtime is active.
+
+    When the active runtime uses an OutboxSource (e.g., PostgreSQL), all events flow
+    through the shared event_outbox so every instance uses the single monotonic
+    event_outbox.seq version space and never poisons SubscriptionManager.seen_versions
+    with epoch-millisecond timestamps.
+    """
     rt = get_current_runtime()
     if rt is None:
         return
     cfg = rt.config
     graphspace = cfg.graphspace or "DEFAULT"
     rt.resource_cache.invalidate_graph(cfg.deployment_id, graphspace, cfg.graph)
-    if kind in {"schema", "summary", "embeddings_vid"}:
-        uri = build_graph_resource_uri(cfg.deployment_id, graphspace, cfg.graph, kind)  # type: ignore[arg-type]
-        event = ResourceEvent.create(
-            deployment=cfg.deployment_id,
-            graphspace=graphspace,
-            graph=cfg.graph,
-            uri=uri,
-            kind=event_kind,  # type: ignore[arg-type]
-            resource_version=_next_resource_version(),
-        )
-        import asyncio
+    if kind not in {"schema", "summary", "embeddings_vid"}:
+        return
 
-        try:
-            loop = asyncio.get_running_loop()
-            task = loop.create_task(rt.event_bus.publish(event))
-            _BACKGROUND_TASKS.add(task)
-            task.add_done_callback(_BACKGROUND_TASKS.discard)
-        except RuntimeError:
-            if rt._loop is not None and not rt._loop.is_closed():
-                asyncio.run_coroutine_threadsafe(rt.event_bus.publish(event), rt._loop)
+    uri = build_graph_resource_uri(cfg.deployment_id, graphspace, cfg.graph, kind)  # type: ignore[arg-type]
+
+    if isinstance(rt.plan_store, OutboxSource):
+        event: ResourceEvent | None = None
+        if not already_persisted_in_outbox:
+            event = ResourceEvent.create(
+                deployment=cfg.deployment_id,
+                graphspace=graphspace,
+                graph=cfg.graph,
+                uri=uri,
+                kind=event_kind,  # type: ignore[arg-type]
+                resource_version=_next_resource_version(),
+            )
+        _dispatch_outbox_invalidation(rt, event)
+        return
+
+    event = ResourceEvent.create(
+        deployment=cfg.deployment_id,
+        graphspace=graphspace,
+        graph=cfg.graph,
+        uri=uri,
+        kind=event_kind,  # type: ignore[arg-type]
+        resource_version=_next_resource_version(),
+    )
+    try:
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(rt.event_bus.publish(event))
+        _BACKGROUND_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_TASKS.discard)
+    except RuntimeError:
+        if rt._loop is not None and not rt._loop.is_closed() and rt._loop.is_running():
+            asyncio.run_coroutine_threadsafe(rt.event_bus.publish(event), rt._loop)
 
 
 @_register_tool
@@ -1345,7 +1456,7 @@ def refresh_vid_embeddings_tool(confirm: bool = False) -> dict:
         confirm=confirm,
     )
     if result.get("ok") is True and confirm:
-        _invalidate_and_publish_resource("embeddings_vid")
+        _invalidate_and_publish_resource("embeddings_vid", already_persisted_in_outbox=False)
     return result
 
 

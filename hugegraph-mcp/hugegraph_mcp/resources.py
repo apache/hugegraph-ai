@@ -397,6 +397,7 @@ def register_resources(mcp_app: Any) -> None:
             effective_actor = get_current_actor()
             cfg = _authorize_resource_actor(cfg, effective_actor, write=False)
             parsed_uri = parse_resource_uri(uri_str)
+            canonical_uri = parsed_uri.to_uri()
             if isinstance(parsed_uri, GraphResourceURI):
                 _resolve_target_guard(parsed_uri.deployment, parsed_uri.graphspace, parsed_uri.graph, cfg)
             elif isinstance(parsed_uri, PlanResourceURI):
@@ -414,7 +415,7 @@ def register_resources(mcp_app: Any) -> None:
                     raise ValueError(f"Resource {uri_str} not found")
             if rt is not None:
                 session = ctx.session
-                rt.subscription_manager.subscribe_session(_session_key(session), uri_str, session)
+                rt.subscription_manager.subscribe_session(_session_key(session), canonical_uri, session)
             return mcp_types.EmptyResult()
 
         async def _handle_unsubscribe(
@@ -426,7 +427,12 @@ def register_resources(mcp_app: Any) -> None:
             _authorize_resource_actor(cfg, get_current_actor(), write=False)
             if rt is not None:
                 session = ctx.session
-                rt.subscription_manager.unsubscribe(_session_key(session), str(params.uri))
+                raw_uri = str(params.uri)
+                try:
+                    canonical_uri = parse_resource_uri(raw_uri).to_uri()
+                except InvalidResourceURIError:
+                    canonical_uri = raw_uri
+                rt.subscription_manager.unsubscribe(_session_key(session), canonical_uri)
             return mcp_types.EmptyResult()
 
         low_level.add_request_handler(

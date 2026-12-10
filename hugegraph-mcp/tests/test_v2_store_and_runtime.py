@@ -289,7 +289,12 @@ class _FakePostgresConn:
                 row["summary_json"]["uncertain_reason"] = reason
                 row["version"] += 1
                 row["lease_holder"] = None
-                return {"version": row["version"]}
+                return {
+                    "version": row["version"],
+                    "graphspace": row["graphspace"],
+                    "graph": row["graph"],
+                    "payload_json": row["payload_json"],
+                }
             return None
         if q.startswith("UPDATE write_plans SET status = %s"):
             status, summary_json, plan_id, issuer, tenant, subject, holder, expected_version, fence = params
@@ -370,13 +375,15 @@ def test_postgres_plan_store_outbox_and_uncertain():
         with pytest.raises(LeaseConflictError):
             await store.mark_uncertain("wp_pg_1", actor, expected_version=finished.version, reason="too_late")
 
-        # Executing plan can be transitioned to UNKNOWN on lease loss
+        # Executing plan can be transitioned to UNKNOWN on lease loss and emits invalidated outbox events
         await store.create(plan_2, actor)
         lease_2 = await store.claim("wp_pg_2", actor, "pod-2", ttl_s=30)
         uncertain = await store.mark_uncertain(
             "wp_pg_2", actor, expected_version=lease_2.plan_version, reason="lease_expired"
         )
         assert uncertain.status == PlanStatus.UNKNOWN
+        assert len(pool.state["outbox"]) == 3
+        assert [row["kind"] for row in pool.state["outbox"][1:]] == ["invalidated", "invalidated"]
 
     asyncio.run(scenario())
 

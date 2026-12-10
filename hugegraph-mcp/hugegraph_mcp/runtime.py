@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -25,7 +26,7 @@ from typing import Any
 
 from hugegraph_mcp.artifacts import get_default_artifact_store
 from hugegraph_mcp.config import MCPConfig
-from hugegraph_mcp.events import EventBus, InMemoryEventBus, OutboxEventRelay, OutboxSource
+from hugegraph_mcp.events import EventBus, InMemoryEventBus, OutboxEventRelay, OutboxSource, ResourceEvent
 from hugegraph_mcp.notifications import SubscriptionManager
 from hugegraph_mcp.plan_store import PlanStoreUnavailableError, SQLitePlanStore
 from hugegraph_mcp.stores.base import (
@@ -35,6 +36,8 @@ from hugegraph_mcp.stores.base import (
     default_stdio_actor,
 )
 from hugegraph_mcp.stores.postgres import PostgresPlanStore
+
+logger = logging.getLogger(__name__)
 
 _CURRENT_RUNTIME: contextvars.ContextVar[RuntimeContainer | None] = contextvars.ContextVar(
     "hugegraph_mcp_runtime",
@@ -154,6 +157,13 @@ class RuntimeContainer:
         except Exception as exc:
             checks["event_bus"] = f"error: {exc!s}"
             return False, checks
+        if self.outbox_relay is not None:
+            try:
+                await self.outbox_relay.check_ready()
+                checks["outbox_relay"] = "ok"
+            except Exception as exc:
+                checks["outbox_relay"] = f"error: {exc!s}"
+                return False, checks
         return True, checks
 
 
@@ -237,13 +247,29 @@ def create_runtime_lifespan(
                 latest_seq_fn = getattr(runtime.plan_store, "latest_outbox_seq", None)
                 if callable(latest_seq_fn):
                     initial_seq = int(await latest_seq_fn())
+
+                def _invalidate_cache_for_events(events: list[ResourceEvent]) -> None:
+                    for ev in events:
+                        runtime.resource_cache.invalidate_graph(
+                            ev.deployment,
+                            ev.graphspace,
+                            ev.graph,
+                        )
+
+                def _clear_cache_on_gap(_last_seq: int, _min_seq: int) -> None:
+                    runtime.resource_cache.clear()
+
                 runtime.outbox_relay = OutboxEventRelay(
                     runtime.plan_store,
                     runtime.event_bus,
                     initial_seq=initial_seq,
+                    on_events=_invalidate_cache_for_events,
+                    on_gap=_clear_cache_on_gap,
                 )
-                with contextlib.suppress(Exception):
+                try:
                     await runtime.outbox_relay.prune_once()
+                except Exception as exc:
+                    logger.warning("Startup outbox prune failed: %s", exc, exc_info=True)
                 runtime.outbox_relay.start()
             runtime.ready = True
             artifact_sweep_task = asyncio.create_task(_sweep_expired_artifacts(runtime, artifact_sweep_interval_s))

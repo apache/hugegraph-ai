@@ -22,7 +22,8 @@ from hugegraph_llm.flows.common import BaseFlow
 from hugegraph_llm.models.embeddings.init_embedding import Embeddings
 from hugegraph_llm.nodes.hugegraph_node.fetch_graph_data import FetchGraphDataNode
 from hugegraph_llm.state.ai_state import WkFlowInput, WkFlowState
-from hugegraph_llm.utils.graph_index_naming import graph_vids_index_names
+from hugegraph_llm.utils.graph_index_migration import copy_legacy_faiss_index
+from hugegraph_llm.utils.graph_index_naming import graph_index_provenance, graph_vids_index_names
 
 
 # pylint: disable=arguments-differ,keyword-arg-before-vararg
@@ -54,11 +55,23 @@ class GetGraphIndexInfoFlow(BaseFlow):
         try:
             vector_index_class = get_vector_index_class(index_settings.cur_vector_index)
             embedding = Embeddings().get_embedding()
-            index_name = graph_vids_index_names(
+            index_names = graph_vids_index_names(
                 huge_settings.graph_name,
                 huge_settings.graph_space,
                 huge_settings.graph_url,
-            )[0]
+            )
+            copy_legacy_faiss_index(
+                vector_index_class,
+                index_names[0],
+                index_names[-1],
+                graph_index_provenance(
+                    huge_settings.graph_name,
+                    huge_settings.graph_space,
+                    huge_settings.graph_url,
+                ),
+                allow_unverified=huge_settings.graph_index_allow_legacy_adoption,
+            )
+            index_name = index_names[0]
             vector_index = vector_index_class.from_name(embedding.get_embedding_dim(), index_name, "graph_vids")
             graph_summary_info["vid_index"] = vector_index.get_vector_index_info()
         except Exception:  # pylint: disable=broad-except

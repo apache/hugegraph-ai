@@ -71,6 +71,20 @@ class ConfirmationStore:
         nonce_digest = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
         try:
             with closing(sqlite3.connect(self.database_path, timeout=30)) as connection, connection:
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(consumed_confirmations)")}
+                if not columns:
+                    return False
+                if "owner_principal" in columns:
+                    row = connection.execute(
+                        """
+                        SELECT owner_principal FROM consumed_confirmations
+                        WHERE nonce_digest = ? LIMIT 1
+                        """,
+                        (nonce_digest,),
+                    ).fetchone()
+                    if row is None:
+                        return False
+                    return self._owner_matches(str(row[0] or ""))
                 row = connection.execute(
                     """
                     SELECT 1 FROM consumed_confirmations
@@ -78,9 +92,11 @@ class ConfirmationStore:
                     """,
                     (nonce_digest,),
                 ).fetchone()
+                if row is None:
+                    return False
+                return self._owner_matches("")
         except (OSError, sqlite3.Error, json.JSONDecodeError) as exc:
             raise ConfirmationStoreUnavailableError from exc
-        return row is not None
 
     def operation_for_nonce(self, nonce: str | None) -> dict[str, Any] | None:
         """Return durable execution state for a consumed nonce."""
@@ -114,6 +130,12 @@ class ConfirmationStore:
             with closing(sqlite3.connect(self.database_path, timeout=30)) as connection, connection:
                 connection.execute("PRAGMA synchronous = FULL")
                 self._ensure_schema(connection)
+                existing = connection.execute(
+                    "SELECT owner_principal FROM write_operations WHERE plan_hash = ? LIMIT 1",
+                    (plan_hash,),
+                ).fetchone()
+                if existing is None or not self._owner_matches(str(existing[0] or "")):
+                    raise ConfirmationNotIssuedError
                 updated = connection.execute(
                     """
                     UPDATE write_operations
@@ -288,10 +310,12 @@ class ConfirmationStore:
             with closing(sqlite3.connect(self.database_path, timeout=30)) as connection, connection:
                 self._ensure_schema(connection)
                 row = connection.execute(
-                    "SELECT plan_id FROM write_operations WHERE plan_hash = ? LIMIT 1",
+                    "SELECT plan_id, owner_principal FROM write_operations WHERE plan_hash = ? LIMIT 1",
                     (plan_hash,),
                 ).fetchone()
-                return str(row[0]) if row and row[0] else None
+                if row is None or not self._owner_matches(str(row[1] or "")):
+                    return None
+                return str(row[0]) if row[0] else None
         except (OSError, sqlite3.Error) as exc:
             raise ConfirmationStoreUnavailableError from exc
 
@@ -351,20 +375,21 @@ class ConfirmationStore:
                         raise ConfirmationPlanMismatchError
                     if consumed_at > issued_expires_at or issued_expires_at > issued_at + DEFAULT_PLAN_TTL_SECONDS:
                         raise ConfirmationPlanExpiredError
+                    owner_principal = str(stored_owner or "") or self._current_owner()[0]
                     connection.execute(
                         """
                         INSERT INTO consumed_confirmations (
-                            nonce_digest, plan_hash, expires_at, consumed_at
-                        ) VALUES (?, ?, ?, ?)
+                            nonce_digest, plan_hash, expires_at, consumed_at, owner_principal
+                        ) VALUES (?, ?, ?, ?, ?)
                         """,
-                        (nonce_digest, plan_hash, int(expires_at), consumed_at),
+                        (nonce_digest, plan_hash, int(expires_at), consumed_at, owner_principal),
                     )
                     connection.execute(
                         """
                         INSERT INTO write_operations (
                             plan_hash, nonce_digest, plan_payload_json,
-                            status, receipt_json, updated_at, plan_id
-                        ) VALUES (?, ?, ?, ?, NULL, ?, ?)
+                            status, receipt_json, updated_at, plan_id, owner_principal
+                        ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?)
                         """,
                         (
                             plan_hash,
@@ -373,6 +398,7 @@ class ConfirmationStore:
                             PlanStatus.EXECUTING.value,
                             consumed_at,
                             bound_plan_id,
+                            owner_principal,
                         ),
                     )
                     connection.execute(
@@ -417,6 +443,9 @@ class ConfirmationStore:
             )
             """
         )
+        consumed_columns = {row[1] for row in connection.execute("PRAGMA table_info(consumed_confirmations)")}
+        if "owner_principal" not in consumed_columns:
+            connection.execute("ALTER TABLE consumed_confirmations ADD COLUMN owner_principal TEXT NOT NULL DEFAULT ''")
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS issued_confirmations (
@@ -451,22 +480,31 @@ class ConfirmationStore:
         op_columns = {row[1] for row in connection.execute("PRAGMA table_info(write_operations)")}
         if "plan_id" not in op_columns:
             connection.execute("ALTER TABLE write_operations ADD COLUMN plan_id TEXT")
+        if "owner_principal" not in op_columns:
+            connection.execute("ALTER TABLE write_operations ADD COLUMN owner_principal TEXT NOT NULL DEFAULT ''")
         connection.commit()
 
     def _operation_row(self, field: str, value: str) -> dict[str, Any] | None:
         if field not in {"nonce_digest", "plan_hash"}:
             raise ValueError("Unsupported operation lookup field")
-        query = (
-            "SELECT plan_hash, status, plan_payload_json, receipt_json, updated_at "
-            f"FROM write_operations WHERE {field} = ?"
-        )
         try:
             with closing(sqlite3.connect(self.database_path, timeout=30)) as connection, connection:
-                self._ensure_schema(connection)
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(write_operations)")}
+                if not columns:
+                    return None
+                has_owner = "owner_principal" in columns
+                owner_select = ", owner_principal" if has_owner else ""
+                query = (
+                    f"SELECT plan_hash, status, plan_payload_json, receipt_json, updated_at{owner_select} "
+                    f"FROM write_operations WHERE {field} = ?"
+                )
                 row = connection.execute(query, (value,)).fetchone()
             if row is None:
                 return None
-            plan_hash, status, payload_json, receipt_json, updated_at = row
+            stored_owner = str(row[5] or "") if has_owner else ""
+            if not self._owner_matches(stored_owner):
+                return None
+            plan_hash, status, payload_json, receipt_json, updated_at = row[:5]
             return {
                 "plan_hash": plan_hash,
                 "status": status,

@@ -172,12 +172,23 @@ class SyncToAsyncPlanStoreAdapter:
         self._versions: dict[str, int] = {}
         self._fences: dict[str, int] = {}
 
-    async def create(self, plan: WritePlan, actor: Actor) -> PlanView:
+    async def create(
+        self,
+        plan: WritePlan,
+        actor: Actor,
+        *,
+        legacy_nonce_digest: str | None = None,
+        legacy_plan_hash: str | None = None,
+        legacy_expires_at: int | None = None,
+    ) -> PlanView:
         async with self._lock:
             await asyncio.to_thread(
                 self._sync_store.save_plan,
                 plan,
                 owner_principal=actor.principal_key,
+                legacy_nonce_digest=legacy_nonce_digest,
+                legacy_plan_hash=legacy_plan_hash,
+                legacy_expires_at=legacy_expires_at,
             )
             self._versions[plan.plan_id] = 1
             return await self._read_unlocked(plan.plan_id, actor)

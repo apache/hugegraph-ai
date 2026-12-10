@@ -801,7 +801,7 @@ def test_cancel_write_plan_revokes_legacy_confirmation_token(monkeypatch, tmp_pa
         expires_at=expires_at,
     )
     assert legacy_apply["ok"] is False
-    assert legacy_apply["error"]["type"] == "PLAN_HASH_MISMATCH"
+    assert legacy_apply["error"]["type"] == "PLAN_EXPIRED"
 
 
 def test_read_summary_resource_marks_unavailable_server_degraded(monkeypatch, tmp_path: Path) -> None:

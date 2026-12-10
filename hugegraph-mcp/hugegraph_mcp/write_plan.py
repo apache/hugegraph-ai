@@ -245,6 +245,7 @@ class ApplyReceipt:
             "attempt": self.attempt,
             "reconciliation_required": self.reconciliation_required,
             "committed_at": self.committed_at,
+            **({"reason": self.reason} if self.reason is not None else {}),
             **({"attempt_token": self.attempt_token} if self.attempt_token is not None else {}),
         }
 

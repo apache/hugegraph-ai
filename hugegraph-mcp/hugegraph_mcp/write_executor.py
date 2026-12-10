@@ -71,7 +71,7 @@ class WriteExecutor:
         self.registry = registry
         self.lease_seconds = lease_seconds
 
-    def confirm(self, plan_id: str) -> dict:
+    def confirm(self, plan_id: str, *, reject_if_already_claimed: bool = False) -> dict:
         violation = guard(Capability.DATA_WRITE)
         if violation is not None:
             return violation
@@ -84,12 +84,13 @@ class WriteExecutor:
                 retryable=False,
             )
         if int(time.time()) > plan.expires_at and plan.status is PlanStatus.ISSUED:
-            self.store.transition_plan(
-                plan_id,
-                expected=PlanStatus.ISSUED,
-                target=PlanStatus.EXPIRED,
-            )
-            return self._confirmation_result(plan_id)
+            with contextlib.suppress(PlanTransitionError):
+                self.store.transition_plan(
+                    plan_id,
+                    expected=PlanStatus.ISSUED,
+                    target=PlanStatus.EXPIRED,
+                )
+            return self._confirmation_result(plan_id, reject_already_applied=reject_if_already_claimed)
 
         try:
             active_target = resolve_target_from_config()
@@ -125,14 +126,9 @@ class WriteExecutor:
                 lease_seconds=self.lease_seconds,
             )
         except PlanTransitionError:
-            return self._confirmation_result(plan_id)
+            return self._confirmation_result(plan_id, reject_already_applied=reject_if_already_claimed)
         if not claimed:
-            return self._confirmation_result(plan_id)
-
-        from hugegraph_mcp.confirmation_store import ConfirmationStore, ConfirmationStoreUnavailableError
-
-        with contextlib.suppress(ConfirmationStoreUnavailableError):
-            ConfirmationStore.from_config().revoke_by_plan_id(plan_id)
+            return self._confirmation_result(plan_id, reject_already_applied=reject_if_already_claimed)
 
         return self._execute_claimed(
             claimed_plan,
@@ -248,14 +244,38 @@ class WriteExecutor:
                 break
         return self._confirmation_result(plan_id)
 
-    def _confirmation_result(self, plan_id: str) -> dict:
+    def _confirmation_result(self, plan_id: str, *, reject_already_applied: bool = False) -> dict:
         status_result = self.status(plan_id)
         if not status_result.get("ok"):
             return status_result
         data = status_result["data"]
         status = PlanStatus(data["status"])
         if status in {PlanStatus.APPLIED, PlanStatus.ALREADY_APPLIED}:
+            if reject_already_applied:
+                return envelope_err(
+                    ErrorType.PLAN_ALREADY_USED,
+                    "This confirmation plan has already been used.",
+                    suggestion="Inspect the current target state, then run dry_run again.",
+                    retryable=False,
+                    details=data,
+                )
             return status_result
+        if reject_already_applied and status is PlanStatus.EXECUTING:
+            return envelope_err(
+                ErrorType.WRITE_CONFLICT,
+                "The write plan is currently executing under an active lease.",
+                retryable=False,
+                details=data,
+            )
+        if reject_already_applied and status is PlanStatus.PARTIAL:
+            return envelope_err(
+                ErrorType.WRITE_OUTCOME_UNKNOWN,
+                "The prior write attempt reached a partial state; reconcile before retrying.",
+                suggestion=f"Call reconcile_write_tool(plan_id={plan_id!r}) before retrying.",
+                retryable=False,
+                details={**data, "reconciliation_required": True},
+                next_actions=[f"Call reconcile_write_tool(plan_id={plan_id!r})."],
+            )
         error_type = {
             PlanStatus.PARTIAL: ErrorType.PARTIAL_APPLY,
             PlanStatus.CONFLICT: ErrorType.WRITE_CONFLICT,
@@ -279,6 +299,10 @@ class WriteExecutor:
             )
         public = dict(record)
         public.pop("payload", None)
+        public.pop("owner_principal", None)
+        public.pop("legacy_nonce_digest", None)
+        public.pop("legacy_plan_hash", None)
+        public.pop("legacy_expires_at", None)
         public["operations"] = [
             {
                 key: (
@@ -324,7 +348,7 @@ register_graph_write_adapters(DEFAULT_WRITE_EXECUTOR_REGISTRY)
 register_schema_write_adapters(DEFAULT_WRITE_EXECUTOR_REGISTRY)
 
 
-def confirm_write(plan_id: str) -> dict:
+def confirm_write(plan_id: str, *, reject_if_already_claimed: bool = False) -> dict:
     from hugegraph_mcp.config import get_effective_config
 
     cfg = get_effective_config()
@@ -344,7 +368,7 @@ def confirm_write(plan_id: str) -> dict:
         store=store,
         registry=DEFAULT_WRITE_EXECUTOR_REGISTRY,
         lease_seconds=ceil(cfg.write_timeout_seconds) + LEASE_SAFETY_MARGIN_SECONDS,
-    ).confirm(plan_id)
+    ).confirm(plan_id, reject_if_already_claimed=reject_if_already_claimed)
 
 
 def get_write_status(plan_id: str) -> dict:
@@ -434,19 +458,18 @@ def cancel_write_plan(plan_id: str) -> dict:
             details={"plan_id": cleaned_id, "status": current_status},
         )
     try:
-        store.transition_plan(
-            cleaned_id,
-            expected=PlanStatus.ISSUED,
-            target=PlanStatus.EXPIRED,
-        )
+        if hasattr(store, "expire_plan"):
+            store.expire_plan(cleaned_id)
+        else:
+            store.transition_plan(
+                cleaned_id,
+                expected=PlanStatus.ISSUED,
+                target=PlanStatus.EXPIRED,
+            )
     except PlanTransitionError as exc:
         return envelope_err(
             ErrorType.WRITE_CONFLICT,
             f"Write plan {cleaned_id!r} could not be cancelled: {exc}",
             details={"plan_id": cleaned_id},
         )
-    from hugegraph_mcp.confirmation_store import ConfirmationStore, ConfirmationStoreUnavailableError
-
-    with contextlib.suppress(ConfirmationStoreUnavailableError):
-        ConfirmationStore.from_config().revoke_by_plan_id(cleaned_id)
     return envelope_ok({"plan_id": cleaned_id, "status": PlanStatus.EXPIRED.value, "cancelled": True})

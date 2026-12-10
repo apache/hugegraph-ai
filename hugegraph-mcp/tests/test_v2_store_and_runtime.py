@@ -164,6 +164,9 @@ class _FakePostgresConn:
                 status,
                 expires_at,
                 summary_json,
+                legacy_nonce_digest,
+                legacy_plan_hash,
+                legacy_expires_at,
             ) = params
             self.state["plans"][plan_id] = {
                 "plan_id": plan_id,
@@ -182,6 +185,9 @@ class _FakePostgresConn:
                 "lease_expires_at": None,
                 "expires_at": float(expires_at),
                 "summary_json": json.loads(summary_json),
+                "legacy_nonce_digest": legacy_nonce_digest,
+                "legacy_plan_hash": legacy_plan_hash,
+                "legacy_expires_at": legacy_expires_at,
             }
         elif q.startswith("INSERT INTO plan_operations"):
             plan_id, operation_id, ordinal, kind, target_json, status = params

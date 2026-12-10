@@ -14,6 +14,7 @@
 """Small helpers for dry-run -> plan_hash -> confirm write workflows."""
 
 import contextlib
+import hashlib
 import time
 from typing import Any
 
@@ -29,6 +30,371 @@ from hugegraph_mcp.confirmation_store import (
 from hugegraph_mcp.envelope import ErrorType, envelope_err, envelope_ok
 from hugegraph_mcp.plan_hash import PlanContext, verify_plan_hash
 from hugegraph_mcp.write_plan import ApplyStatus, PlanStatus
+
+
+def nonce_digest(nonce: str) -> str:
+    """Return the canonical SHA-256 hex digest of a confirmation nonce."""
+    return hashlib.sha256(nonce.encode("utf-8")).hexdigest()
+
+
+def resolve_legacy_plan_for_confirm(
+    *,
+    plan_hash: str | None,
+    nonce: str | None,
+    expires_at: float | None,
+    expected_tool_names: frozenset[str] | set[str] | None = None,
+    mismatch_message: str = "No server-issued dry-run plan matches this confirmation.",
+    expired_message: str = "The server-issued plan has expired.",
+    suggestion: str = "Run dry_run again and use the returned confirmation plan.",
+    source: str | None = None,
+) -> tuple[dict[str, Any] | None, Any | None, dict[str, Any] | None]:
+    """Resolve and pre-validate a compat legacy locator against the authoritative PlanStore.
+
+    Returns ``(plan_record, store, error_envelope)``. When ``error_envelope`` is
+    None, ``plan_record`` is an ``ISSUED`` canonical plan ready for payload/hash
+    verification and delegation to ``WriteExecutor.confirm(plan_id)``.
+    """
+    if not nonce or not plan_hash:
+        return (
+            None,
+            None,
+            plan_hash_error(
+                error_type=ErrorType.PLAN_HASH_MISMATCH,
+                details={"reason": "Plan confirmation fields are incomplete."},
+                mismatch_message=mismatch_message,
+                expired_message=expired_message,
+                suggestion=suggestion,
+                source=source,
+            ),
+        )
+    if expires_at is None:
+        return (
+            None,
+            None,
+            plan_hash_error(
+                error_type=ErrorType.PLAN_EXPIRED,
+                details={"reason": "Plan expiry is missing."},
+                mismatch_message=mismatch_message,
+                expired_message=expired_message,
+                suggestion=suggestion,
+                source=source,
+            ),
+        )
+    try:
+        normalized_expires_at = int(expires_at)
+    except (TypeError, ValueError, OverflowError):
+        return (
+            None,
+            None,
+            plan_hash_error(
+                error_type=ErrorType.PLAN_HASH_MISMATCH,
+                details={"reason": "Plan expiry is invalid."},
+                mismatch_message=mismatch_message,
+                expired_message=expired_message,
+                suggestion=suggestion,
+                source=source,
+            ),
+        )
+
+    from hugegraph_mcp.plan_store import PlanStoreUnavailableError, PlanTransitionError, plan_store_from_config
+
+    cfg = get_effective_config()
+    try:
+        store = plan_store_from_config(cfg)
+        record = store.find_plan_by_legacy_locator(nonce_digest=nonce_digest(nonce))
+    except PlanStoreUnavailableError:
+        return (
+            None,
+            None,
+            envelope_err(
+                ErrorType.SERVER_ERROR,
+                "Canonical plan store is unavailable. The write was blocked before execution.",
+                suggestion="Restore writable persistent plan store, then retry.",
+                retryable=False,
+                source=source,
+                details={"reason": "Canonical plan store is unavailable."},
+            ),
+        )
+    except Exception as exc:
+        return (
+            None,
+            None,
+            envelope_err(
+                ErrorType.SERVER_ERROR,
+                "Canonical plan store could not be queried safely.",
+                suggestion="Restore writable persistent plan store, then retry.",
+                retryable=False,
+                source=source,
+                details={"reason": type(exc).__name__},
+            ),
+        )
+
+    now = int(time.time())
+    if record is None:
+        # Read-only historical fallback ONLY when a pre-v2 confirmations.sqlite3 exists on SQLite.
+        if cfg.plan_store_backend == "sqlite":
+            legacy_store = ConfirmationStore(cfg.state_dir)
+            if legacy_store.database_path.exists():
+                with contextlib.suppress(ConfirmationStoreUnavailableError):
+                    if legacy_store.has_consumed(nonce):
+                        operation = legacy_store.operation_for_nonce(nonce)
+                        if operation and operation.get("status") in {
+                            PlanStatus.EXECUTING.value,
+                            PlanStatus.UNKNOWN.value,
+                        }:
+                            return (
+                                None,
+                                None,
+                                envelope_err(
+                                    ErrorType.WRITE_OUTCOME_UNKNOWN,
+                                    "The prior write attempt has no confirmed outcome; reconcile before retrying.",
+                                    suggestion="Inspect the target state and query the persisted write status.",
+                                    retryable=False,
+                                    source=source,
+                                    details={
+                                        "status": PlanStatus.UNKNOWN.value,
+                                        "plan_hash": operation.get("plan_hash"),
+                                        "reconciliation_required": True,
+                                    },
+                                ),
+                            )
+                        return (
+                            None,
+                            None,
+                            plan_hash_error(
+                                error_type=ErrorType.PLAN_ALREADY_USED,
+                                details={
+                                    "reason": (
+                                        "This confirmation has already been used. "
+                                        "Inspect the target state and run dry_run again."
+                                    )
+                                },
+                                mismatch_message="This confirmation plan has already been used.",
+                                suggestion="Inspect the current target state, then run dry_run again.",
+                                source=source,
+                            ),
+                        )
+        if normalized_expires_at < now:
+            return (
+                None,
+                None,
+                plan_hash_error(
+                    error_type=ErrorType.PLAN_EXPIRED,
+                    details={"reason": "The server-issued plan has expired."},
+                    mismatch_message=mismatch_message,
+                    expired_message=expired_message,
+                    suggestion=suggestion,
+                    source=source,
+                ),
+            )
+        return (
+            None,
+            None,
+            plan_hash_error(
+                error_type=ErrorType.PLAN_HASH_MISMATCH,
+                details={"reason": "No server-issued dry-run plan matches this confirmation."},
+                mismatch_message=mismatch_message,
+                expired_message=expired_message,
+                suggestion=suggestion,
+                source=source,
+            ),
+        )
+
+    plan_id = str(record["plan_id"])
+    status_value = str(record["status"])
+
+    if status_value in {PlanStatus.APPLIED.value, PlanStatus.ALREADY_APPLIED.value}:
+        return (
+            None,
+            None,
+            plan_hash_error(
+                error_type=ErrorType.PLAN_ALREADY_USED,
+                details={
+                    "plan_id": plan_id,
+                    "status": status_value,
+                    "reason": (
+                        "This confirmation has already been used. Inspect the target state and run dry_run again."
+                    ),
+                },
+                mismatch_message="This confirmation plan has already been used.",
+                suggestion="Inspect the current target state, then run dry_run again.",
+                source=source,
+            ),
+        )
+
+    if status_value in {
+        PlanStatus.UNKNOWN.value,
+        PlanStatus.LEGACY_UNKNOWN.value,
+        PlanStatus.PARTIAL.value,
+    }:
+        public_status = PlanStatus.UNKNOWN.value if status_value == PlanStatus.LEGACY_UNKNOWN.value else status_value
+        return (
+            None,
+            None,
+            envelope_err(
+                ErrorType.WRITE_OUTCOME_UNKNOWN,
+                "The prior write attempt has no confirmed outcome; reconcile before retrying.",
+                suggestion=f"Call reconcile_write_tool(plan_id={plan_id!r}) and inspect target state before retrying.",
+                retryable=False,
+                source=source,
+                details={
+                    "plan_id": plan_id,
+                    "status": public_status,
+                    "reconciliation_required": True,
+                },
+                next_actions=[f"Call reconcile_write_tool(plan_id={plan_id!r})."],
+            ),
+        )
+
+    if status_value == PlanStatus.EXPIRED.value:
+        return (
+            None,
+            None,
+            plan_hash_error(
+                error_type=ErrorType.PLAN_EXPIRED,
+                details={
+                    "plan_id": plan_id,
+                    "status": PlanStatus.EXPIRED.value,
+                    "reason": "The server-issued plan has expired or was cancelled.",
+                },
+                mismatch_message=mismatch_message,
+                expired_message=expired_message,
+                suggestion=suggestion,
+                source=source,
+            ),
+        )
+
+    if status_value == PlanStatus.EXECUTING.value:
+        lease_expires_at = record.get("lease_expires_at")
+        if lease_expires_at is None or int(lease_expires_at) <= now:
+            return (
+                None,
+                None,
+                envelope_err(
+                    ErrorType.WRITE_OUTCOME_UNKNOWN,
+                    "The prior write attempt has no confirmed outcome; reconcile before retrying.",
+                    suggestion=(
+                        f"Call reconcile_write_tool(plan_id={plan_id!r}) and inspect target state before retrying."
+                    ),
+                    retryable=False,
+                    source=source,
+                    details={
+                        "plan_id": plan_id,
+                        "status": PlanStatus.UNKNOWN.value,
+                        "reconciliation_required": True,
+                    },
+                    next_actions=[f"Call reconcile_write_tool(plan_id={plan_id!r})."],
+                ),
+            )
+        return (
+            None,
+            None,
+            envelope_err(
+                ErrorType.WRITE_CONFLICT,
+                "The write plan is currently executing under an active lease.",
+                suggestion=f"Wait for execution to complete or inspect get_write_status_tool(plan_id={plan_id!r}).",
+                retryable=False,
+                source=source,
+                details={
+                    "plan_id": plan_id,
+                    "status": PlanStatus.EXECUTING.value,
+                    "reason": "Write plan is currently EXECUTING and cannot be confirmed again.",
+                },
+            ),
+        )
+
+    if status_value != PlanStatus.ISSUED.value:
+        return (
+            None,
+            None,
+            envelope_err(
+                ErrorType.WRITE_CONFLICT,
+                f"Write plan is currently {status_value} and cannot be confirmed.",
+                suggestion=f"Inspect get_write_status_tool(plan_id={plan_id!r}) and run dry_run again.",
+                retryable=False,
+                source=source,
+                details={
+                    "plan_id": plan_id,
+                    "status": status_value,
+                    "reason": f"Write plan is currently {status_value} and cannot be confirmed.",
+                },
+            ),
+        )
+
+    if normalized_expires_at < now:
+        return (
+            None,
+            None,
+            plan_hash_error(
+                error_type=ErrorType.PLAN_EXPIRED,
+                details={"plan_id": plan_id, "reason": "The server-issued plan has expired."},
+                mismatch_message=mismatch_message,
+                expired_message=expired_message,
+                suggestion=suggestion,
+                source=source,
+            ),
+        )
+
+    persisted_expires_at = int(record.get("expires_at") or 0)
+    legacy_expires_at = record.get("legacy_expires_at")
+    if now > persisted_expires_at or (legacy_expires_at is not None and now > int(legacy_expires_at)):
+        with contextlib.suppress(PlanTransitionError, PlanStoreUnavailableError):
+            if hasattr(store, "expire_plan"):
+                store.expire_plan(plan_id)
+            else:
+                store.transition_plan(
+                    plan_id,
+                    expected=PlanStatus.ISSUED,
+                    target=PlanStatus.EXPIRED,
+                )
+        return (
+            None,
+            None,
+            plan_hash_error(
+                error_type=ErrorType.PLAN_EXPIRED,
+                details={
+                    "plan_id": plan_id,
+                    "status": PlanStatus.EXPIRED.value,
+                    "reason": "The server-issued plan has expired.",
+                },
+                mismatch_message=mismatch_message,
+                expired_message=expired_message,
+                suggestion=suggestion,
+                source=source,
+            ),
+        )
+
+    if record.get("legacy_plan_hash") != plan_hash or (
+        legacy_expires_at is not None and int(legacy_expires_at) != normalized_expires_at
+    ):
+        return (
+            None,
+            None,
+            plan_hash_error(
+                error_type=ErrorType.PLAN_HASH_MISMATCH,
+                details={"plan_id": plan_id, "reason": "The confirmation does not match the server-issued plan."},
+                mismatch_message=mismatch_message,
+                expired_message=expired_message,
+                suggestion=suggestion,
+                source=source,
+            ),
+        )
+
+    if expected_tool_names is not None and record.get("tool_name") not in expected_tool_names:
+        return (
+            None,
+            None,
+            plan_hash_error(
+                error_type=ErrorType.PLAN_HASH_MISMATCH,
+                details={"plan_id": plan_id, "reason": "The confirmation belongs to a different write tool."},
+                mismatch_message=mismatch_message,
+                expired_message=expired_message,
+                suggestion=suggestion,
+                source=source,
+            ),
+        )
+
+    return record, store, None
 
 
 def issue_plan(
@@ -203,6 +569,38 @@ def record_write_outcome(
 
 def get_write_status(plan_hash: str) -> dict[str, Any]:
     """Read the durable state of a confirmed write without exposing its payload."""
+    cfg = get_effective_config()
+    try:
+        from hugegraph_mcp.plan_store import PlanStoreUnavailableError, plan_store_from_config
+        from hugegraph_mcp.write_executor import WriteExecutor, WriteExecutorRegistry
+
+        plan_store = plan_store_from_config(cfg)
+        db_path = getattr(plan_store, "database_path", None)
+        record = (
+            plan_store.find_plan_by_legacy_plan_hash(plan_hash=plan_hash)
+            if db_path is None or db_path.exists()
+            else None
+        )
+        if record is not None:
+            return WriteExecutor(
+                store=plan_store,
+                registry=WriteExecutorRegistry(),
+            ).status(str(record["plan_id"]))
+    except (PlanStoreUnavailableError, OSError):
+        if cfg.plan_store_backend != "sqlite":
+            return envelope_err(
+                ErrorType.SERVER_ERROR,
+                "Write status storage is unavailable.",
+                retryable=False,
+            )
+
+    if cfg.plan_store_backend != "sqlite":
+        return envelope_err(
+            ErrorType.NOT_FOUND,
+            "No persisted write operation matches this plan hash.",
+            retryable=False,
+        )
+
     try:
         operation = ConfirmationStore.from_config().operation_for_plan(plan_hash)
     except ConfirmationStoreUnavailableError:
@@ -285,7 +683,6 @@ def verify_and_consume_issued_plan(
 
     confirmation_store = ConfirmationStore.from_config()
     bound_plan_id: str | None = None
-    plan_claimed = False
     try:
         # Pre-validate legacy token (without consuming) before touching canonical PlanStore.
         confirmation_store.issued_payload(
@@ -344,7 +741,6 @@ def verify_and_consume_issued_plan(
                 expected=PlanStatus.ISSUED,
                 target=PlanStatus.EXECUTING,
             )
-            plan_claimed = True
         except PlanTransitionError:
             try:
                 persisted = canonical_store.get_plan(bound_plan_id)
@@ -400,57 +796,41 @@ def verify_and_consume_issued_plan(
             plan_hash=submitted_hash,
             expires_at=int(expires_at or 0),
         )
-    except Exception:
-        if plan_claimed and bound_plan_id:
-            from hugegraph_mcp.plan_store import PlanStoreUnavailableError, PlanTransitionError, plan_store_from_config
-
-            with contextlib.suppress(PlanTransitionError, PlanStoreUnavailableError):
-                plan_store_from_config().transition_plan(
-                    bound_plan_id,
-                    expected=PlanStatus.EXECUTING,
-                    target=PlanStatus.ISSUED,
-                )
-        try:
-            raise
-        except ConfirmationAlreadyUsedError:
-            return (
-                False,
-                ErrorType.PLAN_ALREADY_USED,
-                {
-                    "reason": (
-                        "This confirmation has already been used. Inspect the target state and run dry_run again."
-                    )
-                },
-                None,
-            )
-        except ConfirmationNotIssuedError:
-            return (
-                False,
-                ErrorType.PLAN_HASH_MISMATCH,
-                {"reason": "No server-issued dry-run plan matches this confirmation."},
-                None,
-            )
-        except ConfirmationPlanMismatchError:
-            return (
-                False,
-                ErrorType.PLAN_HASH_MISMATCH,
-                {"reason": "The confirmation does not match the server-issued plan."},
-                None,
-            )
-        except ConfirmationPlanExpiredError:
-            return (
-                False,
-                ErrorType.PLAN_EXPIRED,
-                {"reason": "The server-issued plan has expired."},
-                None,
-            )
-        except ConfirmationStoreUnavailableError:
-            return (
-                False,
-                ErrorType.SERVER_ERROR,
-                {"reason": ("Confirmation state is unavailable. The write was blocked before execution.")},
-                None,
-            )
+    except ConfirmationAlreadyUsedError:
+        return (
+            False,
+            ErrorType.PLAN_ALREADY_USED,
+            {"reason": ("This confirmation has already been used. Inspect the target state and run dry_run again.")},
+            None,
+        )
+    except ConfirmationNotIssuedError:
+        return (
+            False,
+            ErrorType.PLAN_HASH_MISMATCH,
+            {"reason": "No server-issued dry-run plan matches this confirmation."},
+            None,
+        )
+    except ConfirmationPlanMismatchError:
+        return (
+            False,
+            ErrorType.PLAN_HASH_MISMATCH,
+            {"reason": "The confirmation does not match the server-issued plan."},
+            None,
+        )
+    except ConfirmationPlanExpiredError:
+        return (
+            False,
+            ErrorType.PLAN_EXPIRED,
+            {"reason": "The server-issued plan has expired."},
+            None,
+        )
+    except ConfirmationStoreUnavailableError:
+        return (
+            False,
+            ErrorType.SERVER_ERROR,
+            {"reason": ("Confirmation state is unavailable. The write was blocked before execution.")},
+            None,
+        )
     return True, None, None, payload
 
 

@@ -423,7 +423,7 @@ def _call_legacy_write_tool(
         )
 
     is_confirmed_write = bool(kwargs.get("confirm")) and (
-        kwargs.get("mode") in {"apply", "delete"} or not kwargs.get("dry_run", True)
+        kwargs.get("mode") == "apply" or not kwargs.get("dry_run", True)
     )
     rt = get_current_runtime() if is_confirmed_write else None
     if rt is not None:
@@ -449,8 +449,8 @@ def _call_legacy_write_tool(
         status = str(data.get("status") or error_details.get("status") or "")
         if result.get("ok") is True or status in {"PARTIAL", "UNKNOWN"}:
             event_kind = "invalidated" if status in {"PARTIAL", "UNKNOWN"} else "updated"
-            _invalidate_and_publish_resource("schema", event_kind=event_kind)
-            _invalidate_and_publish_resource("summary", event_kind=event_kind)
+            _invalidate_and_publish_resource("schema", event_kind=event_kind, already_persisted_in_outbox=True)
+            _invalidate_and_publish_resource("summary", event_kind=event_kind, already_persisted_in_outbox=True)
     if resolution is not None:
         result["warnings"] = [
             *(result.get("warnings") or []),

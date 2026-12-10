@@ -239,7 +239,19 @@ def schema_create_adapter(plan: WritePlan, operation: OperationPlan, attempt: in
         [raw_operation],
         live_schema=live_schema,
     )
-    status = ApplyStatus(result["status"])
+    try:
+        status = ApplyStatus(result["status"])
+    except (KeyError, TypeError, ValueError) as exc:
+        return _receipt(
+            plan,
+            operation,
+            attempt,
+            ApplyStatus.UNKNOWN,
+            None,
+            reason_code="NON_CANONICAL_RECEIPT",
+            reason=f"schema executor returned a non-canonical receipt: {exc}",
+            reconciliation_required=True,
+        )
     return _receipt(
         plan,
         operation,
@@ -247,6 +259,7 @@ def schema_create_adapter(plan: WritePlan, operation: OperationPlan, attempt: in
         status,
         result.get("observed_state"),
         reason_code=_reason_code(status),
+        reason=result.get("reason") if isinstance(result.get("reason"), str) else None,
         reconciliation_required=status is ApplyStatus.UNKNOWN,
         committed=status is ApplyStatus.APPLIED,
     )
@@ -327,6 +340,7 @@ def _receipt(
     observed_state: Mapping[str, Any] | None,
     *,
     reason_code: str,
+    reason: str | None = None,
     reconciliation_required: bool = False,
     committed: bool = False,
 ) -> ApplyReceipt:
@@ -336,6 +350,7 @@ def _receipt(
         status=status,
         observed_state=observed_state,
         reason_code=reason_code,
+        reason=reason,
         attempt=attempt,
         reconciliation_required=reconciliation_required,
         committed_at=int(time.time()) if committed else None,

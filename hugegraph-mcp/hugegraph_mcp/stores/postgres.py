@@ -25,7 +25,7 @@ from contextlib import asynccontextmanager
 from typing import Any, Protocol
 
 from hugegraph_mcp.events import ResourceEvent
-from hugegraph_mcp.plan_store import PlanStoreUnavailableError, PlanTransitionError
+from hugegraph_mcp.plan_store import LegacyNonceConflictError, PlanStoreUnavailableError, PlanTransitionError
 from hugegraph_mcp.stores.base import (
     Actor,
     Lease,
@@ -65,6 +65,9 @@ CREATE TABLE IF NOT EXISTS write_plans (
     confirmed_at TIMESTAMPTZ,
     expires_at TIMESTAMPTZ NOT NULL,
     summary_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    legacy_nonce_digest TEXT,
+    legacy_plan_hash TEXT,
+    legacy_expires_at BIGINT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -73,8 +76,20 @@ ALTER TABLE write_plans
     ADD COLUMN IF NOT EXISTS confirmed_at TIMESTAMPTZ;
 ALTER TABLE write_plans
     ADD COLUMN IF NOT EXISTS owner_issuer TEXT NOT NULL DEFAULT '';
+ALTER TABLE write_plans
+    ADD COLUMN IF NOT EXISTS legacy_nonce_digest TEXT;
+ALTER TABLE write_plans
+    ADD COLUMN IF NOT EXISTS legacy_plan_hash TEXT;
+ALTER TABLE write_plans
+    ADD COLUMN IF NOT EXISTS legacy_expires_at BIGINT;
 CREATE INDEX IF NOT EXISTS idx_write_plans_owner
     ON write_plans (owner_issuer, owner_tenant, owner_subject);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_write_plans_legacy_nonce_digest
+    ON write_plans (legacy_nonce_digest)
+    WHERE legacy_nonce_digest IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_write_plans_legacy_plan_hash
+    ON write_plans (legacy_plan_hash)
+    WHERE legacy_plan_hash IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS plan_operations (
     plan_id TEXT NOT NULL REFERENCES write_plans(plan_id) ON DELETE CASCADE,
@@ -284,33 +299,68 @@ class PostgresPlanStore:
                 )
             return results
 
-    async def create(self, plan: WritePlan, actor: Actor) -> PlanView:
+    async def create(
+        self,
+        plan: WritePlan,
+        actor: Actor,
+        *,
+        legacy_nonce_digest: str | None = None,
+        legacy_plan_hash: str | None = None,
+        legacy_expires_at: int | None = None,
+    ) -> PlanView:
         async with self._connection() as conn:
             payload_json = canonical_plan_json(plan)
             graphspace = plan.graph_target.graphspace or "DEFAULT"
-            await conn.execute(
-                """
-                INSERT INTO write_plans (
-                    plan_id, tool_name, owner_issuer, owner_tenant, owner_subject,
-                    graphspace, graph, payload_json, payload_digest,
-                    status, version, fence, expires_at, summary_json
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, 1, 0, to_timestamp(%s), %s::jsonb)
-                """,
-                (
-                    plan.plan_id,
-                    plan.tool_name,
-                    actor.issuer,
-                    actor.tenant,
-                    actor.subject,
-                    graphspace,
-                    plan.graph_target.graph_name,
-                    payload_json,
-                    plan.payload_digest,
-                    plan.status.value,
-                    plan.expires_at,
-                    json.dumps({"operation_count": len(plan.operations)}),
-                ),
-            )
+            try:
+                await conn.execute(
+                    """
+                    INSERT INTO write_plans (
+                        plan_id, tool_name, owner_issuer, owner_tenant, owner_subject,
+                        graphspace, graph, payload_json, payload_digest,
+                        status, version, fence, expires_at, summary_json,
+                        legacy_nonce_digest, legacy_plan_hash, legacy_expires_at
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s,
+                        1, 0, to_timestamp(%s), %s::jsonb, %s, %s, %s
+                    )
+                    """,
+                    (
+                        plan.plan_id,
+                        plan.tool_name,
+                        actor.issuer,
+                        actor.tenant,
+                        actor.subject,
+                        graphspace,
+                        plan.graph_target.graph_name,
+                        payload_json,
+                        plan.payload_digest,
+                        plan.status.value,
+                        plan.expires_at,
+                        json.dumps({"operation_count": len(plan.operations)}),
+                        legacy_nonce_digest,
+                        legacy_plan_hash,
+                        int(legacy_expires_at) if legacy_expires_at is not None else None,
+                    ),
+                )
+            except LegacyNonceConflictError:
+                raise
+            except Exception as exc:
+                sqlstate = getattr(exc, "sqlstate", None)
+                diag = getattr(exc, "diag", None)
+                constraint = getattr(diag, "constraint_name", None) if diag is not None else None
+                if (
+                    legacy_nonce_digest is not None
+                    and sqlstate == "23505"
+                    and (
+                        constraint == "idx_write_plans_legacy_nonce_digest"
+                        or "legacy_nonce_digest" in str(exc)
+                        or constraint is None
+                    )
+                ):
+                    raise LegacyNonceConflictError(
+                        "The legacy confirmation nonce is already bound to an existing write plan."
+                    ) from exc
+                raise
             for idx, op in enumerate(plan.operations):
                 await conn.execute(
                     """
@@ -660,6 +710,65 @@ class PostgresPlanStore:
                 return None
             return self._rehydrate_plan(row["payload_json"], row["status"])
 
+    async def _build_full_plan_record(
+        self,
+        conn: AsyncDBConnection,
+        row: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        plan_id = row["plan_id"]
+        payload_raw = row["payload_json"]
+        payload = json.loads(payload_raw) if isinstance(payload_raw, str) else payload_raw
+        op_rows = await conn.fetchall(
+            """
+            SELECT operation_id, kind, status, attempt, reconciled, receipt_json
+            FROM plan_operations
+            WHERE plan_id = %s
+            ORDER BY ordinal ASC, operation_id ASC
+            """,
+            (plan_id,),
+        )
+        operations = []
+        for op_row in op_rows:
+            receipt = op_row.get("receipt_json")
+            if isinstance(receipt, str):
+                receipt = json.loads(receipt)
+            operations.append(
+                {
+                    "operation_id": op_row["operation_id"],
+                    "kind": op_row["kind"],
+                    "status": op_row.get("status") or PlanStatus.ISSUED.value,
+                    "attempt": int(op_row.get("attempt") or 0),
+                    "reconciled": bool(op_row.get("reconciled") or False),
+                    "receipt": receipt,
+                }
+            )
+        return {
+            "plan_id": plan_id,
+            "tool_name": row["tool_name"],
+            "graph_target": payload.get("graph_target") if isinstance(payload, dict) else None,
+            "principal": payload.get("principal") if isinstance(payload, dict) else None,
+            "payload": payload,
+            "payload_digest": row["payload_digest"],
+            "schema_fingerprint": payload.get("schema_fingerprint") if isinstance(payload, dict) else None,
+            "status": row["status"],
+            "created_at": int(payload["created_at"])
+            if isinstance(payload, dict) and "created_at" in payload
+            else int(row["created_at"] or 0),
+            "expires_at": int(payload["expires_at"])
+            if isinstance(payload, dict) and "expires_at" in payload
+            else int(row["expires_at"] or 0),
+            "confirmed_at": int(row["confirmed_at"]) if row.get("confirmed_at") is not None else None,
+            "lease_owner": row.get("lease_holder"),
+            "lease_expires_at": int(row["lease_expires_at"]) if row.get("lease_expires_at") is not None else None,
+            "legacy_nonce_digest": row.get("legacy_nonce_digest"),
+            "legacy_plan_hash": row.get("legacy_plan_hash"),
+            "legacy_expires_at": int(row["legacy_expires_at"]) if row.get("legacy_expires_at") is not None else None,
+            "reconciliation_required": row["status"] in (PlanStatus.UNKNOWN.value, PlanStatus.LEGACY_UNKNOWN.value),
+            "operations": operations,
+        }
+
     async def get_full_plan_record(self, plan_id: str, actor: Actor) -> dict[str, Any] | None:
         async with self._connection() as conn:
             row = await conn.fetchone(
@@ -670,60 +779,71 @@ class PostgresPlanStore:
                        EXTRACT(EPOCH FROM confirmed_at) AS confirmed_at,
                        EXTRACT(EPOCH FROM expires_at) AS expires_at,
                        EXTRACT(EPOCH FROM created_at) AS created_at,
-                       EXTRACT(EPOCH FROM updated_at) AS updated_at
+                       EXTRACT(EPOCH FROM updated_at) AS updated_at,
+                       legacy_nonce_digest, legacy_plan_hash, legacy_expires_at
                 FROM write_plans
                 WHERE plan_id = %s AND owner_issuer = %s AND owner_tenant = %s AND owner_subject = %s
                 """,
                 (plan_id, actor.issuer, actor.tenant, actor.subject),
             )
-            if row is None:
-                return None
-            payload_raw = row["payload_json"]
-            payload = json.loads(payload_raw) if isinstance(payload_raw, str) else payload_raw
-            op_rows = await conn.fetchall(
+            return await self._build_full_plan_record(conn, row)
+
+    async def find_plan_by_legacy_locator(
+        self,
+        actor: Actor,
+        *,
+        nonce_digest: str,
+    ) -> dict[str, Any] | None:
+        if not nonce_digest:
+            return None
+        async with self._connection() as conn:
+            row = await conn.fetchone(
                 """
-                SELECT operation_id, kind, status, attempt, reconciled, receipt_json
-                FROM plan_operations
-                WHERE plan_id = %s
-                ORDER BY ordinal ASC, operation_id ASC
+                SELECT plan_id, tool_name, payload_json, payload_digest, status,
+                       lease_holder,
+                       EXTRACT(EPOCH FROM lease_expires_at) AS lease_expires_at,
+                       EXTRACT(EPOCH FROM confirmed_at) AS confirmed_at,
+                       EXTRACT(EPOCH FROM expires_at) AS expires_at,
+                       EXTRACT(EPOCH FROM created_at) AS created_at,
+                       EXTRACT(EPOCH FROM updated_at) AS updated_at,
+                       legacy_nonce_digest, legacy_plan_hash, legacy_expires_at
+                FROM write_plans
+                WHERE legacy_nonce_digest = %s
+                  AND owner_issuer = %s AND owner_tenant = %s AND owner_subject = %s
+                LIMIT 1
                 """,
-                (plan_id,),
+                (nonce_digest, actor.issuer, actor.tenant, actor.subject),
             )
-            operations = []
-            for op_row in op_rows:
-                receipt = op_row.get("receipt_json")
-                if isinstance(receipt, str):
-                    receipt = json.loads(receipt)
-                operations.append(
-                    {
-                        "operation_id": op_row["operation_id"],
-                        "kind": op_row["kind"],
-                        "status": op_row.get("status") or PlanStatus.ISSUED.value,
-                        "attempt": int(op_row.get("attempt") or 0),
-                        "reconciled": bool(op_row.get("reconciled") or False),
-                        "receipt": receipt,
-                    }
-                )
-            return {
-                "plan_id": row["plan_id"],
-                "tool_name": row["tool_name"],
-                "graph_target": payload.get("graph_target") if isinstance(payload, dict) else None,
-                "principal": payload.get("principal") if isinstance(payload, dict) else None,
-                "payload_digest": row["payload_digest"],
-                "schema_fingerprint": payload.get("schema_fingerprint") if isinstance(payload, dict) else None,
-                "status": row["status"],
-                "created_at": int(payload["created_at"])
-                if isinstance(payload, dict) and "created_at" in payload
-                else int(row["created_at"] or 0),
-                "expires_at": int(payload["expires_at"])
-                if isinstance(payload, dict) and "expires_at" in payload
-                else int(row["expires_at"] or 0),
-                "confirmed_at": int(row["confirmed_at"]) if row.get("confirmed_at") is not None else None,
-                "lease_owner": row.get("lease_holder"),
-                "lease_expires_at": int(row["lease_expires_at"]) if row.get("lease_expires_at") is not None else None,
-                "reconciliation_required": row["status"] in (PlanStatus.UNKNOWN.value, PlanStatus.LEGACY_UNKNOWN.value),
-                "operations": operations,
-            }
+            return await self._build_full_plan_record(conn, row)
+
+    async def find_plan_by_legacy_plan_hash(
+        self,
+        actor: Actor,
+        *,
+        plan_hash: str,
+    ) -> dict[str, Any] | None:
+        if not plan_hash:
+            return None
+        async with self._connection() as conn:
+            row = await conn.fetchone(
+                """
+                SELECT plan_id, tool_name, payload_json, payload_digest, status,
+                       lease_holder,
+                       EXTRACT(EPOCH FROM lease_expires_at) AS lease_expires_at,
+                       EXTRACT(EPOCH FROM confirmed_at) AS confirmed_at,
+                       EXTRACT(EPOCH FROM expires_at) AS expires_at,
+                       EXTRACT(EPOCH FROM created_at) AS created_at,
+                       EXTRACT(EPOCH FROM updated_at) AS updated_at,
+                       legacy_nonce_digest, legacy_plan_hash, legacy_expires_at
+                FROM write_plans
+                WHERE legacy_plan_hash = %s
+                  AND owner_issuer = %s AND owner_tenant = %s AND owner_subject = %s
+                ORDER BY created_at DESC, plan_id DESC
+                LIMIT 1
+                """,
+                (plan_hash, actor.issuer, actor.tenant, actor.subject),
+            )
+            return await self._build_full_plan_record(conn, row)
 
     async def list_plans(
         self,
@@ -1453,14 +1573,35 @@ class PostgresSyncPlanStore:
     def prepare(self) -> None:
         self._run(lambda s: s.prepare())
 
-    def save_plan(self, plan: WritePlan) -> None:
-        self._run(lambda s: s.create(plan, self._actor))
+    def save_plan(
+        self,
+        plan: WritePlan,
+        *,
+        legacy_nonce_digest: str | None = None,
+        legacy_plan_hash: str | None = None,
+        legacy_expires_at: int | None = None,
+    ) -> None:
+        self._run(
+            lambda s: s.create(
+                plan,
+                self._actor,
+                legacy_nonce_digest=legacy_nonce_digest,
+                legacy_plan_hash=legacy_plan_hash,
+                legacy_expires_at=legacy_expires_at,
+            )
+        )
 
     def get_plan(self, plan_id: str) -> WritePlan | None:
         return self._run(lambda s: s.get_full_plan(plan_id, self._actor))
 
     def get_plan_record(self, plan_id: str) -> dict[str, Any] | None:
         return self._run(lambda s: s.get_full_plan_record(plan_id, self._actor))
+
+    def find_plan_by_legacy_locator(self, *, nonce_digest: str) -> dict[str, Any] | None:
+        return self._run(lambda s: s.find_plan_by_legacy_locator(self._actor, nonce_digest=nonce_digest))
+
+    def find_plan_by_legacy_plan_hash(self, *, plan_hash: str) -> dict[str, Any] | None:
+        return self._run(lambda s: s.find_plan_by_legacy_plan_hash(self._actor, plan_hash=plan_hash))
 
     def transition_plan(
         self,
@@ -1478,6 +1619,13 @@ class PostgresSyncPlanStore:
                 target=target,
                 reason=reason,
             )
+        )
+
+    def expire_plan(self, plan_id: str) -> None:
+        self.transition_plan(
+            plan_id,
+            expected=PlanStatus.ISSUED,
+            target=PlanStatus.EXPIRED,
         )
 
     def claim_plan(

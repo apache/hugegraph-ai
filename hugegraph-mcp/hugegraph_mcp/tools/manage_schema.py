@@ -28,11 +28,9 @@ from hugegraph_mcp import schema_tools
 from hugegraph_mcp.config import get_effective_config
 from hugegraph_mcp.confirmable_workflow import (
     confirm_required_error,
-    issue_plan,
+    nonce_digest,
     plan_hash_error,
-    record_write_outcome,
-    replayed_plan_error,
-    verify_and_consume_plan,
+    resolve_legacy_plan_for_confirm,
 )
 from hugegraph_mcp.envelope import ErrorType, envelope_err, envelope_ok
 from hugegraph_mcp.guard import Capability, guard
@@ -42,8 +40,9 @@ from hugegraph_mcp.plan_hash import (
     build_plan_context,
     compute_payload_digest,
     compute_plan_hash,
+    verify_plan_hash,
 )
-from hugegraph_mcp.plan_store import plan_store_from_config
+from hugegraph_mcp.plan_store import LegacyNonceConflictError, plan_store_from_config
 from hugegraph_mcp.tools.live_schema import current_live_schema
 from hugegraph_mcp.tools.schema_contract import (
     SUPPORTED_FIELDS,
@@ -1928,23 +1927,18 @@ def manage_schema(
                     plan_context=plan_context,
                     live_schema=live_schema,
                 )
-                plan_store_from_config().save_plan(canonical_plan)
-            except Exception as exc:
-                return envelope_err(
-                    ErrorType.SERVER_ERROR,
-                    "The schema create plan could not be persisted safely.",
-                    retryable=False,
-                    details={"reason": type(exc).__name__},
+                plan_store_from_config().save_plan(
+                    canonical_plan,
+                    legacy_nonce_digest=nonce_digest(plan_context.nonce),
+                    legacy_plan_hash=result["plan_hash"],
+                    legacy_expires_at=int(plan_context.expires_at),
                 )
-            issue_error = issue_plan(plan_context, result["plan_hash"])
-            if issue_error is not None:
-                return issue_error
-            try:
-                from hugegraph_mcp.confirmation_store import ConfirmationStore
-
-                ConfirmationStore.from_config().bind_plan_id(
-                    nonce=plan_context.nonce,
-                    plan_id=canonical_plan.plan_id,
+            except LegacyNonceConflictError:
+                return plan_hash_error(
+                    error_type=ErrorType.PLAN_HASH_MISMATCH,
+                    details={"reason": "The nonce is already bound to another issued plan."},
+                    mismatch_message="The confirmation nonce conflicts with another plan.",
+                    suggestion="Run mode='dry_run' again without supplying a nonce.",
                 )
             except Exception as exc:
                 return envelope_err(
@@ -1989,34 +1983,65 @@ def manage_schema(
         )
 
     if mode == "apply":
-        if confirm:
-            replay_error = replayed_plan_error(nonce)
-            if replay_error is not None:
-                return replay_error
-        live_schema, error = _safe_fetch_live_schema()
-        if error:
-            return error
-        dry_run_result = dry_run_schema_operations(operations, live_schema, nonce=nonce)
-        if not dry_run_result.get("valid"):
-            return envelope_err(
-                ErrorType.SCHEMA_MISMATCH,
-                "Schema operations are not valid for P0a apply.",
-                details={"errors": dry_run_result.get("errors", [])},
-                warnings=dry_run_result.get("warnings", []),
-                next_actions=["Fix validation errors and rerun apply_schema_tool(mode='dry_run')."],
-            )
-        violation = guard(Capability.SCHEMA_WRITE)
-        if violation is not None:
-            return violation
         if not confirm:
+            live_schema, error = _safe_fetch_live_schema()
+            if error:
+                return error
+            dry_run_result = dry_run_schema_operations(operations, live_schema, nonce=nonce)
+            if not dry_run_result.get("valid"):
+                return envelope_err(
+                    ErrorType.SCHEMA_MISMATCH,
+                    "Schema operations are not valid for P0a apply.",
+                    details={"errors": dry_run_result.get("errors", [])},
+                    warnings=dry_run_result.get("warnings", []),
+                    next_actions=["Fix validation errors and rerun apply_schema_tool(mode='dry_run')."],
+                )
+            violation = guard(Capability.SCHEMA_WRITE)
+            if violation is not None:
+                return violation
             return confirm_required_error(
                 message="Schema apply requires confirm=True after dry_run.",
                 suggestion=(
                     "Run mode='dry_run', review the plan, then pass confirm=True with plan_hash, nonce, and expires_at."
                 ),
             )
-        valid, error_type, details = verify_and_consume_plan(
-            submitted_hash=plan_hash,
+
+        violation = guard(Capability.SCHEMA_WRITE)
+        if violation is not None:
+            return violation
+
+        record, store, locator_err = resolve_legacy_plan_for_confirm(
+            plan_hash=plan_hash,
+            nonce=nonce,
+            expires_at=expires_at,
+            expected_tool_names={"apply_schema_tool"},
+            mismatch_message="Provided plan_hash does not match the current schema apply plan.",
+            expired_message="Schema apply plan has expired.",
+            suggestion="Run mode='dry_run' again and use the returned plan_hash.",
+        )
+        if locator_err is not None:
+            return locator_err
+        assert record is not None and store is not None
+
+        plan_id = str(record["plan_id"])
+        canonical_plan = store.get_plan(plan_id)
+        if canonical_plan is None or not canonical_plan.operations:
+            return plan_hash_error(
+                error_type=ErrorType.PLAN_HASH_MISMATCH,
+                details={
+                    "plan_id": plan_id,
+                    "reason": "No executable canonical schema plan matches this confirmation.",
+                },
+                mismatch_message="Provided plan_hash does not match the current schema apply plan.",
+                suggestion="Run mode='dry_run' again and use the returned plan_hash.",
+            )
+
+        live_schema, error = _safe_fetch_live_schema()
+        if error:
+            return error
+
+        valid, error_type, details = verify_plan_hash(
+            submitted_hash=plan_hash or "",
             tool_name="apply_schema_tool",
             mode="apply",
             payload_digest=_schema_payload_digest(operations),
@@ -2027,78 +2052,54 @@ def manage_schema(
         if not valid:
             return plan_hash_error(
                 error_type=error_type,
-                details=details,
+                details=details or {},
                 mismatch_message="Provided plan_hash does not match the current schema apply plan.",
+                expired_message="Schema apply plan has expired.",
                 suggestion="Run mode='dry_run' again and use the returned plan_hash.",
             )
 
-        apply_result = apply_schema_operations(operations, live_schema=live_schema)
-        try:
-            result_status = ApplyStatus(apply_result["status"])
-        except (KeyError, TypeError, ValueError) as exc:
-            apply_result = ApplyReceipt(
-                status=ApplyStatus.UNKNOWN,
-                operation=operations[0],
-                reason=f"schema executor returned a non-canonical receipt: {exc}",
-                reconciliation_required=True,
-            ).to_dict()
-            result_status = ApplyStatus.UNKNOWN
-        if result_status is ApplyStatus.UNKNOWN:
-            record_write_outcome(
-                plan_hash=plan_hash,
-                status=PlanStatus.UNKNOWN,
-                receipt=apply_result,
-            )
-            return envelope_err(
-                ErrorType.WRITE_OUTCOME_UNKNOWN,
-                "The schema create may have committed; reconcile before retrying.",
-                suggestion=(
-                    "Inspect the schema and compare it with the confirmed operation before issuing another write."
-                ),
-                retryable=False,
-                details=apply_result,
-                next_actions=["Call inspect_schema_tool and reconcile the confirmed schema object."],
-            )
-        if result_status is ApplyStatus.CONFLICT:
-            if not record_write_outcome(
-                plan_hash=plan_hash,
-                status=PlanStatus.CONFLICT,
-                receipt=apply_result,
-            ):
-                return envelope_err(
-                    ErrorType.WRITE_OUTCOME_UNKNOWN,
-                    "The schema conflict was observed, but its durable receipt could not be recorded.",
-                    retryable=False,
-                    details={
-                        "status": ApplyStatus.UNKNOWN.value,
-                        "reconciliation_required": True,
-                    },
-                )
-            return envelope_err(
-                ErrorType.WRITE_CONFLICT,
-                "A different schema object exists with the confirmed name.",
-                retryable=False,
-                details=apply_result,
-            )
-        persisted_status = (
-            PlanStatus.ALREADY_APPLIED if result_status is ApplyStatus.ALREADY_APPLIED else PlanStatus.APPLIED
-        )
-        if not record_write_outcome(
-            plan_hash=plan_hash,
-            status=persisted_status,
-            receipt=apply_result,
-        ):
-            return envelope_err(
-                ErrorType.WRITE_OUTCOME_UNKNOWN,
-                "The schema create completed, but its durable receipt could not be recorded.",
-                retryable=False,
-                details={
-                    "status": ApplyStatus.UNKNOWN.value,
-                    "reconciliation_required": True,
-                },
-            )
+        from hugegraph_mcp.write_executor import confirm_write
+
+        exec_result = confirm_write(plan_id, reject_if_already_claimed=True)
+        return _map_schema_executor_result(exec_result, canonical_plan)
+
+    return envelope_err(
+        ErrorType.VALIDATION_ERROR,
+        f"Unsupported manage_schema mode: {mode}",
+        suggestion="Use one of: design, validate, dry_run, apply.",
+    )
+
+
+def _map_schema_executor_result(exec_result: dict[str, Any], canonical_plan: Any) -> dict[str, Any]:
+    """Translate canonical WriteExecutor.confirm() output to legacy manage_schema shape."""
+    plan_id = canonical_plan.plan_id
+    persisted_op = dict(canonical_plan.operations[0].to_dict()["target"]["operation"])
+
+    if exec_result.get("ok") is True:
+        data = exec_result.get("data") or {}
+        op_records = data.get("operations") or []
+        op_receipt = (op_records[0].get("receipt") or {}) if op_records else {}
+        status_value = str(data.get("status") or PlanStatus.APPLIED.value)
+        payload = {
+            "plan_id": plan_id,
+            "status": status_value,
+            "valid": True,
+            "operation": persisted_op,
+            "observed_state": op_receipt.get("observed_state"),
+            "reconciliation_required": False,
+            "applied_operations": [persisted_op],
+            "operation_results": [
+                {
+                    "operation_index": 0,
+                    "operation": persisted_op,
+                    "status": status_value,
+                }
+            ],
+            "operations": op_records,
+            "mutation_summary": _mutation_summary([persisted_op]),
+        }
         return envelope_ok(
-            apply_result,
+            payload,
             warnings=[
                 (
                     "LEGACY_CONFIRMATION_DEPRECATED: use plan_id with confirm_write_tool; "
@@ -2108,8 +2109,62 @@ def manage_schema(
             next_actions=["Call inspect_schema_tool to verify the applied schema."],
         )
 
+    err = exec_result.get("error") or {}
+    err_type = str(err.get("type") or ErrorType.WRITE_OUTCOME_UNKNOWN.value)
+    exec_details = err.get("details") if isinstance(err.get("details"), dict) else {}
+    op_records = exec_details.get("operations") or []
+    op_receipt = (op_records[0].get("receipt") or {}) if op_records else {}
+
+    if op_receipt.get("reason_code") == "READONLY_VIOLATION":
+        return envelope_err(
+            ErrorType.READONLY_VIOLATION,
+            "Schema writes are disabled in readonly mode.",
+            retryable=False,
+            details={**exec_details, "plan_id": plan_id},
+        )
+
+    if err_type == ErrorType.WRITE_OUTCOME_UNKNOWN.value:
+        details = {
+            **exec_details,
+            "plan_id": plan_id,
+            "status": PlanStatus.UNKNOWN.value,
+            "operation": persisted_op,
+            "observed_state": op_receipt.get("observed_state"),
+            "reason": op_receipt.get("reason") or op_receipt.get("reason_code"),
+            "reconciliation_required": True,
+        }
+        return envelope_err(
+            ErrorType.WRITE_OUTCOME_UNKNOWN,
+            "The schema create may have committed; reconcile before retrying.",
+            suggestion=(
+                f"Inspect the schema and call reconcile_write_tool(plan_id={plan_id!r}) before issuing another write."
+            ),
+            retryable=False,
+            details=details,
+            next_actions=[f"Call reconcile_write_tool(plan_id={plan_id!r}) and inspect_schema_tool."],
+        )
+
+    if err_type == ErrorType.WRITE_CONFLICT.value:
+        details = {
+            **exec_details,
+            "plan_id": plan_id,
+            "status": exec_details.get("status") or PlanStatus.CONFLICT.value,
+            "operation": persisted_op,
+            "observed_state": op_receipt.get("observed_state"),
+            "reason": op_receipt.get("reason") or op_receipt.get("reason_code") or err.get("message"),
+            "reconciliation_required": False,
+        }
+        return envelope_err(
+            ErrorType.WRITE_CONFLICT,
+            "A different schema object exists with the confirmed name.",
+            retryable=False,
+            details=details,
+        )
+
     return envelope_err(
-        ErrorType.VALIDATION_ERROR,
-        f"Unsupported manage_schema mode: {mode}",
-        suggestion="Use one of: design, validate, dry_run, apply.",
+        err_type,
+        str(err.get("message") or "The confirmed schema write plan did not complete."),
+        suggestion=err.get("suggestion"),
+        retryable=bool(err.get("retryable", False)),
+        details={**exec_details, "plan_id": plan_id},
     )

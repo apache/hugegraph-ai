@@ -19,9 +19,12 @@ import hmac
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from mcp.server.auth.middleware.auth_context import auth_context_var
+from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+from mcp.server.auth.provider import AccessToken
+from starlette.authentication import AuthCredentials
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from hugegraph_mcp.runtime import (
     VerifiedClaims,
@@ -70,23 +73,27 @@ class StaticSecretBearerVerifier:
         return None
 
 
-class ActorContextMiddleware(BaseHTTPMiddleware):
-    """Extract verified Bearer identity on HTTP requests and bind Actor to ContextVar."""
+class ActorContextMiddleware:
+    """Pure ASGI middleware extracting verified Bearer identity and binding Actor + MCP SDK auth context."""
 
     def __init__(
         self,
-        app,
+        app: ASGIApp,
         *,
         require_auth: bool = True,
         verifier: BearerTokenVerifier | None = None,
         runtime_getter: Callable[[], RuntimeContainer | None] | None = None,
     ) -> None:
-        super().__init__(app)
+        self.app = app
         self._require_auth = require_auth
         self._verifier = verifier
         self._runtime_getter = runtime_getter
 
-    async def dispatch(self, request: Request, call_next) -> Response:
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
         rt_token = None
         if self._runtime_getter is not None:
             rt = self._runtime_getter()
@@ -94,10 +101,17 @@ class ActorContextMiddleware(BaseHTTPMiddleware):
                 rt_token = set_current_runtime(rt)
 
         try:
-            if request.url.path in PUBLIC_PROBE_PATHS:
-                return await call_next(request)
+            path = scope.get("path", "")
+            if path in PUBLIC_PROBE_PATHS:
+                await self.app(scope, receive, send)
+                return
 
-            auth_header = request.headers.get("authorization", "")
+            auth_header = ""
+            for raw_name, raw_value in scope.get("headers") or ():
+                if raw_name.lower() == b"authorization":
+                    auth_header = raw_value.decode("latin-1")
+                    break
+
             token: str | None = None
             if auth_header.lower().startswith("bearer "):
                 token = auth_header[7:].strip() or None
@@ -108,17 +122,36 @@ class ActorContextMiddleware(BaseHTTPMiddleware):
 
             if self._require_auth and claims is None:
                 message = "Missing Bearer token" if token is None else "Invalid or unverifiable Bearer token"
-                return JSONResponse(
+                response = JSONResponse(
                     {"error": "unauthorized", "message": message},
                     status_code=401,
                     headers={"WWW-Authenticate": "Bearer"},
                 )
+                await response(scope, receive, send)
+                return
 
             actor = actor_from_claims(claims)
             actor_token = set_current_actor(actor)
+            sdk_auth_token = None
+            forwarded_scope: Scope = scope
+            if claims is not None and not actor.is_anonymous:
+                access_token = AccessToken(
+                    token="",
+                    client_id=actor.principal_key,
+                    scopes=sorted(actor.scopes),
+                    subject=actor.subject,
+                    claims={"iss": actor.issuer, "tenant": actor.tenant},
+                )
+                auth_user = AuthenticatedUser(access_token)
+                forwarded_scope = dict(scope)
+                forwarded_scope["user"] = auth_user
+                forwarded_scope["auth"] = AuthCredentials(access_token.scopes)
+                sdk_auth_token = auth_context_var.set(auth_user)
             try:
-                return await call_next(request)
+                await self.app(forwarded_scope, receive, send)
             finally:
+                if sdk_auth_token is not None:
+                    auth_context_var.reset(sdk_auth_token)
                 reset_current_actor(actor_token)
         finally:
             if rt_token is not None:

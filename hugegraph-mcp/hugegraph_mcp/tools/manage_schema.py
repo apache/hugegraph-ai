@@ -1922,9 +1922,6 @@ def manage_schema(
                 plan_context,
                 expires_at=int(result["plan_context"]["expires_at"]),
             )
-            issue_error = issue_plan(plan_context, result["plan_hash"])
-            if issue_error is not None:
-                return issue_error
             try:
                 canonical_plan = compile_schema_write_plan(
                     operations[0],
@@ -1932,6 +1929,17 @@ def manage_schema(
                     live_schema=live_schema,
                 )
                 plan_store_from_config().save_plan(canonical_plan)
+            except Exception as exc:
+                return envelope_err(
+                    ErrorType.SERVER_ERROR,
+                    "The schema create plan could not be persisted safely.",
+                    retryable=False,
+                    details={"reason": type(exc).__name__},
+                )
+            issue_error = issue_plan(plan_context, result["plan_hash"])
+            if issue_error is not None:
+                return issue_error
+            try:
                 from hugegraph_mcp.confirmation_store import ConfirmationStore
 
                 ConfirmationStore.from_config().bind_plan_id(

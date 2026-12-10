@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import time
 import uuid
 from collections.abc import Callable
@@ -113,6 +114,11 @@ class WriteExecutor:
             return self._confirmation_result(plan_id)
         if not claimed:
             return self._confirmation_result(plan_id)
+
+        from hugegraph_mcp.confirmation_store import ConfirmationStore, ConfirmationStoreUnavailableError
+
+        with contextlib.suppress(ConfirmationStoreUnavailableError):
+            ConfirmationStore.from_config().revoke_by_plan_id(plan_id)
 
         return self._execute_claimed(
             claimed_plan,
@@ -419,7 +425,8 @@ def cancel_write_plan(plan_id: str) -> dict:
             f"Write plan {cleaned_id!r} could not be cancelled: {exc}",
             details={"plan_id": cleaned_id},
         )
-    from hugegraph_mcp.confirmation_store import ConfirmationStore
+    from hugegraph_mcp.confirmation_store import ConfirmationStore, ConfirmationStoreUnavailableError
 
-    ConfirmationStore.from_config().revoke_by_plan_id(cleaned_id)
+    with contextlib.suppress(ConfirmationStoreUnavailableError):
+        ConfirmationStore.from_config().revoke_by_plan_id(cleaned_id)
     return envelope_ok({"plan_id": cleaned_id, "status": PlanStatus.EXPIRED.value, "cancelled": True})

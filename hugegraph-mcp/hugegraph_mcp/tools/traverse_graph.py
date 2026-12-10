@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from typing import Any
 
 from pyhugegraph.client import PyHugeClient
@@ -304,17 +303,7 @@ def traverse_graph(
             max_items=effective_limit,
         )
         byte_budget = max(1, min(MAX_TRAVERSE_BYTES, budget.max_response_bytes))
-        sess = getattr(client, "session", None) or getattr(client, "_session", None)
-        guard = (
-            sess.request_guard(
-                max_response_bytes=byte_budget,
-                deadline_seconds=budget.deadline_seconds,
-                retries=False,
-            )
-            if sess is not None and hasattr(sess, "request_guard")
-            else nullcontext()
-        )
-        with guard:
+        with budget.request_guard(client, retries=False):
             if operation == "neighbors":
                 raw = traverser.k_neighbor(
                     source_id,
@@ -441,9 +430,10 @@ def _traverse_with_snapshot_cursor(
     )
     byte_budget = max(1, min(MAX_TRAVERSE_BYTES, budget.max_response_bytes))
 
+    leased_cursor: str | None = None
     if cursor is not None:
         try:
-            record = store.consume(
+            record = store.acquire(
                 cursor,
                 actor_key=actor_key,
                 target=resolved_target.as_tuple(),
@@ -451,11 +441,13 @@ def _traverse_with_snapshot_cursor(
                 fields=None,
                 route_version=resolved_target.route_version,
             )
+            leased_cursor = cursor
         except CursorError as exc:
             return envelope_err(
                 ErrorType.VALIDATION_ERROR,
                 str(exc),
                 suggestion="Restart traversal without cursor to capture a fresh snapshot.",
+                retryable=exc.reason_code == "CURSOR_IN_FLIGHT",
                 details={"reason_code": exc.reason_code},
             )
         all_items = list(record.buffered_items)
@@ -464,17 +456,7 @@ def _traverse_with_snapshot_cursor(
         try:
             client = _build_client(cfg)
             traverser = client.traverser()
-            sess = getattr(client, "session", None) or getattr(client, "_session", None)
-            guard = (
-                sess.request_guard(
-                    max_response_bytes=byte_budget,
-                    deadline_seconds=budget.deadline_seconds,
-                    retries=False,
-                )
-                if sess is not None and hasattr(sess, "request_guard")
-                else nullcontext()
-            )
-            with guard:
+            with budget.request_guard(client, retries=False):
                 if operation == "neighbors":
                     raw = traverser.k_neighbor(
                         source_id,
@@ -534,15 +516,22 @@ def _traverse_with_snapshot_cursor(
             max_bytes=min(MAX_TRAVERSE_BYTES, cfg.max_result_bytes),
         )
     except ItemTooLargeError as exc:
+        if leased_cursor is not None:
+            store.release(leased_cursor)
         return envelope_err(
             ErrorType.VALIDATION_ERROR,
             str(exc),
             details={"reason_code": "SINGLE_ITEM_TOO_LARGE", "operation": operation},
         )
+    except Exception:
+        if leased_cursor is not None:
+            store.release(leased_cursor)
+        raise
 
     next_cursor: str | None = None
     if overflow:
-        next_cursor = store.issue(
+        next_cursor = store.complete(
+            leased_cursor,
             actor_key=actor_key,
             target=resolved_target.as_tuple(),
             query_hash=query_hash,
@@ -553,6 +542,8 @@ def _traverse_with_snapshot_cursor(
             exhausted_backend=exhausted_backend,
             route_version=resolved_target.route_version,
         )
+    elif leased_cursor is not None:
+        store.commit(leased_cursor)
 
     return envelope_ok(
         {

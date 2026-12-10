@@ -291,11 +291,16 @@ def test_postgres_plan_store_latest_outbox_seq_and_prune_outbox() -> None:
     executed: list[tuple[str, tuple[Any, ...]]] = []
 
     class _FakeConn:
+        def __init__(self, *, lock_granted: bool = True) -> None:
+            self.lock_granted = lock_granted
+
         async def execute(self, query: str, params: tuple[Any, ...] = ()) -> Any:
             executed.append((query, params))
 
         async def fetchone(self, query: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
             executed.append((query, params))
+            if "pg_try_advisory_xact_lock" in query:
+                return {"locked": self.lock_granted}
             return {"max_seq": 42}
 
         async def fetchall(self, query: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
@@ -305,9 +310,10 @@ def test_postgres_plan_store_latest_outbox_seq_and_prune_outbox() -> None:
     class _FakePool:
         def __init__(self) -> None:
             self.released: list[BaseException | None] = []
+            self.lock_granted = True
 
         async def acquire(self):
-            return _FakeConn()
+            return _FakeConn(lock_granted=self.lock_granted)
 
         async def release(self, conn, exc: BaseException | None = None) -> None:
             self.released.append(exc)
@@ -322,9 +328,15 @@ def test_postgres_plan_store_latest_outbox_seq_and_prune_outbox() -> None:
         assert await store.latest_outbox_seq() == 42
         pruned = await store.prune_outbox(max_age_seconds=120.0, max_rows=500, batch_limit=50)
         assert pruned == 2
+        pool.lock_granted = False
+        skipped = await store.prune_outbox(max_age_seconds=120.0, max_rows=500, batch_limit=50)
+        assert skipped == 0
 
     asyncio.run(_run())
     assert "COALESCE(MAX(seq), 0)" in executed[0][0]
-    assert "DELETE FROM event_outbox" in executed[1][0]
-    assert executed[1][1] == (120.0, 500, 50)
-    assert pool.released == [None, None]
+    assert "pg_try_advisory_xact_lock" in executed[1][0]
+    assert "DELETE FROM event_outbox" in executed[2][0]
+    assert executed[2][1] == (120.0, 500, 50)
+    assert "pg_try_advisory_xact_lock" in executed[3][0]
+    assert len(executed) == 4
+    assert pool.released == [None, None, None]

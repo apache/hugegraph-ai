@@ -48,7 +48,14 @@ class SemanticIdQuery:
         )
         index_parts = resolved_parts or vid_index_name_parts(huge_settings.graph_name, huge_settings.graph_space)
         self.index_dir = str(os.path.join(resource_path, *index_parts))
-        self.vector_index = vector_index.from_name(embedding.get_embedding_dim(), *index_parts)
+        has_exist_check = callable(getattr(vector_index, "exist", None))
+        if has_exist_check and resolved_parts is None:
+            self.vector_index = None
+        else:
+            try:
+                self.vector_index = vector_index.from_name(embedding.get_embedding_dim(), *index_parts, read_only=True)
+            except TypeError:
+                self.vector_index = vector_index.from_name(embedding.get_embedding_dim(), *index_parts)
         self.embedding = embedding
         self.by = by
         self.topk_per_query = topk_per_query
@@ -83,6 +90,8 @@ class SemanticIdQuery:
         return searched_vids, list(unsearched_keywords)
 
     def _fuzzy_match_vids(self, keywords: List[str]) -> List[str]:
+        if self.vector_index is None:
+            return []
         fuzzy_match_result = []
         for keyword in keywords:
             keyword_vector = self.embedding.get_text_embedding(keyword)
@@ -98,11 +107,12 @@ class SemanticIdQuery:
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
         graph_query_list = set()
         if self.by == "query":
-            query = context["query"]
-            query_vector = self.embedding.get_text_embedding(query)
-            results = self.vector_index.search(query_vector, top_k=self.topk_per_query)
-            if results:
-                graph_query_list.update(results[: self.topk_per_query])
+            if self.vector_index is not None:
+                query = context["query"]
+                query_vector = self.embedding.get_text_embedding(query)
+                results = self.vector_index.search(query_vector, top_k=self.topk_per_query)
+                if results:
+                    graph_query_list.update(results[: self.topk_per_query])
         else:  # by keywords
             keywords = context.get("keywords", [])
             if not keywords:

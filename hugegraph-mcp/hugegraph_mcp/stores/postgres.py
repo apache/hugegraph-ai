@@ -17,8 +17,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any, Protocol
 
 from hugegraph_mcp.events import ResourceEvent
@@ -119,7 +122,6 @@ CREATE TABLE IF NOT EXISTS event_outbox (
 ALTER TABLE event_outbox
     ADD COLUMN IF NOT EXISTS txid BIGINT NOT NULL DEFAULT txid_current();
 
-CREATE INDEX IF NOT EXISTS idx_event_outbox_created ON event_outbox (seq);
 CREATE INDEX IF NOT EXISTS idx_event_outbox_created_at ON event_outbox (created_at);
 CREATE INDEX IF NOT EXISTS idx_event_outbox_txid ON event_outbox (seq, txid);
 """
@@ -145,6 +147,7 @@ class PostgresPlanStore:
     """Shared multi-instance PlanStore backed by PostgreSQL + transactional outbox."""
 
     _OUTBOX_ADVISORY_LOCK_KEY = 0x68675F6F75746278  # "hg_outbx"
+    _OUTBOX_PRUNE_LOCK_KEY = 0x68675F7072756E65  # "hg_prune"
 
     def __init__(
         self,
@@ -159,14 +162,23 @@ class PostgresPlanStore:
         self._pool = pool
         self._deployment_id = deployment_id or "default"
 
-    async def prepare(self) -> None:
+    @asynccontextmanager
+    async def _connection(self) -> AsyncIterator[AsyncDBConnection]:
         pool = self._require_pool()
         conn = await pool.acquire()
+        err: BaseException | None = None
         try:
+            yield conn
+        except BaseException as exc:
+            err = exc
+            raise
+        finally:
+            await pool.release(conn, err)
+
+    async def prepare(self) -> None:
+        async with self._connection() as conn:
             for statement in [stmt.strip() for stmt in POSTGRES_DDL.split(";") if stmt.strip()]:
                 await conn.execute(statement)
-        finally:
-            await pool.release(conn)
 
     def _require_pool(self) -> AsyncDBPool:
         if self._pool is None:
@@ -174,15 +186,11 @@ class PostgresPlanStore:
         return self._pool
 
     async def latest_outbox_seq(self) -> int:
-        pool = self._require_pool()
-        conn = await pool.acquire()
-        try:
+        async with self._connection() as conn:
             row = await conn.fetchone("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM event_outbox")
             if row and row.get("max_seq") is not None:
                 return int(row["max_seq"])
             return 0
-        finally:
-            await pool.release(conn)
 
     async def prune_outbox(
         self,
@@ -191,10 +199,13 @@ class PostgresPlanStore:
         max_rows: int = 10_000,
         batch_limit: int = 1000,
     ) -> int:
-        pool = self._require_pool()
-        conn = await pool.acquire()
-        err: BaseException | None = None
-        try:
+        async with self._connection() as conn:
+            lock_row = await conn.fetchone(
+                "SELECT pg_try_advisory_xact_lock(%s) AS locked",
+                (self._OUTBOX_PRUNE_LOCK_KEY,),
+            )
+            if not (lock_row and bool(lock_row.get("locked"))):
+                return 0
             cutoff_age = max(0.0, float(max_age_seconds))
             keep_rows = max(0, int(max_rows))
             batch = max(1, int(batch_limit))
@@ -218,11 +229,6 @@ class PostgresPlanStore:
                 (cutoff_age, keep_rows, batch),
             )
             return len(rows)
-        except BaseException as exc:
-            err = exc
-            raise
-        finally:
-            await pool.release(conn, err)
 
     async def fetch_outbox_since(
         self,
@@ -230,9 +236,7 @@ class PostgresPlanStore:
         *,
         limit: int = 100,
     ) -> list[tuple[int, ResourceEvent]]:
-        pool = self._require_pool()
-        conn = await pool.acquire()
-        try:
+        async with self._connection() as conn:
             rows = await conn.fetchall(
                 """
                 SELECT seq, event_id, deployment, graphspace, graph, uri, kind,
@@ -257,19 +261,15 @@ class PostgresPlanStore:
                             graph=r["graph"],
                             uri=r["uri"],
                             kind=r["kind"],
-                            resource_version=int(r["resource_version"]),
+                            resource_version=seq,
                             created_at=float(r.get("created_at") or time.time()),
                         ),
                     )
                 )
             return results
-        finally:
-            await pool.release(conn)
 
     async def create(self, plan: WritePlan, actor: Actor) -> PlanView:
-        pool = self._require_pool()
-        conn = await pool.acquire()
-        try:
+        async with self._connection() as conn:
             payload_json = canonical_plan_json(plan)
             graphspace = plan.graph_target.graphspace or "DEFAULT"
             await conn.execute(
@@ -313,16 +313,10 @@ class PostgresPlanStore:
                     ),
                 )
             return await self._read_with_conn(conn, plan.plan_id, actor)
-        finally:
-            await pool.release(conn)
 
     async def read(self, plan_id: str, actor: Actor) -> PlanView:
-        pool = self._require_pool()
-        conn = await pool.acquire()
-        try:
+        async with self._connection() as conn:
             return await self._read_with_conn(conn, plan_id, actor)
-        finally:
-            await pool.release(conn)
 
     async def _read_with_conn(self, conn: AsyncDBConnection, plan_id: str, actor: Actor) -> PlanView:
         row = await conn.fetchone(
@@ -377,9 +371,7 @@ class PostgresPlanStore:
         holder: str,
         ttl_s: int = 30,
     ) -> Lease:
-        pool = self._require_pool()
-        conn = await pool.acquire()
-        try:
+        async with self._connection() as conn:
             row = await conn.fetchone(
                 """
                 UPDATE write_plans
@@ -412,13 +404,9 @@ class PostgresPlanStore:
                 expires_at=float(row["lease_expires_at"]),
                 plan_version=int(row["version"]),
             )
-        finally:
-            await pool.release(conn)
 
     async def renew(self, lease: Lease, actor: Actor, ttl_s: int = 30) -> Lease:
-        pool = self._require_pool()
-        conn = await pool.acquire()
-        try:
+        async with self._connection() as conn:
             row = await conn.fetchone(
                 """
                 UPDATE write_plans
@@ -445,8 +433,6 @@ class PostgresPlanStore:
                 expires_at=float(row["lease_expires_at"]),
                 plan_version=lease.plan_version,
             )
-        finally:
-            await pool.release(conn)
 
     async def record_operation(
         self,
@@ -456,9 +442,7 @@ class PostgresPlanStore:
         expected_version: int,
         receipt: ApplyReceipt,
     ) -> PlanView:
-        pool = self._require_pool()
-        conn = await pool.acquire()
-        try:
+        async with self._connection() as conn:
             plan_row = await conn.fetchone(
                 """
                 UPDATE write_plans
@@ -493,8 +477,6 @@ class PostgresPlanStore:
                 (receipt.status.value, json.dumps(receipt_payload), lease.plan_id, operation_id),
             )
             return await self._read_with_conn(conn, lease.plan_id, actor)
-        finally:
-            await pool.release(conn)
 
     async def finish(
         self,
@@ -648,9 +630,7 @@ class PostgresPlanStore:
         )
 
     async def get_full_plan(self, plan_id: str, actor: Actor) -> WritePlan | None:
-        pool = self._require_pool()
-        conn = await pool.acquire()
-        try:
+        async with self._connection() as conn:
             row = await conn.fetchone(
                 """
                 SELECT payload_json, status
@@ -662,13 +642,9 @@ class PostgresPlanStore:
             if row is None:
                 return None
             return self._rehydrate_plan(row["payload_json"], row["status"])
-        finally:
-            await pool.release(conn)
 
     async def get_full_plan_record(self, plan_id: str, actor: Actor) -> dict[str, Any] | None:
-        pool = self._require_pool()
-        conn = await pool.acquire()
-        try:
+        async with self._connection() as conn:
             row = await conn.fetchone(
                 """
                 SELECT plan_id, tool_name, payload_json, payload_digest, status,
@@ -731,8 +707,6 @@ class PostgresPlanStore:
                 "reconciliation_required": row["status"] in (PlanStatus.UNKNOWN.value, PlanStatus.LEGACY_UNKNOWN.value),
                 "operations": operations,
             }
-        finally:
-            await pool.release(conn)
 
     async def list_plans(
         self,
@@ -741,9 +715,7 @@ class PostgresPlanStore:
         status: str | None = None,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
-        pool = self._require_pool()
-        conn = await pool.acquire()
-        try:
+        async with self._connection() as conn:
             params: list[Any] = [actor.issuer, actor.tenant, actor.subject]
             status_clause = ""
             if status is not None:
@@ -777,8 +749,6 @@ class PostgresPlanStore:
                 }
                 for r in rows
             ]
-        finally:
-            await pool.release(conn)
 
     async def transition_plan_status(
         self,
@@ -1311,12 +1281,8 @@ class PostgresPlanStore:
             await pool.release(conn, err)
 
     async def check_ready(self) -> None:
-        pool = self._require_pool()
-        conn = await pool.acquire()
-        try:
+        async with self._connection() as conn:
             await conn.fetchone("SELECT 1 AS ok")
-        finally:
-            await pool.release(conn)
 
     async def close(self) -> None:
         if self._pool is not None:
@@ -1334,6 +1300,8 @@ def _create_psycopg_pool(dsn: str) -> AsyncDBPool:
         ) from exc
 
     raw_pool = AsyncConnectionPool(conninfo=dsn, kwargs={"row_factory": dict_row}, open=False)
+    open_lock = asyncio.Lock()
+    pool_opened = False
 
     class _PsycopgConnectionWrapper:
         def __init__(self, raw_conn: Any, ctx: Any, tx_ctx: Any) -> None:
@@ -1356,12 +1324,20 @@ def _create_psycopg_pool(dsn: str) -> AsyncDBPool:
 
     class _PsycopgPoolAdapter:
         async def acquire(self) -> AsyncDBConnection:
-            if not raw_pool._opened:
-                await raw_pool.open()
+            nonlocal pool_opened
+            if not pool_opened:
+                async with open_lock:
+                    if not pool_opened:
+                        await raw_pool.open()
+                        pool_opened = True
             ctx = raw_pool.connection()
             raw_conn = await ctx.__aenter__()
             tx_ctx = raw_conn.transaction()
-            await tx_ctx.__aenter__()
+            try:
+                await tx_ctx.__aenter__()
+            except BaseException:
+                await ctx.__aexit__(*sys.exc_info())
+                raise
             return _PsycopgConnectionWrapper(raw_conn, ctx, tx_ctx)
 
         async def release(self, conn: AsyncDBConnection, exc: BaseException | None = None) -> None:
@@ -1409,7 +1385,10 @@ class PostgresSyncPlanStore:
         async def _ephemeral():
             if self._pg_store._pool is not None:
                 return await fn(self._pg_store)
-            temp_store = PostgresPlanStore(self._pg_store._dsn)
+            temp_store = PostgresPlanStore(
+                self._pg_store._dsn,
+                deployment_id=self._pg_store._deployment_id,
+            )
             try:
                 await temp_store.prepare()
                 return await fn(temp_store)

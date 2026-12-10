@@ -123,7 +123,7 @@ With default `HUGEGRAPH_MCP_CORE_PROFILE=compat`, the `core` toolset registers 2
 | `list_write_plans_tool` | core | List actor-owned durable write plans ordered by most recent first |
 | `cancel_write_plan_tool` | core | Cancel an unexecuted `ISSUED` write plan by transitioning it to `EXPIRED` |
 | `reconcile_write_tool` | core | Reconcile `UNKNOWN` or `PARTIAL` outcomes by `plan_id` using read-only checks |
-| `prepare_write_tool` | lean (`3.0`) | Unified dry-run planner for `schema`, `import`, `mutate`, and `delete` writes |
+| `prepare_write_tool` | lean (`3.0`) | Unified dry-run planner for `schema`, `import`, `properties`, and `delete` writes |
 | `validate_schema_tool` | lean (`3.0`) | Validate inline JSON or an `artifact_id`. With `hugegraph-llm-sdk`, the result has `validation_scope="schema_structure"`. Standalone installs check required collections and references and return `validation_scope="limited_fallback"`. |
 | `retrieve_context_tool` | lean (`3.0`) | Graph/vector/hybrid evidence retrieval via HugeGraph-AI `/v1/retrieve-context` (`HUGEGRAPH_MCP_ALLOW_AI=true`) |
 
@@ -181,9 +181,10 @@ Failures set `ok=false`; `error.type` is a stable machine-readable code and `err
 ## Toolset Naming and Migration
 
 `core` and `legacy` select groups of tools within one package. They are not
-package releases, HugeGraph Server versions, or MCP protocol versions. Both
-toolsets report `mcp_tool_contract_version="2.0"`; selecting a smaller toolset
-does not change that contract version.
+package releases, HugeGraph Server versions, or MCP protocol versions. Under
+the default `compat` profile, both `core` and `legacy` report
+`mcp_tool_contract_version="2.0"`; selecting `HUGEGRAPH_MCP_CORE_PROFILE=lean`
+reports `mcp_tool_contract_version="3.0"`.
 
 For deployments upgrading from `1.7.1`:
 
@@ -253,7 +254,7 @@ Structured reads remain available. `generate_gremlin_tool(execute=false)` additi
 | `HUGEGRAPH_PASSWORD` | empty | HugeGraph password |
 | `HUGEGRAPH_MCP_TOOLSET` | `core` | `core` or `legacy`; empty/unknown values prevent startup |
 | `HUGEGRAPH_MCP_CORE_PROFILE` | `compat` | `compat` (`2.0`, 24 tools) or `lean` (`3.0`, capability-filtered tools + `prepare_write_tool`/`validate_schema_tool`/`retrieve_context_tool`) |
-| `HUGEGRAPH_MCP_CONFIRMATION_MODE` | `manual` | `manual` or `elicitation` (requires interactive MCP stdio elicitation before `confirm_write_tool`) |
+| `HUGEGRAPH_MCP_CONFIRMATION_MODE` | `manual` | `manual` or `elicitation` (stdio-only: requires interactive MCP elicitation before `confirm_write_tool`, keeps approval records in memory, and disables legacy direct-confirm and direct admin write paths) |
 | `HUGEGRAPH_MCP_READONLY` | `true` | Disable all controlled writes when true |
 | `HUGEGRAPH_MCP_ALLOW_AI` | `false` | Allow HugeGraph-AI calls |
 | `HUGEGRAPH_MCP_ADMIN_MODE` | `false` | Enable eligible admin/debug tools |
@@ -271,19 +272,19 @@ Structured reads remain available. `generate_gremlin_tool(execute=false)` additi
 | `HUGEGRAPH_MCP_PLAN_STORE` | `sqlite` | Durable plan-store backend (`sqlite` or `postgres`) |
 | `HUGEGRAPH_MCP_PLAN_STORE_DSN` | unset | PostgreSQL connection DSN (required when `HUGEGRAPH_MCP_PLAN_STORE=postgres`) |
 | `HUGEGRAPH_MCP_WRITE_INSTANCE_COUNT` | `1` | Declared count of write-capable MCP instances; SQLite requires exactly one |
-| `HUGEGRAPH_MCP_STATE_DIR` | `$XDG_STATE_HOME/hugegraph-mcp` or `~/.local/state/hugegraph-mcp` | Directory for the SQLite plan store and `LocalArtifactStore` (`artifacts/`); must be a shared RWX volume in multi-instance deployments |
+| `HUGEGRAPH_MCP_STATE_DIR` | `$XDG_STATE_HOME/hugegraph-mcp` or `~/.local/state/hugegraph-mcp` | Directory for the SQLite plan store (`write_plans.sqlite3`), legacy confirmation cache (`confirmations.sqlite3`, single-instance/local), and `LocalArtifactStore` (`artifacts/`); mount a shared RWX volume for `artifacts/` in multi-instance PostgreSQL deployments |
 | `HUGEGRAPH_MCP_TRANSPORT` | `stdio` | MCP transport (`stdio`, `http`, `streamable-http`, or `sse`) |
 | `HUGEGRAPH_MCP_HTTP_HOST` | `127.0.0.1` | Bind host for HTTP/SSE transports |
 | `HUGEGRAPH_MCP_HTTP_PORT` | `8000` | Bind port for HTTP/SSE transports; range `1..65535` |
 | `HUGEGRAPH_MCP_HTTP_PATH` | `/mcp` | Endpoint path for HTTP transport |
 | `HUGEGRAPH_MCP_REQUIRE_AUTH` | `true` | Require Bearer authentication on HTTP/SSE transports (`0`/`false`/`no` disables auth; `/healthz` and `/readyz` remain unauthenticated) |
 | `HUGEGRAPH_MCP_BEARER_SECRET` | unset | Optional static shared-secret Bearer token for HTTP/SSE transports (takes precedence over OAuth2/JWKS when set) |
-| `HUGEGRAPH_MCP_BEARER_SCOPES` | `mcp:read,mcp:write` | Comma-separated scopes granted to requests authenticated via `HUGEGRAPH_MCP_BEARER_SECRET` |
+| `HUGEGRAPH_MCP_BEARER_SCOPES` | `mcp:read,mcp:write` | Comma-separated scopes granted to requests authenticated via `HUGEGRAPH_MCP_BEARER_SECRET` (include `mcp:admin` to authorize HTTP admin tools) |
 | `HUGEGRAPH_MCP_DEPLOYMENT` | `default` | Deployment identifier used in MCP Resource URIs |
 | `HUGEGRAPH_MCP_EVENT_BUS` | `memory` | In-process event bus backend for resource invalidation notifications |
 | `HUGEGRAPH_MCP_GRAPH_ROUTES` | unset | JSON route definitions. Public graph tools use the `default` route's connection and enforce its tenant, scope and readonly policy. The global readonly setting also applies. Tool arguments do not select other aliases. |
 | `HUGEGRAPH_MCP_OAUTH_ISSUER` | unset | Expected OAuth2/OIDC token `iss` claim for bearer verification |
-| `HUGEGRAPH_MCP_OAUTH_AUDIENCE` | unset | Expected OAuth2/OIDC token `aud` claim |
+| `HUGEGRAPH_MCP_OAUTH_AUDIENCE` | unset | Expected OAuth2/OIDC token `aud` claim (required for fail-closed verification when OAuth/JWKS is configured) |
 | `HUGEGRAPH_MCP_OAUTH_JWKS_URL` | unset | Remote JWKS URL for RS256/ES256 bearer token verification |
 | `HUGEGRAPH_MCP_OAUTH_JWKS_JSON` | unset | Inline JWKS JSON string (takes precedence over remote fetch when set) |
 
@@ -293,7 +294,7 @@ Recommended defaults are `HUGEGRAPH_MCP_READONLY=true`, `HUGEGRAPH_MCP_ALLOW_AI=
 
 ### AI Service Configuration
 
-To enable AI-backed tools (`search_vid_embeddings_tool`, `refresh_vid_embeddings_tool`, `extract_graph_data_tool`, `design_schema_tool`, `generate_gremlin_tool`):
+To enable AI-backed tools (`search_vid_embeddings_tool`, `refresh_vid_embeddings_tool`, `extract_graph_data_tool`, `generate_gremlin_tool`, and `retrieve_context_tool` in `lean` profile; `design_schema_tool` only reads live schema and does not call HugeGraph-AI):
 
 1. Set `HUGEGRAPH_MCP_ALLOW_AI=true`, `HUGEGRAPH_AI_URL`, and `HUGEGRAPH_AI_TOKEN` (if bearer auth is enabled) on MCP.
 2. Configure `GRAPH_URL`, `GRAPH_NAME`, and `GRAPH_SPACE` directly on the HugeGraph-AI service so they point to the same target graph as MCP (an unset or blank `GRAPH_SPACE` maps to `DEFAULT`; `HUGEGRAPH_AI_GRAPH_URL` is ignored).

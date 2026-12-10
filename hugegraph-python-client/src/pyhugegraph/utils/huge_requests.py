@@ -16,8 +16,12 @@
 # under the License.
 
 
+import contextlib
 import logging
+import socket
+import threading
 import time
+import zlib
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
@@ -28,6 +32,7 @@ import urllib3
 from requests.adapters import HTTPAdapter
 from requests.structures import CaseInsensitiveDict
 from urllib3.util.retry import Retry
+from urllib3.util.timeout import Timeout as Urllib3Timeout
 
 from pyhugegraph.utils.authentication import request_auth
 from pyhugegraph.utils.compat import ServerAdapter
@@ -58,7 +63,189 @@ _REQUEST_MAX_RESPONSE_BYTES: ContextVar[int | None] = ContextVar("hugegraph_requ
 _REQUEST_DEADLINE: ContextVar[float | None] = ContextVar("hugegraph_request_deadline", default=None)
 
 
+class _DeadlineHTTPConnectionMixin:
+    """Enforce hard wall-clock deadline even while parsing slow-trickle response headers."""
+
+    def getresponse(self):
+        deadline = _REQUEST_DEADLINE.get()
+        if deadline is None:
+            return super().getresponse()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            self.close()
+            raise urllib3.exceptions.ReadTimeoutError(None, "", "Response exceeded total deadline")
+        sock = getattr(self, "sock", None)
+        timed_out = threading.Event()
+
+        def _abort() -> None:
+            timed_out.set()
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+                with contextlib.suppress(OSError):
+                    sock.close()
+
+        timer = threading.Timer(remaining, _abort)
+        timer.daemon = True
+        timer.start()
+        try:
+            resp = super().getresponse()
+        except Exception as exc:
+            if timed_out.is_set() or time.monotonic() > deadline:
+                raise urllib3.exceptions.ReadTimeoutError(None, "", "Response headers exceeded total deadline") from exc
+            raise
+        finally:
+            timer.cancel()
+        if timed_out.is_set() or time.monotonic() > deadline:
+            with contextlib.suppress(Exception):
+                resp.close()
+            raise urllib3.exceptions.ReadTimeoutError(None, "", "Response headers exceeded total deadline")
+        return resp
+
+
+class _DeadlineHTTPConnection(_DeadlineHTTPConnectionMixin, urllib3.connection.HTTPConnection):
+    pass
+
+
+class _DeadlineHTTPSConnection(_DeadlineHTTPConnectionMixin, urllib3.connection.HTTPSConnection):
+    pass
+
+
+class _DeadlineHTTPConnectionPool(urllib3.HTTPConnectionPool):
+    ConnectionCls = _DeadlineHTTPConnection
+
+
+class _DeadlineHTTPSConnectionPool(urllib3.HTTPSConnectionPool):
+    ConnectionCls = _DeadlineHTTPSConnection
+
+
+class _DeadlineRetry(Retry):
+    """Retry policy that respects the active request wall-clock deadline."""
+
+    def increment(self, *args, **kwargs):
+        deadline = _REQUEST_DEADLINE.get()
+        if deadline is not None and time.monotonic() >= deadline:
+            error = kwargs.get("error") or (args[3] if len(args) > 3 else None)
+            if isinstance(error, Exception):
+                raise error
+            raise urllib3.exceptions.ReadTimeoutError(
+                kwargs.get("pool"),
+                kwargs.get("url") or "",
+                "Request deadline exceeded before retry",
+            )
+        return super().increment(*args, **kwargs)
+
+    def sleep(self, response=None) -> None:
+        deadline = _REQUEST_DEADLINE.get()
+        if deadline is None:
+            super().sleep(response=response)
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise urllib3.exceptions.ReadTimeoutError(None, "", "Request deadline exceeded before retry sleep")
+        backoff = self.get_backoff_time()
+        if backoff > 0:
+            if backoff >= remaining:
+                raise urllib3.exceptions.ReadTimeoutError(None, "", "Request deadline exceeded during retry backoff")
+            time.sleep(backoff)
+
+
+class _BoundedStreamDecompressor:
+    """Incrementally decompress gzip/deflate wire streams with a hard output byte cap."""
+
+    def __init__(self, encoding: str) -> None:
+        self._encoding = encoding
+        self._mode = "identity"
+        self._decompressor: Any = None
+        self._deflate_started = False
+        if encoding in {"", "identity"}:
+            self._mode = "identity"
+        elif encoding in {"gzip", "x-gzip"}:
+            self._mode = "gzip"
+            self._decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        elif encoding == "deflate":
+            self._mode = "deflate"
+            self._decompressor = zlib.decompressobj(zlib.MAX_WBITS)
+        else:
+            raise requests.exceptions.ContentDecodingError(
+                f"Unsupported Content-Encoding {encoding!r} under bounded response guard"
+            )
+
+    def feed(
+        self,
+        chunk: bytes,
+        *,
+        buf: bytearray,
+        max_bytes: int | None,
+        deadline: float | None,
+    ) -> None:
+        if not chunk:
+            return
+        if self._mode == "identity":
+            buf.extend(chunk)
+            if max_bytes is not None and len(buf) > max_bytes:
+                raise ResponseTooLargeError(max_bytes, actual_bytes=len(buf))
+            return
+
+        data = chunk
+        while data:
+            if deadline is not None and time.monotonic() > deadline:
+                raise requests.exceptions.ReadTimeout("Response exceeded total deadline")
+            max_len = (max_bytes - len(buf)) + 1 if max_bytes is not None else 0
+            try:
+                out = self._decompressor.decompress(data, max_len)
+                self._deflate_started = True
+            except zlib.error as exc:
+                if self._mode == "deflate" and not self._deflate_started:
+                    # RFC 7230 fallback for raw deflate streams without zlib header.
+                    self._decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                    self._deflate_started = True
+                    try:
+                        out = self._decompressor.decompress(data, max_len)
+                    except zlib.error as raw_exc:
+                        raise requests.exceptions.ContentDecodingError(raw_exc) from raw_exc
+                else:
+                    raise requests.exceptions.ContentDecodingError(exc) from exc
+            if out:
+                buf.extend(out)
+            if max_bytes is not None and (len(buf) > max_bytes or self._decompressor.unconsumed_tail):
+                raise ResponseTooLargeError(max_bytes, actual_bytes=len(buf))
+            if self._mode == "gzip" and self._decompressor.eof and self._decompressor.unused_data:
+                data = self._decompressor.unused_data
+                self._decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            else:
+                break
+
+    def finish(
+        self,
+        *,
+        buf: bytearray,
+        max_bytes: int | None,
+        deadline: float | None,
+    ) -> None:
+        if self._mode == "identity" or self._decompressor is None:
+            return
+        if deadline is not None and time.monotonic() > deadline:
+            raise requests.exceptions.ReadTimeout("Response exceeded total deadline")
+        max_len = (max_bytes - len(buf)) + 1 if max_bytes is not None else 0
+        try:
+            tail = self._decompressor.flush(max_len) if max_len > 0 else self._decompressor.flush()
+        except zlib.error as exc:
+            raise requests.exceptions.ContentDecodingError(exc) from exc
+        if tail:
+            buf.extend(tail)
+        if max_bytes is not None and (len(buf) > max_bytes or self._decompressor.unconsumed_tail):
+            raise ResponseTooLargeError(max_bytes, actual_bytes=len(buf))
+
+
 class _RetryAdapter(HTTPAdapter):
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+        self.poolmanager.pool_classes_by_scheme = {
+            "http": _DeadlineHTTPConnectionPool,
+            "https": _DeadlineHTTPSConnectionPool,
+        }
+
     def __copy__(self):
         # HTTPAdapter's pickle hooks recreate pools; bypass them for this
         # request-local policy copy and retain the original pool ownership.
@@ -70,9 +257,46 @@ class _RetryAdapter(HTTPAdapter):
         # Requests has no per-request retry option. A context-local policy and a
         # shallow adapter copy retain the same pools without mutating other calls.
         adapter = self
+        deadline = _REQUEST_DEADLINE.get()
         if not _REQUEST_RETRIES.get():
             adapter = copy(self)
             adapter.max_retries = Retry(total=0)
+        elif deadline is not None and isinstance(self.max_retries, Retry):
+            adapter = copy(self)
+            adapter.max_retries = _DeadlineRetry(
+                total=self.max_retries.total,
+                read=self.max_retries.read,
+                connect=self.max_retries.connect,
+                backoff_factor=self.max_retries.backoff_factor,
+                status_forcelist=self.max_retries.status_forcelist,
+                raise_on_status=self.max_retries.raise_on_status,
+            )
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise requests.exceptions.ReadTimeout("Request deadline exceeded before dispatch", request=request)
+            raw_timeout = kwargs.get("timeout")
+            if isinstance(raw_timeout, tuple) and len(raw_timeout) == 2:
+                connect_t = min(float(raw_timeout[0]), remaining)
+                read_t = min(float(raw_timeout[1]), remaining)
+            elif isinstance(raw_timeout, int | float):
+                connect_t = min(float(raw_timeout), remaining)
+                read_t = connect_t
+            elif isinstance(raw_timeout, Urllib3Timeout):
+                connect_t = (
+                    min(float(raw_timeout.connect_timeout), remaining)
+                    if isinstance(raw_timeout.connect_timeout, int | float)
+                    else remaining
+                )
+                read_t = (
+                    min(float(raw_timeout.read_timeout), remaining)
+                    if isinstance(raw_timeout.read_timeout, int | float)
+                    else remaining
+                )
+            else:
+                connect_t = remaining
+                read_t = remaining
+            kwargs["timeout"] = Urllib3Timeout(total=remaining, connect=connect_t, read=read_t)
         return HTTPAdapter.send(adapter, request, *args, **kwargs)
 
 
@@ -204,11 +428,19 @@ class HGraphSession:
             raise ValueError("deadline_seconds must be positive")
         tokens: list[tuple[ContextVar[Any], Any]] = []
         if max_response_bytes is not None:
-            tokens.append((_REQUEST_MAX_RESPONSE_BYTES, _REQUEST_MAX_RESPONSE_BYTES.set(max_response_bytes)))
+            existing_max = _REQUEST_MAX_RESPONSE_BYTES.get()
+            tightened_max = max_response_bytes if existing_max is None else min(existing_max, max_response_bytes)
+            tokens.append((_REQUEST_MAX_RESPONSE_BYTES, _REQUEST_MAX_RESPONSE_BYTES.set(tightened_max)))
         if deadline_seconds is not None:
-            tokens.append((_REQUEST_DEADLINE, _REQUEST_DEADLINE.set(time.monotonic() + deadline_seconds)))
+            candidate_deadline = time.monotonic() + deadline_seconds
+            existing_deadline = _REQUEST_DEADLINE.get()
+            tightened_deadline = (
+                candidate_deadline if existing_deadline is None else min(existing_deadline, candidate_deadline)
+            )
+            tokens.append((_REQUEST_DEADLINE, _REQUEST_DEADLINE.set(tightened_deadline)))
         if retries is not None:
-            tokens.append((_REQUEST_RETRIES, _REQUEST_RETRIES.set(retries)))
+            effective_retries = False if _REQUEST_RETRIES.get() is False else bool(retries)
+            tokens.append((_REQUEST_RETRIES, _REQUEST_RETRIES.set(effective_retries)))
         try:
             yield
         finally:
@@ -236,10 +468,18 @@ class HGraphSession:
         auth = request_auth(headers, self._auth)
         timeout = kwargs.pop("timeout", self._timeout)
 
-        effective_max_bytes = (
-            max_response_bytes if max_response_bytes is not None else _REQUEST_MAX_RESPONSE_BYTES.get()
-        )
-        effective_retries = _REQUEST_RETRIES.get() if retries is None else retries
+        ctx_max_bytes = _REQUEST_MAX_RESPONSE_BYTES.get()
+        if max_response_bytes is not None:
+            if max_response_bytes <= 0:
+                raise ValueError("max_response_bytes must be positive")
+            effective_max_bytes: int | None = (
+                max_response_bytes if ctx_max_bytes is None else min(ctx_max_bytes, max_response_bytes)
+            )
+        else:
+            effective_max_bytes = ctx_max_bytes
+
+        ctx_retries = _REQUEST_RETRIES.get()
+        effective_retries = ctx_retries if retries is None else (False if ctx_retries is False else bool(retries))
         effective_deadline = _REQUEST_DEADLINE.get()
         if deadline_seconds is not None:
             if deadline_seconds <= 0:
@@ -263,6 +503,7 @@ class HGraphSession:
         if effective_max_bytes is not None:
             if effective_max_bytes <= 0:
                 raise ValueError("max_response_bytes must be positive")
+            headers.setdefault("Accept-Encoding", "gzip, deflate")
             kwargs["stream"] = True
             kwargs["allow_redirects"] = False
         elif effective_deadline is not None:
@@ -270,6 +511,7 @@ class HGraphSession:
             kwargs["allow_redirects"] = False
 
         policy = _REQUEST_RETRIES.set(effective_retries)
+        deadline_token = _REQUEST_DEADLINE.set(effective_deadline) if effective_deadline is not None else None
         try:
             response: requests.Response = getattr(self._session, method.lower())(
                 url,
@@ -280,14 +522,26 @@ class HGraphSession:
             )
             if effective_max_bytes is not None or effective_deadline is not None:
                 try:
+                    raw_headers = response.headers if hasattr(response, "headers") else {}
+                    content_encoding = str(raw_headers.get("Content-Encoding") or "").strip().lower()
+                    is_compressed = content_encoding not in {"", "identity"}
+                    max_raw_bytes = (
+                        None
+                        if effective_max_bytes is None
+                        else (
+                            max(effective_max_bytes * 2, effective_max_bytes + 4096)
+                            if is_compressed
+                            else effective_max_bytes
+                        )
+                    )
                     if effective_max_bytes is not None:
-                        raw_cl = response.headers.get("Content-Length") if hasattr(response, "headers") else None
+                        raw_cl = raw_headers.get("Content-Length")
                         if raw_cl is not None:
                             try:
                                 cl_val = int(raw_cl)
                             except (TypeError, ValueError):
                                 cl_val = None
-                            if cl_val is not None and cl_val > effective_max_bytes:
+                            if cl_val is not None and max_raw_bytes is not None and cl_val > max_raw_bytes:
                                 raise ResponseTooLargeError(effective_max_bytes, actual_bytes=cl_val)
                     buf = bytearray()
                     if effective_deadline is not None:
@@ -296,20 +550,39 @@ class HGraphSession:
                     raw_stream = getattr(response, "raw", None)
                     read1_fn = getattr(raw_stream, "read1", None) if raw_stream is not None else None
                     if callable(read1_fn) and hasattr(raw_stream, "decode_content"):
+                        decompressor = _BoundedStreamDecompressor(content_encoding)
+                        raw_bytes_read = 0
                         while True:
                             if effective_deadline is not None:
                                 _tighten_response_socket_timeout(response, effective_deadline)
                             try:
-                                chunk = read1_fn(chunk_limit, decode_content=True)
-                            except urllib3.exceptions.ReadTimeoutError as exc:
+                                chunk = read1_fn(chunk_limit, decode_content=False)
+                            except (urllib3.exceptions.ReadTimeoutError, TimeoutError) as exc:
                                 raise requests.exceptions.ReadTimeout(exc, response=response) from exc
+                            except urllib3.exceptions.ProtocolError as exc:
+                                raise requests.exceptions.ChunkedEncodingError(exc) from exc
+                            except urllib3.exceptions.DecodeError as exc:
+                                raise requests.exceptions.ContentDecodingError(exc) from exc
+                            except urllib3.exceptions.SSLError as exc:
+                                raise requests.exceptions.SSLError(exc) from exc
                             if effective_deadline is not None and time.monotonic() > effective_deadline:
                                 raise requests.exceptions.ReadTimeout("Response exceeded total deadline")
                             if not chunk:
                                 break
-                            buf.extend(chunk)
-                            if effective_max_bytes is not None and len(buf) > effective_max_bytes:
-                                raise ResponseTooLargeError(effective_max_bytes, actual_bytes=len(buf))
+                            raw_bytes_read += len(chunk)
+                            if max_raw_bytes is not None and raw_bytes_read > max_raw_bytes:
+                                raise ResponseTooLargeError(effective_max_bytes, actual_bytes=raw_bytes_read)
+                            decompressor.feed(
+                                chunk,
+                                buf=buf,
+                                max_bytes=effective_max_bytes,
+                                deadline=effective_deadline,
+                            )
+                        decompressor.finish(
+                            buf=buf,
+                            max_bytes=effective_max_bytes,
+                            deadline=effective_deadline,
+                        )
                     else:
                         for chunk in response.iter_content(chunk_size=chunk_limit):
                             if effective_deadline is not None and time.monotonic() > effective_deadline:
@@ -328,6 +601,8 @@ class HGraphSession:
                 finally:
                     response.close()
         finally:
+            if deadline_token is not None:
+                _REQUEST_DEADLINE.reset(deadline_token)
             _REQUEST_RETRIES.reset(policy)
         if log.isEnabledFor(logging.DEBUG):
             log.debug(

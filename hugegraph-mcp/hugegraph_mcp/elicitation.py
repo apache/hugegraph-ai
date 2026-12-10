@@ -17,6 +17,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import secrets
+import threading
 import time
 from typing import Any
 
@@ -35,6 +38,52 @@ from hugegraph_mcp.target_context import resolve_target_from_config, target_mism
 from hugegraph_mcp.write_plan import PlanStatus
 
 _CONFIRM_INPUT_KEY = "confirm"
+_CHALLENGE_LOCK = threading.Lock()
+_PENDING_CHALLENGES: dict[str, dict[str, Any]] = {}
+_MAX_PENDING_CHALLENGES = 1024
+
+
+def _prune_expired_challenges_locked(now_mono: float) -> None:
+    expired = [cid for cid, item in _PENDING_CHALLENGES.items() if item["deadline_mono"] <= now_mono]
+    for cid in expired:
+        _PENDING_CHALLENGES.pop(cid, None)
+    while len(_PENDING_CHALLENGES) >= _MAX_PENDING_CHALLENGES:
+        oldest_key = next(iter(_PENDING_CHALLENGES))
+        _PENDING_CHALLENGES.pop(oldest_key, None)
+
+
+def _issue_challenge(
+    *,
+    plan_id: str,
+    payload_digest: str,
+    actor_key: str,
+    target: tuple[str, str, str, str],
+    expires_at: int,
+    timeout_seconds: float,
+) -> tuple[str, float]:
+    now_wall = time.time()
+    now_mono = time.monotonic()
+    challenge_id = secrets.token_urlsafe(24)
+    with _CHALLENGE_LOCK:
+        _prune_expired_challenges_locked(now_mono)
+        _PENDING_CHALLENGES[challenge_id] = {
+            "plan_id": plan_id,
+            "payload_digest": payload_digest,
+            "actor_key": actor_key,
+            "target": list(target),
+            "expires_at": expires_at,
+            "requested_at": now_wall,
+            "deadline_mono": now_mono + max(0.0, float(timeout_seconds)),
+        }
+    return challenge_id, now_wall
+
+
+def _consume_challenge(challenge_id: str) -> dict[str, Any] | None:
+    now_mono = time.monotonic()
+    with _CHALLENGE_LOCK:
+        entry = _PENDING_CHALLENGES.pop(challenge_id, None)
+        _prune_expired_challenges_locked(now_mono)
+    return entry
 
 
 def _is_modern_protocol_context(ctx: Any) -> bool:
@@ -64,6 +113,7 @@ def _client_supports_elicitation(ctx: Any) -> bool:
 
 def _build_request_state(
     *,
+    challenge_id: str,
     plan_id: str,
     payload_digest: str,
     actor_key: str,
@@ -73,6 +123,7 @@ def _build_request_state(
 ) -> str:
     return json.dumps(
         {
+            "challenge_id": challenge_id,
             "plan_id": plan_id,
             "payload_digest": payload_digest,
             "actor_key": actor_key,
@@ -203,13 +254,22 @@ async def confirm_plan_via_elicitation(
             from fastmcp.server.elicitation import parse_elicit_response_type
 
             elicit_cfg = parse_elicit_response_type(bool)
-            state_blob = _build_request_state(
+            challenge_id, requested_at = _issue_challenge(
                 plan_id=plan.plan_id,
                 payload_digest=plan.payload_digest,
                 actor_key=effective_actor.principal_key,
                 target=resolved.as_tuple(),
                 expires_at=plan.expires_at,
-                requested_at=time.time(),
+                timeout_seconds=timeout_seconds,
+            )
+            state_blob = _build_request_state(
+                challenge_id=challenge_id,
+                plan_id=plan.plan_id,
+                payload_digest=plan.payload_digest,
+                actor_key=effective_actor.principal_key,
+                target=resolved.as_tuple(),
+                expires_at=plan.expires_at,
+                requested_at=requested_at,
             )
             return (
                 False,
@@ -232,11 +292,19 @@ async def confirm_plan_via_elicitation(
             state = json.loads(raw_state) if isinstance(raw_state, str) else None
         except json.JSONDecodeError:
             state = None
-        if not isinstance(state, dict) or (
-            state.get("plan_id") != plan.plan_id
+        challenge_id = state.get("challenge_id") if isinstance(state, dict) else None
+        challenge = _consume_challenge(challenge_id) if isinstance(challenge_id, str) and challenge_id else None
+        if (
+            not isinstance(state, dict)
+            or challenge is None
+            or state.get("plan_id") != plan.plan_id
             or state.get("payload_digest") != plan.payload_digest
             or state.get("actor_key") != effective_actor.principal_key
             or state.get("target") != list(resolved.as_tuple())
+            or challenge["plan_id"] != plan.plan_id
+            or challenge["payload_digest"] != plan.payload_digest
+            or challenge["actor_key"] != effective_actor.principal_key
+            or challenge["target"] != list(resolved.as_tuple())
         ):
             return (
                 False,
@@ -250,7 +318,23 @@ async def confirm_plan_via_elicitation(
                 None,
             )
         requested_at = state.get("requested_at")
-        if isinstance(requested_at, int | float) and (time.time() - float(requested_at)) > timeout_seconds:
+        if (
+            isinstance(requested_at, bool)
+            or not isinstance(requested_at, int | float)
+            or not math.isfinite(float(requested_at))
+        ):
+            return (
+                False,
+                envelope_err(
+                    ErrorType.WRITE_CONFLICT,
+                    "Confirmation state contains an invalid timestamp.",
+                    retryable=False,
+                    source="confirm_write_tool",
+                    details={"reason_code": "ELICITATION_STATE_MISMATCH"},
+                ),
+                None,
+            )
+        if time.monotonic() > challenge["deadline_mono"] or (time.time() - float(requested_at)) > timeout_seconds:
             return (
                 False,
                 envelope_err(
@@ -339,8 +423,44 @@ async def confirm_plan_via_elicitation(
             None,
         )
 
-    # Re-verify latest plan, target, and expiry after user response before allowing execution.
-    latest_plan = await asyncio.to_thread(store.get_plan, plan_id) or plan
+    # Re-verify latest plan, target, status, digest, and expiry after user response before allowing execution.
+    latest_plan = await asyncio.to_thread(store.get_plan, plan_id)
+    if latest_plan is None:
+        return (
+            False,
+            envelope_err(
+                ErrorType.NOT_FOUND,
+                "The write plan no longer exists after confirmation.",
+                retryable=False,
+                source="confirm_write_tool",
+                details={"reason_code": "PLAN_NOT_FOUND"},
+            ),
+            None,
+        )
+    if latest_plan.status is not PlanStatus.ISSUED:
+        return (
+            False,
+            envelope_err(
+                ErrorType.WRITE_CONFLICT,
+                f"The write plan status changed to {latest_plan.status.value} while awaiting confirmation.",
+                retryable=False,
+                source="confirm_write_tool",
+                details={"reason_code": "PLAN_STATE_CHANGED", "status": latest_plan.status.value},
+            ),
+            None,
+        )
+    if latest_plan.payload_digest != plan.payload_digest:
+        return (
+            False,
+            envelope_err(
+                ErrorType.WRITE_CONFLICT,
+                "The write plan payload changed while awaiting confirmation.",
+                retryable=False,
+                source="confirm_write_tool",
+                details={"reason_code": "PLAN_DIGEST_CHANGED"},
+            ),
+            None,
+        )
     recheck_cfg = get_effective_config() if cfg is None else cfg
     recheck_target = resolve_target_from_config(recheck_cfg)
     recheck_mismatch = target_mismatch_details(recheck_target, latest_plan)

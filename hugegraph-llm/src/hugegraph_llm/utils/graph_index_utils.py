@@ -59,12 +59,17 @@ def clean_all_graph_index():
 
     index_parts = vid_index_name_parts(huge_settings.graph_name, huge_settings.graph_space)
     vector_index = get_vector_index_class(index_settings.cur_vector_index)
+    had_canonical = callable(getattr(vector_index, "exist", None)) and bool(vector_index.exist(*index_parts))
     vector_index.clean(*index_parts)
     meta_path = os.path.join(resource_path, *index_parts, _VID_META_FILE)
     if os.path.exists(meta_path):
         os.remove(meta_path)
     space = effective_graphspace(huge_settings.graph_space)
-    if space != "DEFAULT" and not _legacy_vid_index_owned_by_other_graphspace(huge_settings.graph_name, space):
+    if (
+        space != "DEFAULT"
+        and not had_canonical
+        and not _legacy_vid_index_owned_by_other_graphspace(huge_settings.graph_name, space)
+    ):
         legacy_parts = legacy_vid_index_name_parts(huge_settings.graph_name)
         vector_index.clean(*legacy_parts)
         legacy_meta = os.path.join(resource_path, *legacy_parts, _VID_META_FILE)

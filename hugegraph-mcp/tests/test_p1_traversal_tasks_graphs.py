@@ -240,6 +240,8 @@ def test_task_tools_and_list_graphs_respect_admin_gate_and_sanitize(monkeypatch)
 
 
 def test_traverse_graph_deadline_matches_reported_budget_on_normal_and_snapshot_paths(monkeypatch):
+    import pytest
+
     from hugegraph_mcp.tools.traverse_graph import TRAVERSE_DEADLINE_SECONDS
 
     monkeypatch.setenv("HUGEGRAPH_READ_TIMEOUT_SECONDS", "15")
@@ -248,7 +250,8 @@ def test_traverse_graph_deadline_matches_reported_budget_on_normal_and_snapshot_
 
     normal = server.traverse_graph_tool(operation="neighbors", source_id="1:marko", max_depth=1, max_degree=5)
     assert normal["ok"] is True
-    assert client.session.calls[-1]["deadline_seconds"] == TRAVERSE_DEADLINE_SECONDS
+    assert 0 < client.session.calls[-1]["deadline_seconds"] <= TRAVERSE_DEADLINE_SECONDS
+    assert client.session.calls[-1]["deadline_seconds"] == pytest.approx(TRAVERSE_DEADLINE_SECONDS, abs=0.5)
     assert normal["data"]["budgets_applied"]["deadline_seconds"] == TRAVERSE_DEADLINE_SECONDS
 
     snap = server.traverse_graph_tool(
@@ -259,14 +262,16 @@ def test_traverse_graph_deadline_matches_reported_budget_on_normal_and_snapshot_
         page_size=1,
     )
     assert snap["ok"] is True
-    assert client.session.calls[-1]["deadline_seconds"] == TRAVERSE_DEADLINE_SECONDS
+    assert 0 < client.session.calls[-1]["deadline_seconds"] <= TRAVERSE_DEADLINE_SECONDS
+    assert client.session.calls[-1]["deadline_seconds"] == pytest.approx(TRAVERSE_DEADLINE_SECONDS, abs=0.5)
     assert snap["data"]["budgets_applied"]["deadline_seconds"] == TRAVERSE_DEADLINE_SECONDS
 
     # Stricter read_timeout_seconds also caps both guard and reported budget.
     monkeypatch.setenv("HUGEGRAPH_READ_TIMEOUT_SECONDS", "4")
     strict = server.traverse_graph_tool(operation="neighbors", source_id="1:marko", max_depth=1, max_degree=5)
     assert strict["ok"] is True
-    assert client.session.calls[-1]["deadline_seconds"] == 4.0
+    assert 0 < client.session.calls[-1]["deadline_seconds"] <= 4.0
+    assert client.session.calls[-1]["deadline_seconds"] == pytest.approx(4.0, abs=0.5)
     assert strict["data"]["budgets_applied"]["deadline_seconds"] == 4.0
 
 

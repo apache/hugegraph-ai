@@ -320,7 +320,7 @@ def _thaw(value: Any) -> Any:
         return None
     if isinstance(value, Mapping):
         return {str(key): _thaw(item) for key, item in value.items()}
-    if isinstance(value, tuple):
+    if isinstance(value, list | tuple):
         return [_thaw(item) for item in value]
     if isinstance(value, frozenset):
         return sorted((_thaw(item) for item in value), key=repr)

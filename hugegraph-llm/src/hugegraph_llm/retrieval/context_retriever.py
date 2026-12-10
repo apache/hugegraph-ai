@@ -87,11 +87,17 @@ def retrieve_evidence_context(
         raise ValueError(f"Unsupported retrieval mode: {mode!r}")
 
     meta = dict(vid_index_meta or {})
-    index_generation = meta.get("index_generation")
-    refreshed_at = meta.get("refreshed_at")
-    coverage_status = meta.get("coverage_status") or ("ready" if index_generation else "missing")
-    if mode in {"vector", "hybrid"} and vector_search_fn is None:
-        coverage_status = "missing"
+    if mode == "graph":
+        index_generation = None
+        refreshed_at = None
+        coverage_status = "live_graph"
+    else:
+        index_generation = meta.get("index_generation")
+        refreshed_at = meta.get("refreshed_at")
+        if vector_search_fn is None:
+            coverage_status = "missing"
+        else:
+            coverage_status = meta.get("coverage_status") or ("ready" if index_generation else "legacy")
 
     evidence: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -127,7 +133,11 @@ def retrieve_evidence_context(
             try:
                 vertices = graph_api.get_vertices_by_id(bounded_seeds) or []
             except Exception as exc:  # pylint: disable=broad-except
-                log.warning("Failed to fetch vertices by id for seeds=%s: %s", bounded_seeds, exc)
+                log.warning(
+                    "Failed to fetch vertices by id (seed_count=%d): %s",
+                    len(bounded_seeds),
+                    type(exc).__name__,
+                )
                 graph_exceptions.append(exc)
                 partial_errors.append(
                     {
@@ -161,7 +171,7 @@ def retrieve_evidence_context(
                 try:
                     neighbors_raw = traverser_api.k_neighbor(seed, 1, direction="BOTH", max_degree=16, limit=top_k)
                 except Exception as exc:  # pylint: disable=broad-except
-                    log.warning("k_neighbor lookup failed for seed=%r: %s", seed, exc)
+                    log.warning("k_neighbor lookup failed: %s", type(exc).__name__)
                     graph_exceptions.append(exc)
                     partial_errors.append(
                         {

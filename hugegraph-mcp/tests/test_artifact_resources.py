@@ -17,10 +17,10 @@ import json
 import pytest
 
 from hugegraph_mcp import resources
-from hugegraph_mcp.artifacts import ArtifactAccessError, get_default_artifact_store
+from hugegraph_mcp.artifacts import get_default_artifact_store
 from hugegraph_mcp.config import MCPConfig
 from hugegraph_mcp.resource_uri import InvalidResourceURIError, build_artifact_resource_uri, parse_resource_uri
-from hugegraph_mcp.stores.base import Actor
+from hugegraph_mcp.stores.base import Actor, ActorAuthorizationError
 
 
 def test_artifact_uri_parsing_and_rejection():
@@ -41,8 +41,9 @@ def test_artifact_uri_parsing_and_rejection():
 def test_artifact_manifest_and_part_resources_enforce_owner(tmp_path, monkeypatch):
     monkeypatch.setenv("HUGEGRAPH_MCP_STATE_DIR", str(tmp_path))
     cfg = MCPConfig.from_env()
-    owner = Actor(tenant="t1", subject="u1", issuer="test-idp")
-    other = Actor(tenant="t2", subject="u2", issuer="test-idp")
+    owner = Actor(tenant="t1", subject="u1", issuer="test-idp", scopes=frozenset({"mcp:read"}))
+    other = Actor(tenant="t2", subject="u2", issuer="test-idp", scopes=frozenset({"mcp:read"}))
+    no_scope = Actor(tenant="t1", subject="u1", issuer="test-idp")
     manifest = get_default_artifact_store(cfg).put(
         "hello artifact",
         owner_key=owner.principal_key,
@@ -59,5 +60,12 @@ def test_artifact_manifest_and_part_resources_enforce_owner(tmp_path, monkeypatc
     part_json = json.loads(asyncio.run(resources.read_artifact_part_resource(manifest.artifact_id, 0, actor=owner)))
     assert part_json["content"] == "hello artifact"
 
-    with pytest.raises(ArtifactAccessError):
+    # Cross-actor access is masked as not found (no existence oracle).
+    with pytest.raises(ValueError, match="not found"):
         asyncio.run(resources.read_artifact_manifest_resource(manifest.artifact_id, actor=other))
+    with pytest.raises(ValueError, match="not found"):
+        asyncio.run(resources.read_artifact_part_resource(manifest.artifact_id, 0, actor=other))
+
+    # Authenticated actor lacking mcp:read scope is rejected.
+    with pytest.raises(ActorAuthorizationError):
+        asyncio.run(resources.read_artifact_manifest_resource(manifest.artifact_id, actor=no_scope))

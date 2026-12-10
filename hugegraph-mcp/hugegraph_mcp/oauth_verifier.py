@@ -19,6 +19,7 @@ import asyncio
 import json
 from collections.abc import Iterable, Mapping
 from typing import Any
+from urllib.parse import urlparse
 
 import jwt
 from jwt import PyJWK, PyJWKClient, PyJWKSet
@@ -29,6 +30,7 @@ DEFAULT_ALLOWED_ALGORITHMS: tuple[str, ...] = ("RS256", "ES256", "EdDSA")
 ALLOWED_ASYMMETRIC_ALGORITHMS: frozenset[str] = frozenset(
     {"RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256", "PS384", "PS512", "EdDSA"}
 )
+DEFAULT_JWKS_TIMEOUT_SECONDS = 5.0
 
 
 def _extract_scopes(claims: Mapping[str, Any]) -> frozenset[str]:
@@ -37,9 +39,21 @@ def _extract_scopes(claims: Mapping[str, Any]) -> frozenset[str]:
         raw = claims.get(claim_name)
         if isinstance(raw, str):
             scopes.update(item.strip() for item in raw.split() if item.strip())
-        elif isinstance(raw, Iterable):
-            scopes.update(str(item).strip() for item in raw if str(item).strip())
+        elif isinstance(raw, list | tuple):
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    scopes.add(item.strip())
     return frozenset(scopes)
+
+
+def _validate_jwks_url(jwks_url: str, *, allow_insecure_http_jwks: bool) -> str:
+    cleaned = jwks_url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme == "https" and parsed.netloc:
+        return cleaned
+    if allow_insecure_http_jwks and parsed.scheme == "http" and parsed.netloc:
+        return cleaned
+    raise ValueError("jwks_url must use https:// (set allow_insecure_http_jwks=True only for local testing)")
 
 
 class OAuthBearerVerifier:
@@ -59,6 +73,8 @@ class OAuthBearerVerifier:
         required_scopes: Iterable[str] = (),
         leeway_seconds: int = 30,
         allow_missing_audience: bool = False,
+        allow_insecure_http_jwks: bool = False,
+        jwks_timeout_seconds: float = DEFAULT_JWKS_TIMEOUT_SECONDS,
     ) -> None:
         if not issuer.strip():
             raise ValueError("OAuth issuer must not be empty")
@@ -81,42 +97,60 @@ class OAuthBearerVerifier:
         self._required_scopes = frozenset(s.strip() for s in required_scopes if s and s.strip())
         self._leeway_seconds = max(0, int(leeway_seconds))
 
-        self._jwk_client: PyJWKClient | None = PyJWKClient(jwks_url) if jwks_url else None
+        validated_jwks_url = (
+            _validate_jwks_url(jwks_url, allow_insecure_http_jwks=allow_insecure_http_jwks) if jwks_url else None
+        )
+        self._jwk_client: PyJWKClient | None = (
+            PyJWKClient(validated_jwks_url, timeout=float(jwks_timeout_seconds)) if validated_jwks_url else None
+        )
         self._jwk_set: PyJWKSet | None = None
         if jwks_payload is not None:
             parsed = json.loads(jwks_payload) if isinstance(jwks_payload, str) else dict(jwks_payload)
             self._jwk_set = PyJWKSet.from_dict(parsed)
 
-    def _resolve_signing_key(self, token: str) -> Any:
+    def _validate_jwk_for_alg(self, jwk: PyJWK, alg: str) -> Any:
+        key_use = getattr(jwk, "public_key_use", None)
+        if key_use not in (None, "sig"):
+            raise jwt.InvalidKeyError(f"JWK use {key_use!r} is not valid for signature verification")
+        key_alg = getattr(jwk, "algorithm_name", None)
+        if key_alg is not None and key_alg != alg:
+            raise jwt.InvalidAlgorithmError(f"JWK alg {key_alg!r} does not match token header alg {alg!r}")
+        return jwk.key
+
+    def _resolve_signing_key(self, token: str) -> tuple[Any, str]:
         header = jwt.get_unverified_header(token)
-        alg = str(header.get("alg") or "")
-        if alg not in self._algorithms:
-            raise jwt.InvalidAlgorithmError(f"Algorithm {alg!r} is not allowed")
+        raw_alg = header.get("alg")
+        if not isinstance(raw_alg, str) or raw_alg not in self._algorithms:
+            raise jwt.InvalidAlgorithmError(f"Algorithm {raw_alg!r} is not allowed")
+        alg = raw_alg
         kid = header.get("kid")
         if self._jwk_set is not None:
             keys = self._jwk_set.keys
             if kid is not None:
+                if not isinstance(kid, str):
+                    raise jwt.InvalidTokenError("Token header kid must be a string")
                 for jwk in keys:
                     if jwk.key_id == kid:
-                        return jwk.key
+                        return self._validate_jwk_for_alg(jwk, alg), alg
                 raise jwt.InvalidTokenError(f"Unknown key id: {kid!r}")
             if len(keys) == 1 and isinstance(keys[0], PyJWK):
-                return keys[0].key
+                return self._validate_jwk_for_alg(keys[0], alg), alg
             raise jwt.InvalidTokenError("Token header missing kid for multi-key JWKS")
         assert self._jwk_client is not None
-        return self._jwk_client.get_signing_key_from_jwt(token).key
+        jwk = self._jwk_client.get_signing_key_from_jwt(token)
+        return self._validate_jwk_for_alg(jwk, alg), alg
 
     def _verify_sync(self, token: str) -> VerifiedClaims | None:
         if not token or not token.strip():
             return None
         try:
-            signing_key = self._resolve_signing_key(token)
+            signing_key, alg = self._resolve_signing_key(token)
             options = {
                 "require": ["exp", "iss", self._subject_claim],
                 "verify_aud": self._audience is not None,
             }
             decode_kwargs: dict[str, Any] = {
-                "algorithms": self._algorithms,
+                "algorithms": [alg],
                 "issuer": self._issuer,
                 "leeway": self._leeway_seconds,
                 "options": options,
@@ -127,19 +161,23 @@ class OAuthBearerVerifier:
         except Exception:
             return None
 
-        subject = str(payload.get(self._subject_claim) or "").strip()
-        if not subject:
+        raw_subject = payload.get(self._subject_claim)
+        if not isinstance(raw_subject, str) or not raw_subject.strip():
             return None
+        subject = raw_subject.strip()
         raw_tenant = payload.get(self._tenant_claim)
-        tenant = str(raw_tenant).strip() if raw_tenant is not None else ""
-        if not tenant:
-            tenant = self._default_tenant
+        if raw_tenant is not None and not isinstance(raw_tenant, str):
+            return None
+        tenant = raw_tenant.strip() if isinstance(raw_tenant, str) and raw_tenant.strip() else self._default_tenant
+        raw_iss = payload.get("iss")
+        if not isinstance(raw_iss, str) or not raw_iss.strip():
+            return None
         scopes = _extract_scopes(payload)
         if self._required_scopes and not self._required_scopes.issubset(scopes):
             return None
 
         return VerifiedClaims(
-            issuer=str(payload.get("iss") or self._issuer),
+            issuer=raw_iss.strip(),
             tenant=tenant,
             subject=subject,
             scopes=scopes,

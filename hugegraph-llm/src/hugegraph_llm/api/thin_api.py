@@ -218,62 +218,36 @@ def vid_embeddings_search_api(req: VidEmbeddingsSearchRequest):
     with runtime_config_lock:
         target_graph = huge_settings.graph_name
         target_graphspace = _effective_graphspace(huge_settings.graph_space)
-        if req.expected_graph != target_graph or _effective_graphspace(req.expected_graphspace) != target_graphspace:
-            return _envelope_err(
-                "VALIDATION_ERROR",
-                "Expected graph and graphspace must match the configured HugeGraph target.",
-                suggestion="Provide expected_graph and expected_graphspace matching the AI service target.",
-                request_id=request_id,
-            )
+        cur_vector_index = index_settings.cur_vector_index
+    if req.expected_graph != target_graph or _effective_graphspace(req.expected_graphspace) != target_graphspace:
+        return _envelope_err(
+            "VALIDATION_ERROR",
+            "Expected graph and graphspace must match the configured HugeGraph target.",
+            suggestion="Provide expected_graph and expected_graphspace matching the AI service target.",
+            request_id=request_id,
+        )
 
-        try:
-            from hugegraph_llm.models.embeddings.init_embedding import (  # pylint: disable=import-outside-toplevel
-                Embeddings,
-            )
-            from hugegraph_llm.operators.index_op.build_semantic_index import (  # pylint: disable=import-outside-toplevel
-                read_vid_index_meta,
-                resolve_existing_vid_index_parts,
-            )
-            from hugegraph_llm.utils.vector_index_utils import (  # pylint: disable=import-outside-toplevel
-                get_vector_index_class,
-            )
+    try:
+        from hugegraph_llm.models.embeddings.init_embedding import (  # pylint: disable=import-outside-toplevel
+            Embeddings,
+        )
+        from hugegraph_llm.operators.index_op.build_semantic_index import (  # pylint: disable=import-outside-toplevel
+            read_vid_index_meta,
+            resolve_existing_vid_index_parts,
+        )
+        from hugegraph_llm.utils.vector_index_utils import (  # pylint: disable=import-outside-toplevel
+            get_vector_index_class,
+        )
 
-            vector_index_class = get_vector_index_class(index_settings.cur_vector_index)
-            embedding = Embeddings().get_embedding()
-            index_parts = resolve_existing_vid_index_parts(vector_index_class, target_graph, target_graphspace)
-            if index_parts is None:
-                meta = read_vid_index_meta(target_graph, target_graphspace)
-                envelope = _envelope_ok(
-                    {
-                        "vids": [],
-                        "count": 0,
-                        "query": query_text,
-                        "top_k": req.top_k,
-                        "index_generation": meta.get("index_generation", 0),
-                        "refreshed_at": meta.get("refreshed_at"),
-                        "graph": target_graph,
-                        "graphspace": target_graphspace,
-                    },
-                    request_id=request_id,
-                )
-                envelope["meta"]["duration_ms"] = (time.perf_counter() - start) * 1000.0
-                return envelope
-            vid_index = vector_index_class.from_name(embedding.get_embedding_dim(), *index_parts, read_only=True)
-            query_vector = embedding.get_text_embedding(query_text)
-            raw_results = vid_index.search(query_vector, top_k=req.top_k) or []
-            seen: set[Any] = set()
-            ranked_vids: list[Any] = []
-            for item in raw_results:
-                if item not in seen:
-                    seen.add(item)
-                    ranked_vids.append(item)
-                    if len(ranked_vids) >= req.top_k:
-                        break
+        vector_index_class = get_vector_index_class(cur_vector_index)
+        embedding = Embeddings().get_embedding()
+        index_parts = resolve_existing_vid_index_parts(vector_index_class, target_graph, target_graphspace)
+        if index_parts is None:
             meta = read_vid_index_meta(target_graph, target_graphspace)
             envelope = _envelope_ok(
                 {
-                    "vids": ranked_vids,
-                    "count": len(ranked_vids),
+                    "vids": [],
+                    "count": 0,
                     "query": query_text,
                     "top_k": req.top_k,
                     "index_generation": meta.get("index_generation", 0),
@@ -285,20 +259,47 @@ def vid_embeddings_search_api(req: VidEmbeddingsSearchRequest):
             )
             envelope["meta"]["duration_ms"] = (time.perf_counter() - start) * 1000.0
             return envelope
-        except Exception as exc:  # pylint: disable=broad-except
-            log.error(
-                "VID embedding search failed: request_id=%s exception_type=%s",
-                request_id,
-                type(exc).__name__,
-            )
-            envelope = _envelope_err(
-                "FLOW_EXECUTION_FAILED",
-                "An internal error occurred during VID embedding search.",
-                suggestion="Check HugeGraph-AI service logs and ensure VID embeddings have been refreshed.",
-                request_id=request_id,
-            )
-            envelope["meta"]["duration_ms"] = (time.perf_counter() - start) * 1000.0
-            return envelope
+        vid_index = vector_index_class.from_name(embedding.get_embedding_dim(), *index_parts, read_only=True)
+        query_vector = embedding.get_text_embedding(query_text)
+        raw_results = vid_index.search(query_vector, top_k=req.top_k) or []
+        seen: set[Any] = set()
+        ranked_vids: list[Any] = []
+        for item in raw_results:
+            if item not in seen:
+                seen.add(item)
+                ranked_vids.append(item)
+                if len(ranked_vids) >= req.top_k:
+                    break
+        meta = read_vid_index_meta(target_graph, target_graphspace)
+        envelope = _envelope_ok(
+            {
+                "vids": ranked_vids,
+                "count": len(ranked_vids),
+                "query": query_text,
+                "top_k": req.top_k,
+                "index_generation": meta.get("index_generation", 0),
+                "refreshed_at": meta.get("refreshed_at"),
+                "graph": target_graph,
+                "graphspace": target_graphspace,
+            },
+            request_id=request_id,
+        )
+        envelope["meta"]["duration_ms"] = (time.perf_counter() - start) * 1000.0
+        return envelope
+    except Exception as exc:  # pylint: disable=broad-except
+        log.error(
+            "VID embedding search failed: request_id=%s exception_type=%s",
+            request_id,
+            type(exc).__name__,
+        )
+        envelope = _envelope_err(
+            "FLOW_EXECUTION_FAILED",
+            "An internal error occurred during VID embedding search.",
+            suggestion="Check HugeGraph-AI service logs and ensure VID embeddings have been refreshed.",
+            request_id=request_id,
+        )
+        envelope["meta"]["duration_ms"] = (time.perf_counter() - start) * 1000.0
+        return envelope
 
 
 @thin_router.get("/graph-index-info", status_code=status.HTTP_200_OK, response_model=ThinAPIResponse)
@@ -357,6 +358,7 @@ def retrieve_context_api(req: RetrieveContextRequest):
             request_id=request_id,
         )
 
+    client = None
     try:
         from hugegraph_llm.operators.index_op.build_semantic_index import (  # pylint: disable=import-outside-toplevel
             read_vid_index_meta,
@@ -365,7 +367,8 @@ def retrieve_context_api(req: RetrieveContextRequest):
         from hugegraph_llm.retrieval import retrieve_evidence_context  # pylint: disable=import-outside-toplevel
         from hugegraph_llm.utils.hugegraph_utils import get_hg_client  # pylint: disable=import-outside-toplevel
 
-        client = get_hg_client(connection=connection)
+        if req.mode in {"graph", "hybrid"}:
+            client = get_hg_client(connection=connection)
         meta = read_vid_index_meta(target_graph, target_graphspace)
         vector_search_fn = None
         if req.mode in {"vector", "hybrid"}:
@@ -394,8 +397,8 @@ def retrieve_context_api(req: RetrieveContextRequest):
             top_k=max(1, min(50, int(req.top_k))),
             seed_ids=req.seed_ids,
             graph_target={"graph": target_graph, "graphspace": target_graphspace},
-            graph_api=client.graph(),
-            traverser_api=client.traverser(),
+            graph_api=client.graph() if client is not None else None,
+            traverser_api=client.traverser() if client is not None else None,
             vector_search_fn=vector_search_fn,
             vid_index_meta=meta,
         )
@@ -415,3 +418,10 @@ def retrieve_context_api(req: RetrieveContextRequest):
         )
         envelope["meta"]["duration_ms"] = (time.perf_counter() - start) * 1000.0
         return envelope
+    finally:
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:  # pylint: disable=broad-except
+                pass

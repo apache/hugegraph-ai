@@ -27,6 +27,8 @@ from typing import Any
 CURSOR_VERSION = 1
 DEFAULT_CURSOR_TTL_SECONDS = 300.0
 DEFAULT_CURSOR_CAPACITY = 512
+DEFAULT_CURSOR_PER_ACTOR_CAPACITY = 64
+DEFAULT_CURSOR_MAX_TOTAL_BYTES = 16 * 1024 * 1024
 
 
 class CursorError(ValueError):
@@ -51,6 +53,13 @@ class CursorRecord:
     created_at: float
     expires_at: float
     route_version: int = 1
+    size_bytes: int = 0
+
+
+def _estimate_items_bytes(buffered_items: list[Any] | tuple[Any, ...]) -> int:
+    if not buffered_items:
+        return 0
+    return len(json.dumps(buffered_items, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8"))
 
 
 def compute_query_hash(payload: dict[str, Any]) -> str:
@@ -66,12 +75,44 @@ class InMemoryCursorStore:
         *,
         ttl_seconds: float = DEFAULT_CURSOR_TTL_SECONDS,
         max_entries: int = DEFAULT_CURSOR_CAPACITY,
+        max_entries_per_actor: int = DEFAULT_CURSOR_PER_ACTOR_CAPACITY,
+        max_total_bytes: int = DEFAULT_CURSOR_MAX_TOTAL_BYTES,
     ) -> None:
         self.ttl_seconds = max(1.0, float(ttl_seconds))
         self.max_entries = max(1, int(max_entries))
+        self.max_entries_per_actor = max(1, min(self.max_entries, int(max_entries_per_actor)))
+        self.max_total_bytes = max(1024, int(max_total_bytes))
         self._lock = threading.Lock()
         self._records: OrderedDict[str, CursorRecord] = OrderedDict()
         self._in_flight: set[str] = set()
+        self._total_bytes: int = 0
+
+    def _remove_record_locked(self, cursor_id: str) -> CursorRecord | None:
+        self._in_flight.discard(cursor_id)
+        removed = self._records.pop(cursor_id, None)
+        if removed is not None:
+            self._total_bytes = max(0, self._total_bytes - removed.size_bytes)
+        return removed
+
+    def _evict_one_locked(self, *, actor_key: str | None = None) -> bool:
+        evict_id = next(
+            (
+                cid
+                for cid, rec in self._records.items()
+                if cid not in self._in_flight and (actor_key is None or rec.actor_key == actor_key)
+            ),
+            None,
+        )
+        if evict_id is None and actor_key is not None:
+            evict_id = next((cid for cid, rec in self._records.items() if rec.actor_key == actor_key), None)
+        if evict_id is None:
+            evict_id = next((cid for cid in self._records if cid not in self._in_flight), None)
+        if evict_id is None and self._records:
+            evict_id = next(iter(self._records))
+        if evict_id is None:
+            return False
+        self._remove_record_locked(evict_id)
+        return True
 
     def _issue_locked(
         self,
@@ -86,8 +127,10 @@ class InMemoryCursorStore:
         exhausted_backend: bool = False,
         route_version: int = 1,
     ) -> str:
-        now = time.time()
+        now = time.monotonic()
         cursor_id = f"cur-v{CURSOR_VERSION}-{secrets.token_urlsafe(16)}"
+        item_tuple = tuple(buffered_items)
+        item_bytes = _estimate_items_bytes(item_tuple)
         record = CursorRecord(
             cursor_id=cursor_id,
             actor_key=actor_key,
@@ -95,22 +138,24 @@ class InMemoryCursorStore:
             query_hash=query_hash,
             fields=fields,
             continuation_scope=continuation_scope,
-            buffered_items=tuple(buffered_items),
+            buffered_items=item_tuple,
             backend_next_page=backend_next_page,
             exhausted_backend=exhausted_backend,
             created_at=now,
             expires_at=now + self.ttl_seconds,
             route_version=route_version,
+            size_bytes=item_bytes,
         )
         self._prune_expired(now)
-        while len(self._records) >= self.max_entries:
-            evict_id = next((cid for cid in self._records if cid not in self._in_flight), None)
-            if evict_id is None:
-                evict_id, _ = self._records.popitem(last=False)
-                self._in_flight.discard(evict_id)
-            else:
-                del self._records[evict_id]
+        actor_count = sum(1 for rec in self._records.values() if rec.actor_key == actor_key)
+        while actor_count >= self.max_entries_per_actor and self._evict_one_locked(actor_key=actor_key):
+            actor_count = sum(1 for rec in self._records.values() if rec.actor_key == actor_key)
+        while len(self._records) >= self.max_entries and self._evict_one_locked():
+            pass
+        while self._records and (self._total_bytes + item_bytes) > self.max_total_bytes and self._evict_one_locked():
+            pass
         self._records[cursor_id] = record
+        self._total_bytes += item_bytes
         return cursor_id
 
     def issue(
@@ -149,7 +194,7 @@ class InMemoryCursorStore:
         fields: tuple[str, ...] | None,
         route_version: int = 1,
     ) -> CursorRecord:
-        now = time.time()
+        now = time.monotonic()
         self._prune_expired(now)
         record = self._records.get(cursor_id)
         if record is None:
@@ -192,8 +237,7 @@ class InMemoryCursorStore:
 
     def delete(self, cursor_id: str) -> None:
         with self._lock:
-            self._in_flight.discard(cursor_id)
-            self._records.pop(cursor_id, None)
+            self._remove_record_locked(cursor_id)
 
     def acquire(
         self,
@@ -230,13 +274,12 @@ class InMemoryCursorStore:
         """Release an in-flight cursor lease after a failed read so callers can retry."""
         with self._lock:
             self._in_flight.discard(cursor_id)
-            self._prune_expired(time.time())
+            self._prune_expired(time.monotonic())
 
     def commit(self, cursor_id: str) -> None:
         """Consume a leased cursor once the read response has been built."""
         with self._lock:
-            self._in_flight.discard(cursor_id)
-            self._records.pop(cursor_id, None)
+            self._remove_record_locked(cursor_id)
 
     def complete(
         self,
@@ -255,8 +298,7 @@ class InMemoryCursorStore:
         """Atomically consume the previous cursor (if any) and issue the next cursor."""
         with self._lock:
             if cursor_id is not None:
-                self._in_flight.discard(cursor_id)
-                self._records.pop(cursor_id, None)
+                self._remove_record_locked(cursor_id)
             return self._issue_locked(
                 actor_key=actor_key,
                 target=target,
@@ -296,13 +338,13 @@ class InMemoryCursorStore:
                     "Continuation cursor is currently in flight.",
                     reason_code="CURSOR_IN_FLIGHT",
                 )
-            del self._records[cursor_id]
+            self._remove_record_locked(cursor_id)
             return record
 
     def _prune_expired(self, now: float) -> None:
         expired = [cid for cid, rec in self._records.items() if rec.expires_at <= now and cid not in self._in_flight]
         for cid in expired:
-            del self._records[cid]
+            self._remove_record_locked(cid)
 
 
 _DEFAULT_CURSOR_STORE = InMemoryCursorStore()

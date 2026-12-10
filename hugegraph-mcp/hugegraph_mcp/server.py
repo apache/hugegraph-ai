@@ -18,7 +18,9 @@ server.py 只负责参数校验和 mode 分发，具体业务逻辑委托给 too
 """
 
 import asyncio
+import contextvars
 import os
+import threading
 import time
 from importlib.metadata import version as distribution_version
 from typing import Any
@@ -33,7 +35,7 @@ from hugegraph_mcp.auth_middleware import (
     BearerTokenVerifier,
     StaticSecretBearerVerifier,
 )
-from hugegraph_mcp.authorization import authorize_actor_for_route
+from hugegraph_mcp.authorization import authorize_actor_for_route, authorize_tool_access
 from hugegraph_mcp.backend_capabilities import BackendFeature, profile_for
 from hugegraph_mcp.config import MCPConfig, get_effective_config, reset_request_config, set_request_config
 from hugegraph_mcp.confirmation_policy import requires_interactive_confirmation
@@ -87,6 +89,10 @@ ACTIVE_TOOLSET = resolve_toolset(os.getenv("HUGEGRAPH_MCP_TOOLSET"))
 ACTIVE_CORE_PROFILE = resolve_core_profile(os.getenv("HUGEGRAPH_MCP_CORE_PROFILE"))
 MCP_TOOL_CONTRACT_VERSION = tool_contract_version(ACTIVE_TOOLSET, ACTIVE_CORE_PROFILE)
 _BACKGROUND_TASKS: set[Any] = set()
+_ELICITATION_APPROVED_PLAN_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "hugegraph_mcp_elicitation_approved_plan_id",
+    default=None,
+)
 
 mcp = FastMCP(
     "HugeGraph MCP",
@@ -164,6 +170,52 @@ def _register_health_routes(server: FastMCP) -> None:
         )
 
 
+def _attach_runtime_middleware(server: FastMCP) -> None:
+    from fastmcp.server.middleware import Middleware as FastMCPMiddleware
+
+    class _RuntimeBindingMiddleware(FastMCPMiddleware):
+        async def on_message(self, context, call_next):
+            rt = getattr(server, "_hugegraph_runtime", None)
+            if rt is None:
+                return await call_next(context)
+            token = set_current_runtime(rt)
+            try:
+                return await call_next(context)
+            finally:
+                reset_current_runtime(token)
+
+    server.add_middleware(_RuntimeBindingMiddleware())
+
+
+def _make_interactive_confirm_write_tool(cfg: MCPConfig | None = None):
+    import mcp.types as mcp_types
+
+    async def _interactive_confirm_write_tool(
+        plan_id: str,
+        ctx: Context,
+    ) -> dict[str, Any] | mcp_types.InputRequiredResult:
+        """Confirm exactly one immutable server-persisted plan with interactive stdio elicitation."""
+        blocked = _write_actor_gate("confirm_write_tool")
+        if blocked is not None:
+            return blocked
+        effective_cfg = cfg if cfg is not None else _effective_config()
+        if not requires_interactive_confirmation(effective_cfg, side_effect="write"):
+            return await asyncio.to_thread(confirm_write_tool, plan_id)
+        approved, err_or_input_req, _approval = await confirm_plan_via_elicitation(ctx, plan_id, cfg=effective_cfg)
+        if not approved:
+            assert err_or_input_req is not None
+            return err_or_input_req
+        approval_token = _ELICITATION_APPROVED_PLAN_ID.set(plan_id)
+        try:
+            return await asyncio.to_thread(confirm_write_tool, plan_id)
+        finally:
+            _ELICITATION_APPROVED_PLAN_ID.reset(approval_token)
+
+    _interactive_confirm_write_tool.__name__ = "confirm_write_tool"
+    return _interactive_confirm_write_tool
+
+
+_attach_runtime_middleware(mcp)
 register_resources(mcp)
 register_prompts(mcp)
 _register_health_routes(mcp)
@@ -196,6 +248,11 @@ def _register_core_tool(func):
     spec = _TOOL_SPECS[func.__name__]
     TOOL_REGISTRY.register(spec, func)
     if _should_register_on_default_mcp(spec):
+        if func.__name__ == "confirm_write_tool" and requires_interactive_confirmation(
+            _INITIAL_CONFIG, side_effect="write"
+        ):
+            mcp.tool()(_make_interactive_confirm_write_tool(None))
+            return func
         return mcp.tool()(func)
     return func
 
@@ -248,8 +305,9 @@ def _call_public_tool(tool_name: str, func, *args, **kwargs) -> dict[str, Any]:
     start = time.perf_counter()
     base_cfg = get_effective_config()
     token = None
+    is_write = _is_write_tool_call(tool_name, kwargs)
+    actor = get_current_actor()
     if base_cfg.graph_routes_json:
-        is_write = _is_write_tool_call(tool_name, kwargs)
         try:
             route = GraphRouteRegistry.from_config(base_cfg).resolve(None)
         except GraphRouteError as exc:
@@ -261,7 +319,6 @@ def _call_public_tool(tool_name: str, func, *args, **kwargs) -> dict[str, Any]:
                 duration_ms=(time.perf_counter() - start) * 1000.0,
             )
 
-        actor = get_current_actor()
         try:
             authorize_actor_for_route(actor, route, write=is_write)
         except ActorAuthorizationError as exc:
@@ -283,6 +340,21 @@ def _call_public_tool(tool_name: str, func, *args, **kwargs) -> dict[str, Any]:
 
         route_cfg = route.to_config(base_cfg)
         token = set_request_config(route_cfg)
+    else:
+        try:
+            authorize_tool_access(actor, is_write=is_write)
+        except ActorAuthorizationError as exc:
+            error_type = (
+                ErrorType.READONLY_VIOLATION if is_write and base_cfg.readonly else ErrorType.AUTHORIZATION_FAILED
+            )
+            return envelope_err(
+                error_type,
+                str(exc),
+                source=tool_name,
+                details={"tool": tool_name, "subject": actor.subject, "tenant": actor.tenant},
+                readonly=bool(base_cfg.readonly) if error_type == ErrorType.READONLY_VIOLATION else None,
+                duration_ms=(time.perf_counter() - start) * 1000.0,
+            )
     try:
         result = func(*args, **kwargs)
         return _align_public_tool_envelope(
@@ -315,7 +387,13 @@ def _call_legacy_write_tool(
     """Validate the deprecated locator before delegating to a write workflow."""
 
     start = time.perf_counter()
-    if kwargs.get("confirm") or kwargs.get("mode") == "apply":
+    persists_or_mutates = (
+        bool(kwargs.get("confirm"))
+        or kwargs.get("mode") == "apply"
+        or (tool_name == "apply_schema_tool" and kwargs.get("mode") == "dry_run")
+        or tool_name == "delete_graph_data_tool"
+    )
+    if persists_or_mutates:
         blocked = _write_actor_gate(tool_name)
         if blocked is not None:
             return blocked
@@ -601,6 +679,21 @@ def confirm_write_tool(plan_id: str) -> dict:
     blocked = _write_actor_gate("confirm_write_tool")
     if blocked is not None:
         return blocked
+    if (
+        requires_interactive_confirmation(_effective_config(), side_effect="write")
+        and _ELICITATION_APPROVED_PLAN_ID.get() != plan_id
+    ):
+        return envelope_err(
+            ErrorType.FEATURE_DISABLED,
+            "confirm_write_tool requires interactive MCP elicitation when HUGEGRAPH_MCP_CONFIRMATION_MODE=elicitation.",
+            suggestion=(
+                "Invoke confirm_write_tool through an elicitation-capable MCP stdio client "
+                "or set HUGEGRAPH_MCP_CONFIRMATION_MODE=manual."
+            ),
+            retryable=False,
+            source="confirm_write_tool",
+            details={"reason_code": "ELICITATION_REQUIRED", "tool": "confirm_write_tool"},
+        )
     rt = get_current_runtime()
     if rt is not None:
         rt.begin_write()
@@ -824,6 +917,18 @@ def cancel_task_tool(task_id: int) -> dict:
     gate = _admin_gate("cancel_task_tool", requires_write=True)
     if gate is not None:
         return gate
+    if requires_interactive_confirmation(_effective_config(), side_effect="admin"):
+        return envelope_err(
+            ErrorType.FEATURE_DISABLED,
+            (
+                "cancel_task_tool is disabled when HUGEGRAPH_MCP_CONFIRMATION_MODE=elicitation "
+                "because direct admin writes cannot prompt interactively."
+            ),
+            suggestion="Set HUGEGRAPH_MCP_CONFIRMATION_MODE=manual to run direct admin write tools.",
+            retryable=False,
+            source="cancel_task_tool",
+            details={"reason_code": "ELICITATION_REQUIRED", "tool": "cancel_task_tool"},
+        )
     return _call_public_tool(
         "cancel_task_tool",
         cancel_task,
@@ -1181,6 +1286,18 @@ def delete_graph_data_tool(
 # ========== Advanced debugging tools ==========
 
 
+_RESOURCE_VERSION_LOCK = threading.Lock()
+_LAST_RESOURCE_VERSION = 0
+
+
+def _next_resource_version() -> int:
+    global _LAST_RESOURCE_VERSION
+    with _RESOURCE_VERSION_LOCK:
+        candidate = max(int(time.time() * 1000), _LAST_RESOURCE_VERSION + 1)
+        _LAST_RESOURCE_VERSION = candidate
+        return candidate
+
+
 def _invalidate_and_publish_resource(kind: str, *, event_kind: str = "updated") -> None:
     """Invalidate cached graph resources and publish an out-of-band update event if runtime is active."""
     rt = get_current_runtime()
@@ -1197,7 +1314,7 @@ def _invalidate_and_publish_resource(kind: str, *, event_kind: str = "updated") 
             graph=cfg.graph,
             uri=uri,
             kind=event_kind,  # type: ignore[arg-type]
-            resource_version=int(time.time() * 1000),
+            resource_version=_next_resource_version(),
         )
         import asyncio
 
@@ -1217,6 +1334,19 @@ def refresh_vid_embeddings_tool(confirm: bool = False) -> dict:
     blocked = _admin_gate("refresh_vid_embeddings_tool", requires_write=True)
     if blocked:
         return blocked
+    if confirm and requires_interactive_confirmation(_effective_config(), side_effect="admin"):
+        return envelope_err(
+            ErrorType.FEATURE_DISABLED,
+            (
+                "refresh_vid_embeddings_tool(confirm=True) is disabled when "
+                "HUGEGRAPH_MCP_CONFIRMATION_MODE=elicitation because direct admin writes "
+                "cannot prompt interactively."
+            ),
+            suggestion="Preview with confirm=False or set HUGEGRAPH_MCP_CONFIRMATION_MODE=manual.",
+            retryable=False,
+            source="refresh_vid_embeddings_tool",
+            details={"reason_code": "ELICITATION_REQUIRED", "tool": "refresh_vid_embeddings_tool"},
+        )
     result = _call_public_tool(
         "refresh_vid_embeddings_tool",
         refresh_vid_embeddings,
@@ -1262,23 +1392,6 @@ def search_vid_embeddings_tool(query: str, top_k: int = 10) -> dict:
     )
 
 
-def _attach_runtime_middleware(server: FastMCP) -> None:
-    from fastmcp.server.middleware import Middleware as FastMCPMiddleware
-
-    class _RuntimeBindingMiddleware(FastMCPMiddleware):
-        async def on_message(self, context, call_next):
-            rt = getattr(server, "_hugegraph_runtime", None)
-            if rt is None:
-                return await call_next(context)
-            token = set_current_runtime(rt)
-            try:
-                return await call_next(context)
-            finally:
-                reset_current_runtime(token)
-
-    server.add_middleware(_RuntimeBindingMiddleware())
-
-
 def create_server(config: MCPConfig | None = None, *, toolset: str | None = None) -> FastMCP:
     """Create an isolated FastMCP server instance bound to the given MCPConfig."""
     cfg = config or MCPConfig.from_env()
@@ -1302,24 +1415,7 @@ def create_server(config: MCPConfig | None = None, *, toolset: str | None = None
         admin_mode=cfg.admin_mode,
     ):
         if tool_func is confirm_write_tool and requires_interactive_confirmation(cfg, side_effect="write"):
-            import mcp.types as mcp_types
-
-            async def _interactive_confirm_write_tool(
-                plan_id: str,
-                ctx: Context,
-            ) -> dict[str, Any] | mcp_types.InputRequiredResult:
-                """Confirm exactly one immutable server-persisted plan with interactive stdio elicitation."""
-                blocked = _write_actor_gate("confirm_write_tool")
-                if blocked is not None:
-                    return blocked
-                approved, err_or_input_req, _approval = await confirm_plan_via_elicitation(ctx, plan_id, cfg=cfg)
-                if not approved:
-                    assert err_or_input_req is not None
-                    return err_or_input_req
-                return await asyncio.to_thread(confirm_write_tool, plan_id)
-
-            _interactive_confirm_write_tool.__name__ = "confirm_write_tool"
-            server.tool()(_interactive_confirm_write_tool)
+            server.tool()(_make_interactive_confirm_write_tool(cfg))
         else:
             server.tool()(tool_func)
     return server

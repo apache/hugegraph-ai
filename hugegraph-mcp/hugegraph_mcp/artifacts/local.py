@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import json
 import os
@@ -23,6 +24,7 @@ import re
 import secrets
 import shutil
 import tempfile
+import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -38,6 +40,20 @@ from hugegraph_mcp.artifacts.base import (
 from hugegraph_mcp.config import MCPConfig, get_effective_config
 
 _ARTIFACT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_STAGING_DIR_PREFIX = ".tmp-"
+_STALE_STAGING_AGE_SECONDS = 60.0
+_ROOT_LOCKS_GUARD = threading.Lock()
+_ROOT_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _lock_for_root(root: Path) -> threading.RLock:
+    key = str(root.resolve())
+    with _ROOT_LOCKS_GUARD:
+        lock = _ROOT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _ROOT_LOCKS[key] = lock
+        return lock
 
 
 def _split_utf8_chunks(text: str, max_bytes: int) -> list[bytes]:
@@ -76,6 +92,7 @@ class LocalArtifactStore(ArtifactStore):
     def __init__(self, state_dir: Path) -> None:
         self.root = Path(state_dir) / "artifacts"
         self.root.mkdir(parents=True, exist_ok=True)
+        self._lock = _lock_for_root(self.root)
 
     def _artifact_dir(self, artifact_id: str) -> Path:
         if not artifact_id or not _ARTIFACT_ID_RE.fullmatch(artifact_id):
@@ -105,7 +122,8 @@ class LocalArtifactStore(ArtifactStore):
         chunk_size = max(256, int(part_size_bytes))
         artifact_id = f"art-{secrets.token_urlsafe(12)}"
         art_dir = self._artifact_dir(artifact_id)
-        art_dir.mkdir(parents=True, exist_ok=False)
+        staging_dir = self.root / f"{_STAGING_DIR_PREFIX}{artifact_id}-{secrets.token_hex(4)}"
+        staging_dir.mkdir(parents=True, exist_ok=False)
         try:
             if isinstance(payload, str):
                 parts = _split_utf8_chunks(payload, chunk_size)
@@ -113,7 +131,7 @@ class LocalArtifactStore(ArtifactStore):
                 parts = [raw[i : i + chunk_size] for i in range(0, len(raw), chunk_size)] or [b""]
             part_hashes: list[str] = []
             for idx, chunk in enumerate(parts):
-                (art_dir / f"part-{idx}.bin").write_bytes(chunk)
+                (staging_dir / f"part-{idx}.bin").write_bytes(chunk)
                 part_hashes.append(hashlib.sha256(chunk).hexdigest())
 
             now = time.time()
@@ -136,13 +154,21 @@ class LocalArtifactStore(ArtifactStore):
                 part_sha256s=tuple(part_hashes),
             )
             _atomic_write_text(
-                art_dir / "manifest.json",
+                staging_dir / "manifest.json",
                 json.dumps(manifest.to_dict(), ensure_ascii=False, indent=2),
             )
+            with self._lock:
+                os.rename(staging_dir, art_dir)
             return manifest
         except BaseException:
-            shutil.rmtree(art_dir, ignore_errors=True)
+            shutil.rmtree(staging_dir, ignore_errors=True)
             raise
+
+    def _load_manifest_locked(self, artifact_id: str, manifest_path: Path) -> ArtifactManifest:
+        try:
+            return ArtifactManifest.from_dict(json.loads(manifest_path.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            raise ArtifactIntegrityError(f"Corrupt artifact manifest for {artifact_id}: {exc}") from exc
 
     def get_manifest(
         self,
@@ -152,87 +178,104 @@ class LocalArtifactStore(ArtifactStore):
         tenant: str | None = None,
         target_graph: Mapping[str, Any] | None = None,
     ) -> ArtifactManifest:
-        art_dir = self._artifact_dir(artifact_id)
-        manifest_path = art_dir / "manifest.json"
-        if manifest_path.is_symlink() or not manifest_path.is_file():
-            raise ArtifactNotFoundError(f"Artifact not found: {artifact_id}")
-        manifest = ArtifactManifest.from_dict(json.loads(manifest_path.read_text(encoding="utf-8")))
-        if manifest.owner_key != owner_key:
-            raise ArtifactAccessError(f"Actor is not authorized to read artifact {artifact_id}")
-        if tenant is not None and manifest.tenant != tenant:
-            raise ArtifactAccessError(f"Actor tenant is not authorized to read artifact {artifact_id}")
-        if target_graph is not None and manifest.target_graph != dict(target_graph):
-            raise ArtifactAccessError(f"Artifact {artifact_id} does not belong to target graph")
-        if not manifest.pinned and manifest.expires_at <= time.time():
-            shutil.rmtree(art_dir, ignore_errors=True)
-            raise ArtifactNotFoundError(f"Artifact has expired: {artifact_id}")
-        return manifest
+        with self._lock:
+            art_dir = self._artifact_dir(artifact_id)
+            manifest_path = art_dir / "manifest.json"
+            if manifest_path.is_symlink() or not manifest_path.is_file():
+                raise ArtifactNotFoundError(f"Artifact not found: {artifact_id}")
+            manifest = self._load_manifest_locked(artifact_id, manifest_path)
+            if manifest.owner_key != owner_key:
+                raise ArtifactAccessError(f"Actor is not authorized to read artifact {artifact_id}")
+            if tenant is not None and manifest.tenant != tenant:
+                raise ArtifactAccessError(f"Actor tenant is not authorized to read artifact {artifact_id}")
+            if target_graph is not None and manifest.target_graph != dict(target_graph):
+                raise ArtifactAccessError(f"Artifact {artifact_id} does not belong to target graph")
+            if not manifest.pinned and manifest.expires_at <= time.time():
+                shutil.rmtree(art_dir, ignore_errors=True)
+                raise ArtifactNotFoundError(f"Artifact has expired: {artifact_id}")
+            return manifest
 
     def cleanup_expired(self, *, now: float | None = None) -> int:
         cutoff = time.time() if now is None else float(now)
         removed = 0
-        if self.root.is_symlink() or not self.root.is_dir():
-            return 0
-        with os.scandir(self.root) as entries:
-            for entry in entries:
-                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-                    continue
-                child = Path(entry.path)
-                manifest_path = child / "manifest.json"
-                if manifest_path.is_symlink() or not manifest_path.is_file():
-                    continue
-                try:
-                    manifest = ArtifactManifest.from_dict(json.loads(manifest_path.read_text(encoding="utf-8")))
-                except Exception:
-                    continue
-                if not manifest.pinned and manifest.expires_at <= cutoff:
-                    shutil.rmtree(child, ignore_errors=True)
-                    removed += 1
+        with self._lock:
+            if self.root.is_symlink() or not self.root.is_dir():
+                return 0
+            with os.scandir(self.root) as entries:
+                for entry in entries:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    child = Path(entry.path)
+                    if entry.name.startswith(_STAGING_DIR_PREFIX):
+                        try:
+                            mtime = entry.stat(follow_symlinks=False).st_mtime
+                            if cutoff - mtime >= _STALE_STAGING_AGE_SECONDS:
+                                shutil.rmtree(child)
+                                removed += 1
+                        except OSError:
+                            continue
+                        continue
+                    manifest_path = child / "manifest.json"
+                    if manifest_path.is_symlink() or not manifest_path.is_file():
+                        continue
+                    try:
+                        manifest = ArtifactManifest.from_dict(json.loads(manifest_path.read_text(encoding="utf-8")))
+                    except Exception:
+                        continue
+                    if not manifest.pinned and manifest.expires_at <= cutoff:
+                        try:
+                            shutil.rmtree(child)
+                            removed += 1
+                        except OSError:
+                            continue
         return removed
 
     def read_part(self, artifact_id: str, part_id: int, *, owner_key: str) -> ArtifactPart:
-        manifest = self.get_manifest(artifact_id, owner_key=owner_key)
-        if part_id < 0 or part_id >= manifest.part_count:
-            raise ArtifactNotFoundError(f"Part {part_id} out of range for artifact {artifact_id}")
-        part_path = self._artifact_dir(artifact_id) / f"part-{part_id}.bin"
-        if part_path.is_symlink() or not part_path.is_file():
-            raise ArtifactNotFoundError(f"Missing part file {part_id} for artifact {artifact_id}")
-        raw = part_path.read_bytes()
-        digest = hashlib.sha256(raw).hexdigest()
-        if manifest.part_sha256s and part_id < len(manifest.part_sha256s) and digest != manifest.part_sha256s[part_id]:
-            raise ArtifactIntegrityError(f"SHA-256 verification failed for artifact {artifact_id} part {part_id}")
-        return ArtifactPart(
-            artifact_id=artifact_id,
-            part_id=part_id,
-            content=raw.decode("utf-8", errors="replace"),
-            sha256=digest,
-            size_bytes=len(raw),
-        )
+        with self._lock:
+            manifest = self.get_manifest(artifact_id, owner_key=owner_key)
+            if part_id < 0 or part_id >= manifest.part_count:
+                raise ArtifactNotFoundError(f"Part {part_id} out of range for artifact {artifact_id}")
+            if not manifest.part_sha256s or part_id >= len(manifest.part_sha256s):
+                raise ArtifactIntegrityError(f"Missing part SHA-256 metadata for artifact {artifact_id} part {part_id}")
+            part_path = self._artifact_dir(artifact_id) / f"part-{part_id}.bin"
+            if part_path.is_symlink() or not part_path.is_file():
+                raise ArtifactNotFoundError(f"Missing part file {part_id} for artifact {artifact_id}")
+            raw = part_path.read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            if digest != manifest.part_sha256s[part_id]:
+                raise ArtifactIntegrityError(f"SHA-256 verification failed for artifact {artifact_id} part {part_id}")
+            return ArtifactPart(
+                artifact_id=artifact_id,
+                part_id=part_id,
+                content=raw.decode("utf-8", errors="replace"),
+                sha256=digest,
+                size_bytes=len(raw),
+            )
 
     def read_all(self, artifact_id: str, *, owner_key: str) -> bytes:
-        manifest = self.get_manifest(artifact_id, owner_key=owner_key)
-        art_dir = self._artifact_dir(artifact_id)
-        chunks: list[bytes] = []
-        for idx in range(manifest.part_count):
-            part_path = art_dir / f"part-{idx}.bin"
-            if part_path.is_symlink() or not part_path.is_file():
-                raise ArtifactNotFoundError(f"Missing part file {idx} for artifact {artifact_id}")
-            chunks.append(part_path.read_bytes())
-        raw = b"".join(chunks)
-        if hashlib.sha256(raw).hexdigest() != manifest.sha256:
-            raise ArtifactIntegrityError(f"SHA-256 verification failed for artifact {artifact_id}")
-        return raw
+        with self._lock:
+            manifest = self.get_manifest(artifact_id, owner_key=owner_key)
+            art_dir = self._artifact_dir(artifact_id)
+            chunks: list[bytes] = []
+            for idx in range(manifest.part_count):
+                part_path = art_dir / f"part-{idx}.bin"
+                if part_path.is_symlink() or not part_path.is_file():
+                    raise ArtifactNotFoundError(f"Missing part file {idx} for artifact {artifact_id}")
+                chunks.append(part_path.read_bytes())
+            raw = b"".join(chunks)
+            if hashlib.sha256(raw).hexdigest() != manifest.sha256:
+                raise ArtifactIntegrityError(f"SHA-256 verification failed for artifact {artifact_id}")
+            return raw
 
     def pin(self, artifact_id: str, *, owner_key: str) -> ArtifactManifest:
-        manifest = self.get_manifest(artifact_id, owner_key=owner_key)
-        pinned = ArtifactManifest(
-            **{**manifest.to_dict(), "pinned": True},
-        )
-        _atomic_write_text(
-            self._artifact_dir(artifact_id) / "manifest.json",
-            json.dumps(pinned.to_dict(), ensure_ascii=False, indent=2),
-        )
-        return pinned
+        with self._lock:
+            manifest = self.get_manifest(artifact_id, owner_key=owner_key)
+            pinned = dataclasses.replace(manifest, pinned=True)
+            _atomic_write_text(
+                self._artifact_dir(artifact_id) / "manifest.json",
+                json.dumps(pinned.to_dict(), ensure_ascii=False, indent=2),
+            )
+            return pinned
 
 
 def get_default_artifact_store(cfg: MCPConfig | None = None) -> LocalArtifactStore:

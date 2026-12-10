@@ -167,8 +167,8 @@ def test_summary_and_embeddings_resources(monkeypatch, tmp_path: Path):
 def test_plan_resource_actor_isolation(tmp_path: Path):
     cfg = MCPConfig(state_dir=tmp_path)
     rt = build_runtime(cfg)
-    alice = Actor(issuer="bearer", tenant="t1", subject="alice")
-    bob = Actor(issuer="bearer", tenant="t1", subject="bob")
+    alice = Actor(issuer="bearer", tenant="t1", subject="alice", scopes=frozenset({"mcp:read"}))
+    bob = Actor(issuer="bearer", tenant="t1", subject="bob", scopes=frozenset({"mcp:read"}))
 
     plan = _make_plan("wp_secret_1")
     asyncio.run(rt.plan_store.create(plan, alice))

@@ -19,12 +19,14 @@ import asyncio
 import json
 import os
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 from tqdm import tqdm
 
 from hugegraph_llm.config import huge_settings, resource_path
 from hugegraph_llm.indices.vector_index.base import VectorStoreBase
+from hugegraph_llm.indices.vector_index.faiss_vector_store import FaissVectorIndex
 from hugegraph_llm.models.embeddings.base import BaseEmbedding
 from hugegraph_llm.operators.hugegraph_op.schema_manager import SchemaManager
 from hugegraph_llm.utils.log import log
@@ -33,11 +35,24 @@ _VID_META_FILE = "vid_index_meta.json"
 _EMBED_WINDOW_SIZE = 10_000
 
 
+def _validate_path_segment(value: str, *, field_name: str, allow_separators: bool = False) -> str:
+    if "\x00" in value:
+        raise ValueError(f"{field_name} must not contain null bytes")
+    if ".." in Path(value).parts:
+        raise ValueError(f"{field_name} must not contain parent-directory traversal ('..')")
+    if not allow_separators and ("/" in value or "\\" in value):
+        raise ValueError(f"{field_name} must not contain path separators")
+    return value
+
+
 def effective_graphspace(graph_space: Optional[str]) -> str:
-    return graph_space.strip() if isinstance(graph_space, str) and graph_space.strip() else "DEFAULT"
+    if isinstance(graph_space, str) and graph_space.strip():
+        return _validate_path_segment(graph_space.strip(), field_name="graph_space", allow_separators=False)
+    return "DEFAULT"
 
 
 def legacy_vid_index_name_parts(graph_name: str) -> tuple[str, ...]:
+    _validate_path_segment(str(graph_name), field_name="graph_name", allow_separators=True)
     return (graph_name, "graph_vids")
 
 
@@ -45,24 +60,27 @@ def vid_index_name_parts(graph_name: str, graph_space: Optional[str] = None) -> 
     space = effective_graphspace(graph_space)
     if space == "DEFAULT":
         return legacy_vid_index_name_parts(graph_name)
+    _validate_path_segment(str(graph_name), field_name="graph_name", allow_separators=True)
     return (f"{len(space)}_{space}", graph_name, "graph_vids_ns")
 
 
 def _legacy_vid_index_owned_by_other_graphspace(graph_name: str, space: str) -> bool:
-    """Return True if the legacy path explicitly records metadata for another graphspace."""
+    """Return True if the legacy path records metadata for another graphspace or cannot be verified."""
     legacy_meta = os.path.join(resource_path, *legacy_vid_index_name_parts(graph_name), _VID_META_FILE)
     if not os.path.exists(legacy_meta):
         return False
     try:
         with open(legacy_meta, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if isinstance(data, dict):
-            recorded = data.get("graphspace")
-            if isinstance(recorded, str) and recorded.strip() and effective_graphspace(recorded) != space:
-                return True
+        if not isinstance(data, dict):
+            return True
+        recorded = data.get("graphspace")
+        if isinstance(recorded, str) and recorded.strip():
+            return effective_graphspace(recorded) != space
+        return True
     except Exception:  # pylint: disable=broad-except
-        return False
-    return False
+        # Fail closed when legacy ownership metadata exists but is unreadable or corrupt.
+        return True
 
 
 def resolve_existing_vid_index_parts(
@@ -153,10 +171,18 @@ def _write_vid_index_meta(
 class BuildSemanticIndex:
     def __init__(self, embedding: BaseEmbedding, vector_index: type[VectorStoreBase]):
         self._index_parts = vid_index_name_parts(huge_settings.graph_name, huge_settings.graph_space)
-        resolved_parts = resolve_existing_vid_index_parts(
-            vector_index, huge_settings.graph_name, huge_settings.graph_space
-        )
-        load_parts = resolved_parts or self._index_parts
+        # Copy-on-save migration from a legacy un-namespaced index is only safe for local
+        # FaissVectorIndex, where save_index_by_name(*self._index_parts) writes to a new path
+        # without mutating the legacy store in place. Remote stores (Milvus/Qdrant) mutate
+        # the opened collection immediately on add()/remove(), so always target canonical parts.
+        supports_copy_on_save = isinstance(vector_index, type) and issubclass(vector_index, FaissVectorIndex)
+        if supports_copy_on_save:
+            resolved_parts = resolve_existing_vid_index_parts(
+                vector_index, huge_settings.graph_name, huge_settings.graph_space
+            )
+            load_parts = resolved_parts or self._index_parts
+        else:
+            load_parts = self._index_parts
         self._migrated_from_legacy = load_parts != self._index_parts
         self.vid_index = vector_index.from_name(embedding.get_embedding_dim(), *load_parts)
         self.embedding = embedding
@@ -222,10 +248,11 @@ class BuildSemanticIndex:
                 log.debug("No update vertices to build vector index.")
             succeeded = True
         finally:
-            migrated = succeeded and self._migrated_from_legacy
+            migrated = succeeded and scan_complete and self._migrated_from_legacy
             if added_count > 0 or removed_num > 0 or migrated:
                 self.vid_index.save_index_by_name(*self._index_parts)
-                self._migrated_from_legacy = False
+                if migrated or added_count > 0 or removed_num > 0:
+                    self._migrated_from_legacy = False
 
             if added_count > 0 or removed_num > 0 or migrated or (succeeded and scan_complete):
                 meta = _write_vid_index_meta(

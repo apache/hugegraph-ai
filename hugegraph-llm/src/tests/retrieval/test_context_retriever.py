@@ -68,3 +68,37 @@ def test_hybrid_mode_surfaces_partial_errors_explicitly():
     ]
     assert "secret123" not in repr(result["partial_errors"])
     assert "supersecret" not in repr(result["partial_errors"])
+
+
+def test_context_retriever_coverage_status_and_sanitized_logs(caplog):
+    graph_api = Mock()
+    graph_api.get_vertices_by_id.return_value = [{"id": "1:alice", "label": "person", "properties": {}}]
+    traverser_api = Mock()
+    traverser_api.k_neighbor.side_effect = RuntimeError("backend failed secret=topsecret999")
+
+    # Graph mode reports live_graph coverage_status and never logs raw exception secrets.
+    with caplog.at_level("WARNING"):
+        graph_res = retrieve_evidence_context(
+            query="",
+            mode="graph",
+            top_k=5,
+            seed_ids=["1:alice"],
+            graph_target={"graph": "hugegraph", "graphspace": "DEFAULT"},
+            graph_api=graph_api,
+            traverser_api=traverser_api,
+        )
+    assert graph_res["coverage_status"] == "live_graph"
+    assert graph_res["index_generation"] is None
+    assert "topsecret999" not in caplog.text
+
+    # Vector mode with an existing legacy index (index_generation=0) reports legacy, not missing.
+    legacy_res = retrieve_evidence_context(
+        query="alice",
+        mode="vector",
+        top_k=5,
+        seed_ids=None,
+        graph_target={"graph": "hugegraph", "graphspace": "DEFAULT"},
+        vector_search_fn=lambda _q, _k: ["1:alice"],
+        vid_index_meta={"index_generation": 0, "refreshed_at": None},
+    )
+    assert legacy_res["coverage_status"] == "legacy"

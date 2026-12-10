@@ -122,7 +122,7 @@ Windows PowerShell：
 | `list_write_plans_tool` | core | 按最近时间顺序列出当前操作者拥有的写计划 |
 | `cancel_write_plan_tool` | core | 将未执行的 `ISSUED` 写计划取消并转为 `EXPIRED` |
 | `reconcile_write_tool` | core | 仅通过 `plan_id` 和只读检查协调 `UNKNOWN` 或 `PARTIAL` 结果 |
-| `prepare_write_tool` | lean (`3.0`) | 统一写前干跑规划入口，覆盖 `schema`、`import`、`mutate`、`delete` |
+| `prepare_write_tool` | lean (`3.0`) | 统一写前干跑规划入口，覆盖 `schema`、`import`、`properties`、`delete` |
 | `validate_schema_tool` | lean (`3.0`) | 校验内联 JSON 或 `artifact_id`。安装 `hugegraph-llm-sdk` 时返回 `validation_scope="schema_structure"`。独立安装时检查必要集合和引用，返回 `validation_scope="limited_fallback"`。 |
 | `retrieve_context_tool` | lean (`3.0`) | 通过 HugeGraph-AI `/v1/retrieve-context` 执行图/向量/混合证据检索（需 `HUGEGRAPH_MCP_ALLOW_AI=true`） |
 
@@ -180,8 +180,9 @@ Windows PowerShell：
 ## 工具集命名与迁移
 
 `core` 和 `legacy` 选择同一个包内的工具分组，不是包发行版本、HugeGraph Server
-版本或 MCP 协议版本。两种工具集都返回 `mcp_tool_contract_version="2.0"`，
-选择较小的工具集不会改变工具契约版本。
+版本或 MCP 协议版本。默认 `compat` 配置下，`core` 与 `legacy` 都返回
+`mcp_tool_contract_version="2.0"`；选择 `HUGEGRAPH_MCP_CORE_PROFILE=lean` 时返回
+`mcp_tool_contract_version="3.0"`。
 
 从 `1.7.1` 升级时：
 
@@ -245,7 +246,7 @@ Schema 和图数据 dry-run 在操作数超过 200 或 payload 超过 1 MiB 时�
 | `HUGEGRAPH_PASSWORD` | 空 | HugeGraph 密码 |
 | `HUGEGRAPH_MCP_TOOLSET` | `core` | `core` 或 `legacy`；空白或未知值导致启动失败 |
 | `HUGEGRAPH_MCP_CORE_PROFILE` | `compat` | `compat`（`2.0`，24 个工具）或 `lean`（`3.0`，按能力过滤并启用 `prepare_write_tool`/`validate_schema_tool`/`retrieve_context_tool`） |
-| `HUGEGRAPH_MCP_CONFIRMATION_MODE` | `manual` | `manual` 或 `elicitation`（要求交互式 MCP stdio elicitation 确认后方可执行 `confirm_write_tool`） |
+| `HUGEGRAPH_MCP_CONFIRMATION_MODE` | `manual` | `manual` 或 `elicitation`（仅 stdio：要求交互式 MCP elicitation 确认后方可执行 `confirm_write_tool`，审批记录保存于进程内存，并禁用旧版直接确认与直连管理员写入路径） |
 | `HUGEGRAPH_MCP_READONLY` | `true` | 为 true 时禁止全部受控写入 |
 | `HUGEGRAPH_MCP_ALLOW_AI` | `false` | 是否允许调用 HugeGraph-AI |
 | `HUGEGRAPH_MCP_ADMIN_MODE` | `false` | 是否启用符合条件的管理/调试工具 |
@@ -263,19 +264,19 @@ Schema 和图数据 dry-run 在操作数超过 200 或 payload 超过 1 MiB 时�
 | `HUGEGRAPH_MCP_PLAN_STORE` | `sqlite` | 持久化 plan store 后端（`sqlite` 或 `postgres`） |
 | `HUGEGRAPH_MCP_PLAN_STORE_DSN` | 未设置 | PostgreSQL 连接 DSN（当 `HUGEGRAPH_MCP_PLAN_STORE=postgres` 时必填） |
 | `HUGEGRAPH_MCP_WRITE_INSTANCE_COUNT` | `1` | 可写 MCP 实例数；SQLite 要求精确为一 |
-| `HUGEGRAPH_MCP_STATE_DIR` | `$XDG_STATE_HOME/hugegraph-mcp` 或 `~/.local/state/hugegraph-mcp` | SQLite plan store 与 `LocalArtifactStore`（`artifacts/`）目录；多实例部署需挂载共享读写卷 |
+| `HUGEGRAPH_MCP_STATE_DIR` | `$XDG_STATE_HOME/hugegraph-mcp` 或 `~/.local/state/hugegraph-mcp` | SQLite plan store（`write_plans.sqlite3`）、旧版确认缓存（`confirmations.sqlite3`，单机本地）与 `LocalArtifactStore`（`artifacts/`）目录；PostgreSQL 多实例部署需为 `artifacts/` 挂载共享读写卷 |
 | `HUGEGRAPH_MCP_TRANSPORT` | `stdio` | MCP 传输方式（`stdio`、`http`、`streamable-http` 或 `sse`） |
 | `HUGEGRAPH_MCP_HTTP_HOST` | `127.0.0.1` | HTTP/SSE 传输监听地址 |
 | `HUGEGRAPH_MCP_HTTP_PORT` | `8000` | HTTP/SSE 传输监听端口；范围 `1..65535` |
 | `HUGEGRAPH_MCP_HTTP_PATH` | `/mcp` | HTTP 传输端点路径 |
 | `HUGEGRAPH_MCP_REQUIRE_AUTH` | `true` | HTTP/SSE 传输是否强制要求 Bearer 认证（设为 `0`/`false`/`no` 关闭；`/healthz` 与 `/readyz` 保持免认证） |
 | `HUGEGRAPH_MCP_BEARER_SECRET` | 未设置 | 可选的 HTTP/SSE 静态共享密钥 Bearer Token（配置后优先于 OAuth2/JWKS） |
-| `HUGEGRAPH_MCP_BEARER_SCOPES` | `mcp:read,mcp:write` | 使用 `HUGEGRAPH_MCP_BEARER_SECRET` 认证时授予的逗号分隔权限作用域列表 |
+| `HUGEGRAPH_MCP_BEARER_SCOPES` | `mcp:read,mcp:write` | 使用 `HUGEGRAPH_MCP_BEARER_SECRET` 认证时授予的逗号分隔权限作用域列表（HTTP 管理员工具需额外包含 `mcp:admin`） |
 | `HUGEGRAPH_MCP_DEPLOYMENT` | `default` | MCP Resource URI 中的部署标识 |
 | `HUGEGRAPH_MCP_EVENT_BUS` | `memory` | 用于资源失效通知的进程内事件总线后端 |
 | `HUGEGRAPH_MCP_GRAPH_ROUTES` | 未设置 | JSON 路由定义。公开图工具使用 `default` 路由的连接，并检查租户、作用域和只读策略。全局只读设置也生效。工具参数不支持切换其他别名。 |
 | `HUGEGRAPH_MCP_OAUTH_ISSUER` | 未设置 | Bearer 校验期望的 OAuth2/OIDC `iss` 声明 |
-| `HUGEGRAPH_MCP_OAUTH_AUDIENCE` | 未设置 | Bearer 校验期望的 OAuth2/OIDC `aud` 声明 |
+| `HUGEGRAPH_MCP_OAUTH_AUDIENCE` | 未设置 | Bearer 校验期望的 OAuth2/OIDC `aud` 声明（配置 OAuth/JWKS 时必填以保持 fail-closed） |
 | `HUGEGRAPH_MCP_OAUTH_JWKS_URL` | 未设置 | RS256/ES256 Bearer Token 校验的远程 JWKS URL |
 | `HUGEGRAPH_MCP_OAUTH_JWKS_JSON` | 未设置 | 内联 JWKS JSON 字符串（配置后优先于远程拉取） |
 
@@ -285,7 +286,7 @@ Schema 和图数据 dry-run 在操作数超过 200 或 payload 超过 1 MiB 时�
 
 ### AI 服务配置
 
-启用 AI 相关工具（`search_vid_embeddings_tool`、`refresh_vid_embeddings_tool`、`extract_graph_data_tool`、`design_schema_tool`、`generate_gremlin_tool`）需完成以下配置：
+启用 AI 相关工具（`search_vid_embeddings_tool`、`refresh_vid_embeddings_tool`、`extract_graph_data_tool`、`generate_gremlin_tool`，以及 `lean` 配置下的 `retrieve_context_tool`；`design_schema_tool` 仅读取实时 schema，不调用 HugeGraph-AI）需完成以下配置：
 
 1. 在 MCP 侧设置 `HUGEGRAPH_MCP_ALLOW_AI=true`、`HUGEGRAPH_AI_URL`，以及 `HUGEGRAPH_AI_TOKEN`（若 AI 服务开启认证）。
 2. 在 HugeGraph-AI 服务侧配置与 MCP 一致的 `GRAPH_URL`、`GRAPH_NAME` 与 `GRAPH_SPACE`（未设置或空白 `GRAPH_SPACE` 视为 `DEFAULT`；`HUGEGRAPH_AI_GRAPH_URL` 已失效）。

@@ -15,6 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import hashlib
+import re
 import uuid
 from typing import Any, Dict, List, Set, Union
 
@@ -26,6 +28,19 @@ from hugegraph_llm.indices.vector_index.base import VectorStoreBase
 from hugegraph_llm.utils.log import log
 
 COLLECTION_NAME_PREFIX = "hugegraph_llm_"
+_VALID_QDRANT_CHARS = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def _sanitize_collection_name(*name: str) -> str:
+    raw = "_".join(name)
+    if _VALID_QDRANT_CHARS.fullmatch(raw) and len(COLLECTION_NAME_PREFIX) + len(raw) <= 255:
+        return raw
+    encoded = re.sub(r"[^A-Za-z0-9_.-]", lambda m: f"_x{ord(m.group(0)):02x}_", raw)
+    max_body = 255 - len(COLLECTION_NAME_PREFIX)
+    if len(encoded) > max_body:
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+        encoded = f"{encoded[: max_body - 17]}_{digest}"
+    return encoded
 
 
 class QdrantVectorIndex(VectorStoreBase):
@@ -201,7 +216,7 @@ class QdrantVectorIndex(VectorStoreBase):
 
     @staticmethod
     def clean(*name: str):
-        name_str = "_".join(name)
+        name_str = _sanitize_collection_name(*name)
         client = QdrantClient(
             host=index_settings.qdrant_host,
             port=index_settings.qdrant_port,
@@ -216,7 +231,7 @@ class QdrantVectorIndex(VectorStoreBase):
     @staticmethod
     def from_name(embed_dim: int, *name: str, read_only: bool = False) -> "QdrantVectorIndex":
         assert index_settings.qdrant_host, "Qdrant host is not configured"
-        name_str = "_".join(name)
+        name_str = _sanitize_collection_name(*name)
         return QdrantVectorIndex(
             name=name_str,
             host=index_settings.qdrant_host,
@@ -228,7 +243,7 @@ class QdrantVectorIndex(VectorStoreBase):
 
     @staticmethod
     def exist(*name: str) -> bool:
-        name_str = "_".join(name)
+        name_str = _sanitize_collection_name(*name)
         client = QdrantClient(
             host=index_settings.qdrant_host,
             port=index_settings.qdrant_port,

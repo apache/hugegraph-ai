@@ -268,6 +268,7 @@ class SQLitePlanStore:
         owner_token: str | None = None,
         lease_seconds: int = 30,
         resume: bool = False,
+        check_expiry: bool = False,
     ) -> tuple[WritePlan, bool]:
         """Atomically elect one executor and persist its fencing lease."""
         if lease_seconds <= 0:
@@ -279,7 +280,7 @@ class SQLitePlanStore:
         with closing(sqlite3.connect(self.database_path, timeout=30)) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT status, lease_expires_at FROM write_plans WHERE plan_id = ?",
+                "SELECT status, lease_expires_at, expires_at FROM write_plans WHERE plan_id = ?",
                 (plan_id,),
             ).fetchone()
             if row is None:
@@ -289,17 +290,14 @@ class SQLitePlanStore:
             claimable = {PlanStatus.ISSUED}
             if resume:
                 claimable.update({PlanStatus.RETRYABLE_NOT_APPLIED, PlanStatus.PARTIAL})
+            if check_expiry and current in claimable and int(row[2]) <= now:
+                connection.rollback()
+                raise PlanTransitionError("plan has expired")
             lease_available = row[1] is None or int(row[1]) <= now
             if current in claimable and lease_available:
                 target = PlanStatus.EXECUTING if current is not PlanStatus.PARTIAL else current
-                updated = connection.execute(
-                    """
-                    UPDATE write_plans
-                    SET status = ?, confirmed_at = COALESCE(confirmed_at, ?),
-                        lease_owner = ?, lease_expires_at = ?
-                    WHERE plan_id = ? AND status = ?
-                      AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
-                    """,
+                expiry_clause = "AND expires_at > ?" if check_expiry else ""
+                params: tuple[Any, ...] = (
                     (
                         target.value,
                         now,
@@ -308,7 +306,29 @@ class SQLitePlanStore:
                         plan_id,
                         current.value,
                         now,
-                    ),
+                        now,
+                    )
+                    if check_expiry
+                    else (
+                        target.value,
+                        now,
+                        owner_token,
+                        now + lease_seconds,
+                        plan_id,
+                        current.value,
+                        now,
+                    )
+                )
+                updated = connection.execute(
+                    f"""
+                    UPDATE write_plans
+                    SET status = ?, confirmed_at = COALESCE(confirmed_at, ?),
+                        lease_owner = ?, lease_expires_at = ?
+                    WHERE plan_id = ? AND status = ?
+                      {expiry_clause}
+                      AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+                    """,
+                    params,
                 )
                 claimed = updated.rowcount == 1
             connection.commit()
@@ -316,6 +336,85 @@ class SQLitePlanStore:
         if plan is None:
             raise PlanTransitionError("plan disappeared after claim")
         return plan, claimed
+
+    def finish_plan(
+        self,
+        plan_id: str,
+        *,
+        owner_token: str,
+        target: PlanStatus,
+    ) -> WritePlan:
+        """Atomically complete an actively leased plan and clear its lease."""
+        self.prepare()
+        now = int(time.time())
+        with closing(sqlite3.connect(self.database_path, timeout=30)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT status, lease_owner, lease_expires_at
+                FROM write_plans
+                WHERE plan_id = ?
+                """,
+                (plan_id,),
+            ).fetchone()
+            if row is None:
+                connection.rollback()
+                raise PlanTransitionError("plan was not found")
+            current = PlanStatus(row[0])
+            if (
+                current not in {PlanStatus.EXECUTING, PlanStatus.PARTIAL}
+                or row[1] != owner_token
+                or row[2] is None
+                or int(row[2]) <= now
+            ):
+                connection.rollback()
+                raise PlanTransitionError("executor lease is absent, fenced out, or expired")
+            if current is not target and not can_transition(current, target):
+                connection.rollback()
+                raise PlanTransitionError(f"illegal transition: {current} -> {target}")
+            updated = connection.execute(
+                """
+                UPDATE write_plans
+                SET status = ?, lease_owner = NULL, lease_expires_at = NULL
+                WHERE plan_id = ?
+                  AND status = ?
+                  AND lease_owner = ?
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > ?
+                """,
+                (target.value, plan_id, current.value, owner_token, now),
+            )
+            if updated.rowcount != 1:
+                connection.rollback()
+                raise PlanTransitionError("executor lease is absent, fenced out, or expired")
+            connection.commit()
+        plan = self.get_plan(plan_id)
+        if plan is None:
+            raise PlanTransitionError("plan disappeared after finish")
+        return plan
+
+    def mark_uncertain_plan(self, plan_id: str) -> WritePlan:
+        """Transition a non-terminal plan to UNKNOWN and clear any active lease."""
+        self.prepare()
+        with closing(sqlite3.connect(self.database_path, timeout=30)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            updated = connection.execute(
+                """
+                UPDATE write_plans
+                SET status = ?, lease_owner = NULL, lease_expires_at = NULL
+                WHERE plan_id = ?
+                  AND status IN ('ISSUED', 'EXECUTING', 'PARTIAL', 'UNKNOWN')
+                """,
+                (PlanStatus.UNKNOWN.value, plan_id),
+            )
+            if updated.rowcount != 1:
+                connection.rollback()
+                raise PlanTransitionError("plan is missing or already in a terminal state")
+            connection.commit()
+        plan = self.get_plan(plan_id)
+        if plan is None:
+            raise PlanTransitionError("plan disappeared after mark_uncertain")
+        return plan
 
     def renew_lease(
         self,
@@ -963,7 +1062,11 @@ def plan_store_from_config(cfg=None) -> PlanStore:
             return PostgresSyncPlanStore(rt.plan_store, actor=actor, loop=rt._loop)
         if not cfg.plan_store_dsn:
             raise PlanStoreUnavailableError("PostgreSQL plan store requires plan_store_dsn")
-        return PostgresSyncPlanStore(PostgresPlanStore(cfg.plan_store_dsn), actor=actor, loop=None)
+        return PostgresSyncPlanStore(
+            PostgresPlanStore(cfg.plan_store_dsn, deployment_id=cfg.deployment_id),
+            actor=actor,
+            loop=None,
+        )
     if cfg.plan_store_backend != "sqlite":
         raise PlanStoreUnavailableError(f"Unsupported plan_store_backend: {cfg.plan_store_backend!r}")
     from hugegraph_mcp.runtime import get_current_actor
@@ -1024,6 +1127,7 @@ class ActorScopedSQLitePlanStore(SQLitePlanStore):
         owner_token: str | None = None,
         lease_seconds: int = 30,
         resume: bool = False,
+        check_expiry: bool = False,
     ) -> tuple[WritePlan, bool]:
         self._require_owner(plan_id)
         return self._base.claim_plan(
@@ -1031,6 +1135,7 @@ class ActorScopedSQLitePlanStore(SQLitePlanStore):
             owner_token=owner_token,
             lease_seconds=lease_seconds,
             resume=resume,
+            check_expiry=check_expiry,
         )
 
     def renew_lease(
@@ -1046,6 +1151,20 @@ class ActorScopedSQLitePlanStore(SQLitePlanStore):
             owner_token=owner_token,
             lease_seconds=lease_seconds,
         )
+
+    def finish_plan(
+        self,
+        plan_id: str,
+        *,
+        owner_token: str,
+        target: PlanStatus,
+    ) -> WritePlan:
+        self._require_owner(plan_id)
+        return self._base.finish_plan(plan_id, owner_token=owner_token, target=target)
+
+    def mark_uncertain_plan(self, plan_id: str) -> WritePlan:
+        self._require_owner(plan_id)
+        return self._base.mark_uncertain_plan(plan_id)
 
     def claim_operation(
         self,

@@ -318,13 +318,6 @@ def manage_graph_data(
                     "Do not confirm this import until the required backend capabilities pass integration tests."
                 )
         elif not get_effective_config().is_readonly():
-            issue_error = issue_plan(
-                plan_context,
-                target_bound_hash,
-                plan_payload=compiled_plan,
-            )
-            if issue_error is not None:
-                return issue_error
             try:
                 canonical_plan = compile_graph_write_plan(
                     compiled_plan,
@@ -333,6 +326,21 @@ def manage_graph_data(
                     tool_name=plan_tool_name,
                 )
                 plan_store_from_config().save_plan(canonical_plan)
+            except Exception as exc:
+                return envelope_err(
+                    ErrorType.FEATURE_DISABLED,
+                    "The graph change cannot be persisted as an executable atomic plan.",
+                    retryable=False,
+                    details={"reason": str(exc)},
+                )
+            issue_error = issue_plan(
+                plan_context,
+                target_bound_hash,
+                plan_payload=compiled_plan,
+            )
+            if issue_error is not None:
+                return issue_error
+            try:
                 from hugegraph_mcp.confirmation_store import ConfirmationStore
 
                 ConfirmationStore.from_config().bind_plan_id(

@@ -159,16 +159,23 @@ class OutboxEventRelay:
                 dispatched += 1
         return dispatched
 
-    async def prune_once(self) -> int:
+    async def prune_once(self, *, batch_limit: int = 1000, max_batches: int = 10) -> int:
         prune_fn = getattr(self._source, "prune_outbox", None)
         if not callable(prune_fn):
             return 0
-        return int(
-            await prune_fn(
-                max_age_seconds=self._outbox_max_age_s,
-                max_rows=self._outbox_max_rows,
+        total = 0
+        effective_batch = max(1, int(batch_limit))
+        for _ in range(max(1, int(max_batches))):
+            deleted = int(
+                await prune_fn(
+                    max_age_seconds=self._outbox_max_age_s,
+                    max_rows=self._outbox_max_rows,
+                )
             )
-        )
+            total += deleted
+            if deleted < effective_batch:
+                break
+        return total
 
     async def _run_loop(self) -> None:
         next_prune_at = time.monotonic() + self._prune_interval_s if self._prune_interval_s > 0 else float("inf")

@@ -21,8 +21,8 @@ import time
 from typing import Any
 
 from hugegraph_mcp.artifacts import get_default_artifact_store
-from hugegraph_mcp.artifacts.base import ArtifactNotFoundError
-from hugegraph_mcp.authorization import authorize_actor_for_route
+from hugegraph_mcp.artifacts.base import ArtifactAccessError, ArtifactNotFoundError
+from hugegraph_mcp.authorization import authorize_actor_for_route, authorize_tool_access
 from hugegraph_mcp.config import MCPConfig, reset_request_config, set_request_config
 from hugegraph_mcp.graph_routes import GraphRouteRegistry
 from hugegraph_mcp.plan_store import SQLitePlanStore
@@ -44,10 +44,13 @@ from hugegraph_mcp.tools.inspect_schema import inspect_schema
 
 
 def _resolve_target_guard(deployment: str, graphspace: str, graph: str, cfg: MCPConfig) -> MCPConfig:
+    actor = get_current_actor()
     if cfg.graph_routes_json:
         route = GraphRouteRegistry.from_config(cfg).resolve()
-        authorize_actor_for_route(get_current_actor(), route)
+        authorize_actor_for_route(actor, route)
         cfg = route.to_config(cfg)
+    else:
+        authorize_tool_access(actor, is_write=False)
     expected_dep = cfg.deployment_id
     expected_gs = cfg.graphspace or "DEFAULT"
     if deployment != expected_dep or graphspace != expected_gs or graph != cfg.graph:
@@ -215,6 +218,7 @@ async def read_plan_resource(
 ) -> str:
     rt = runtime or get_current_runtime()
     effective_actor = actor or get_current_actor()
+    authorize_tool_access(effective_actor, is_write=False)
     uri = build_plan_resource_uri(plan_id)
     parse_resource_uri(uri)
 
@@ -246,13 +250,14 @@ async def read_artifact_manifest_resource(
     uri = build_artifact_resource_uri(artifact_id)
     parse_resource_uri(uri)
     effective_actor = actor or get_current_actor()
+    authorize_tool_access(effective_actor, is_write=False)
     try:
         manifest = get_default_artifact_store(cfg).get_manifest(
             artifact_id,
             owner_key=effective_actor.principal_key,
             tenant=effective_actor.tenant,
         )
-    except ArtifactNotFoundError as exc:
+    except (ArtifactNotFoundError, ArtifactAccessError) as exc:
         raise ValueError(f"Resource {uri} not found") from exc
     return json.dumps({"uri": uri, "manifest": manifest.to_dict()}, ensure_ascii=False, indent=2)
 
@@ -269,6 +274,7 @@ async def read_artifact_part_resource(
     uri = build_artifact_resource_uri(artifact_id, part_id=part_id)
     parse_resource_uri(uri)
     effective_actor = actor or get_current_actor()
+    authorize_tool_access(effective_actor, is_write=False)
     store = get_default_artifact_store(cfg)
     try:
         store.get_manifest(
@@ -277,7 +283,7 @@ async def read_artifact_part_resource(
             tenant=effective_actor.tenant,
         )
         part = store.read_part(artifact_id, part_id, owner_key=effective_actor.principal_key)
-    except ArtifactNotFoundError as exc:
+    except (ArtifactNotFoundError, ArtifactAccessError) as exc:
         raise ValueError(f"Resource {uri} not found") from exc
     return json.dumps(
         {
@@ -371,11 +377,15 @@ def register_resources(mcp_app: Any) -> None:
                 raise InvalidResourceURIError(f"Resource subscriptions are not supported for plan URIs: {uri_str}")
             elif isinstance(parsed_uri, ArtifactResourceURI):
                 effective_actor = get_current_actor()
-                get_default_artifact_store(cfg).get_manifest(
-                    parsed_uri.artifact_id,
-                    owner_key=effective_actor.principal_key,
-                    tenant=effective_actor.tenant,
-                )
+                authorize_tool_access(effective_actor, is_write=False)
+                try:
+                    get_default_artifact_store(cfg).get_manifest(
+                        parsed_uri.artifact_id,
+                        owner_key=effective_actor.principal_key,
+                        tenant=effective_actor.tenant,
+                    )
+                except (ArtifactNotFoundError, ArtifactAccessError) as exc:
+                    raise ValueError(f"Resource {uri_str} not found") from exc
             if rt is not None:
                 session = ctx.session
                 rt.subscription_manager.subscribe_session(_session_key(session), uri_str, session)

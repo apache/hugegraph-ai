@@ -209,6 +209,8 @@ class ConfirmationStore:
         nonce_digest = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
         current_time = int(time.time())
         try:
+            if self.state_dir.exists() and not self.state_dir.is_dir():
+                raise ConfirmationStoreUnavailableError
             if not self.database_path.exists():
                 raise ConfirmationNotIssuedError
             with closing(sqlite3.connect(self.database_path, timeout=30)) as connection, connection:
@@ -254,6 +256,45 @@ class ConfirmationStore:
         except (OSError, sqlite3.Error) as exc:
             raise ConfirmationStoreUnavailableError from exc
 
+    def plan_id_for_nonce(self, nonce: str | None) -> str | None:
+        """Return the canonical WritePlan plan_id bound to an issued nonce, if any."""
+        if not nonce or not self.database_path.exists():
+            return None
+        nonce_digest = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
+        try:
+            with closing(sqlite3.connect(self.database_path, timeout=30)) as connection, connection:
+                self._ensure_schema(connection)
+                row = connection.execute(
+                    """
+                    SELECT plan_id, owner_principal FROM issued_confirmations
+                    WHERE nonce_digest = ? LIMIT 1
+                    """,
+                    (nonce_digest,),
+                ).fetchone()
+                if row is None:
+                    return None
+                stored_plan_id, stored_owner = row
+                if not self._owner_matches(str(stored_owner or "")):
+                    return None
+                return str(stored_plan_id) if stored_plan_id else None
+        except (OSError, sqlite3.Error) as exc:
+            raise ConfirmationStoreUnavailableError from exc
+
+    def plan_id_for_plan_hash(self, plan_hash: str | None) -> str | None:
+        """Return the canonical WritePlan plan_id recorded on a write_operations row, if any."""
+        if not plan_hash or not self.database_path.exists():
+            return None
+        try:
+            with closing(sqlite3.connect(self.database_path, timeout=30)) as connection, connection:
+                self._ensure_schema(connection)
+                row = connection.execute(
+                    "SELECT plan_id FROM write_operations WHERE plan_hash = ? LIMIT 1",
+                    (plan_hash,),
+                ).fetchone()
+                return str(row[0]) if row and row[0] else None
+        except (OSError, sqlite3.Error) as exc:
+            raise ConfirmationStoreUnavailableError from exc
+
     def revoke_by_plan_id(self, plan_id: str) -> int:
         """Revoke any issued legacy confirmation token bound to plan_id."""
         if not self.database_path.exists():
@@ -296,14 +337,14 @@ class ConfirmationStore:
                         raise ConfirmationAlreadyUsedError
                     issued = connection.execute(
                         """
-                        SELECT plan_hash, expires_at, issued_at, plan_payload_json, owner_principal
+                        SELECT plan_hash, expires_at, issued_at, plan_payload_json, owner_principal, plan_id
                         FROM issued_confirmations WHERE nonce_digest = ?
                         """,
                         (nonce_digest,),
                     ).fetchone()
                     if issued is None:
                         raise ConfirmationNotIssuedError
-                    issued_hash, issued_expires_at, issued_at, payload_json, stored_owner = issued
+                    issued_hash, issued_expires_at, issued_at, payload_json, stored_owner, bound_plan_id = issued
                     if not self._owner_matches(str(stored_owner or "")):
                         raise ConfirmationNotIssuedError
                     if issued_hash != plan_hash or issued_expires_at != int(expires_at):
@@ -322,8 +363,8 @@ class ConfirmationStore:
                         """
                         INSERT INTO write_operations (
                             plan_hash, nonce_digest, plan_payload_json,
-                            status, receipt_json, updated_at
-                        ) VALUES (?, ?, ?, ?, NULL, ?)
+                            status, receipt_json, updated_at, plan_id
+                        ) VALUES (?, ?, ?, ?, NULL, ?, ?)
                         """,
                         (
                             plan_hash,
@@ -331,6 +372,7 @@ class ConfirmationStore:
                             payload_json,
                             PlanStatus.EXECUTING.value,
                             consumed_at,
+                            bound_plan_id,
                         ),
                     )
                     connection.execute(
@@ -401,10 +443,14 @@ class ConfirmationStore:
                 plan_payload_json TEXT,
                 status TEXT NOT NULL,
                 receipt_json TEXT,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                plan_id TEXT
             )
             """
         )
+        op_columns = {row[1] for row in connection.execute("PRAGMA table_info(write_operations)")}
+        if "plan_id" not in op_columns:
+            connection.execute("ALTER TABLE write_operations ADD COLUMN plan_id TEXT")
         connection.commit()
 
     def _operation_row(self, field: str, value: str) -> dict[str, Any] | None:

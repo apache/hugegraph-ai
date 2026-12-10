@@ -13,6 +13,7 @@
 
 """Small helpers for dry-run -> plan_hash -> confirm write workflows."""
 
+import contextlib
 import time
 from typing import Any
 
@@ -177,14 +178,26 @@ def record_write_outcome(
 ) -> bool:
     """Persist an execution receipt; return False if durability is unavailable."""
     persisted_status = PlanStatus(status.value if isinstance(status, PlanStatus | ApplyStatus) else status)
+    store = ConfirmationStore.from_config()
     try:
-        ConfirmationStore.from_config().record_outcome(
+        store.record_outcome(
             plan_hash=plan_hash,
             status=persisted_status,
             receipt=receipt,
         )
     except (ConfirmationNotIssuedError, ConfirmationStoreUnavailableError):
         return False
+    with contextlib.suppress(ConfirmationStoreUnavailableError):
+        bound_plan_id = store.plan_id_for_plan_hash(plan_hash)
+        if bound_plan_id:
+            from hugegraph_mcp.plan_store import PlanStoreUnavailableError, PlanTransitionError, plan_store_from_config
+
+            with contextlib.suppress(PlanTransitionError, PlanStoreUnavailableError):
+                plan_store_from_config().transition_plan(
+                    bound_plan_id,
+                    expected=PlanStatus.EXECUTING,
+                    target=persisted_status,
+                )
     return True
 
 
@@ -270,20 +283,29 @@ def verify_and_consume_issued_plan(
             None,
         )
 
+    confirmation_store = ConfirmationStore.from_config()
+    bound_plan_id: str | None = None
+    plan_claimed = False
     try:
-        payload = ConfirmationStore.from_config().consume(
+        # Pre-validate legacy token (without consuming) before touching canonical PlanStore.
+        confirmation_store.issued_payload(
             nonce=nonce or "",
             plan_hash=submitted_hash,
             expires_at=int(expires_at or 0),
         )
-    except ConfirmationAlreadyUsedError:
-        return (
-            False,
-            ErrorType.PLAN_ALREADY_USED,
-            {"reason": ("This confirmation has already been used. Inspect the target state and run dry_run again.")},
-            None,
-        )
+        bound_plan_id = confirmation_store.plan_id_for_nonce(nonce or "")
     except ConfirmationNotIssuedError:
+        if confirmation_store.has_consumed(nonce):
+            return (
+                False,
+                ErrorType.PLAN_ALREADY_USED,
+                {
+                    "reason": (
+                        "This confirmation has already been used. Inspect the target state and run dry_run again."
+                    )
+                },
+                None,
+            )
         return (
             False,
             ErrorType.PLAN_HASH_MISMATCH,
@@ -311,6 +333,124 @@ def verify_and_consume_issued_plan(
             {"reason": ("Confirmation state is unavailable. The write was blocked before execution.")},
             None,
         )
+
+    if bound_plan_id:
+        from hugegraph_mcp.plan_store import PlanStoreUnavailableError, PlanTransitionError, plan_store_from_config
+
+        try:
+            canonical_store = plan_store_from_config()
+            canonical_store.transition_plan(
+                bound_plan_id,
+                expected=PlanStatus.ISSUED,
+                target=PlanStatus.EXECUTING,
+            )
+            plan_claimed = True
+        except PlanTransitionError:
+            try:
+                persisted = canonical_store.get_plan(bound_plan_id)
+            except PlanStoreUnavailableError:
+                persisted = None
+            if persisted is None:
+                return (
+                    False,
+                    ErrorType.PLAN_HASH_MISMATCH,
+                    {"reason": "No server-issued write plan matches this confirmation."},
+                    None,
+                )
+            if persisted.status is PlanStatus.EXPIRED:
+                with contextlib.suppress(ConfirmationStoreUnavailableError):
+                    confirmation_store.revoke_by_plan_id(bound_plan_id)
+                return (
+                    False,
+                    ErrorType.PLAN_EXPIRED,
+                    {"reason": "The server-issued plan has expired or was cancelled."},
+                    None,
+                )
+            if persisted.status in {PlanStatus.APPLIED, PlanStatus.ALREADY_APPLIED}:
+                with contextlib.suppress(ConfirmationStoreUnavailableError):
+                    confirmation_store.revoke_by_plan_id(bound_plan_id)
+                return (
+                    False,
+                    ErrorType.PLAN_ALREADY_USED,
+                    {
+                        "reason": (
+                            "This confirmation has already been applied via plan_id. "
+                            "Inspect the target state and run dry_run again."
+                        )
+                    },
+                    None,
+                )
+            return (
+                False,
+                ErrorType.WRITE_CONFLICT,
+                {"reason": f"Write plan is currently {persisted.status.value} and cannot be confirmed."},
+                None,
+            )
+        except PlanStoreUnavailableError:
+            return (
+                False,
+                ErrorType.SERVER_ERROR,
+                {"reason": "Canonical plan store is unavailable. The write was blocked before execution."},
+                None,
+            )
+
+    try:
+        payload = confirmation_store.consume(
+            nonce=nonce or "",
+            plan_hash=submitted_hash,
+            expires_at=int(expires_at or 0),
+        )
+    except Exception:
+        if plan_claimed and bound_plan_id:
+            from hugegraph_mcp.plan_store import PlanStoreUnavailableError, PlanTransitionError, plan_store_from_config
+
+            with contextlib.suppress(PlanTransitionError, PlanStoreUnavailableError):
+                plan_store_from_config().transition_plan(
+                    bound_plan_id,
+                    expected=PlanStatus.EXECUTING,
+                    target=PlanStatus.ISSUED,
+                )
+        try:
+            raise
+        except ConfirmationAlreadyUsedError:
+            return (
+                False,
+                ErrorType.PLAN_ALREADY_USED,
+                {
+                    "reason": (
+                        "This confirmation has already been used. Inspect the target state and run dry_run again."
+                    )
+                },
+                None,
+            )
+        except ConfirmationNotIssuedError:
+            return (
+                False,
+                ErrorType.PLAN_HASH_MISMATCH,
+                {"reason": "No server-issued dry-run plan matches this confirmation."},
+                None,
+            )
+        except ConfirmationPlanMismatchError:
+            return (
+                False,
+                ErrorType.PLAN_HASH_MISMATCH,
+                {"reason": "The confirmation does not match the server-issued plan."},
+                None,
+            )
+        except ConfirmationPlanExpiredError:
+            return (
+                False,
+                ErrorType.PLAN_EXPIRED,
+                {"reason": "The server-issued plan has expired."},
+                None,
+            )
+        except ConfirmationStoreUnavailableError:
+            return (
+                False,
+                ErrorType.SERVER_ERROR,
+                {"reason": ("Confirmation state is unavailable. The write was blocked before execution.")},
+                None,
+            )
     return True, None, None, payload
 
 

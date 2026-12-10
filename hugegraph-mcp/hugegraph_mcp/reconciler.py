@@ -36,6 +36,7 @@ from hugegraph_mcp.write_plan import (
     OperationPlan,
     PlanStatus,
     WritePlan,
+    _thaw,
 )
 
 ReconcileReader = Callable[[WritePlan, OperationPlan], Mapping[str, Any]]
@@ -62,10 +63,10 @@ def reconcile_operation_state(
 ) -> ApplyStatus:
     """Classify observed state without performing any write."""
 
-    observed = dict(observed_state)
-    if observed == dict(desired_state):
+    observed = _thaw(observed_state)
+    if observed == _thaw(desired_state):
         return ApplyStatus.APPLIED
-    if observed == dict(expected_state):
+    if observed == _thaw(expected_state):
         return ApplyStatus.RETRYABLE_NOT_APPLIED
     if kind.startswith("DELETE_") and observed.get("exists") is False:
         return ApplyStatus.APPLIED

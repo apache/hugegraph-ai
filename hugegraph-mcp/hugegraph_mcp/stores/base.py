@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 import uuid
 from dataclasses import dataclass, replace
@@ -248,11 +249,18 @@ class SyncToAsyncPlanStoreAdapter:
                     owner_token=owner_token,
                     lease_seconds=ttl_s,
                     resume=False,
+                    check_expiry=True,
                 )
             except PlanTransitionError as exc:
                 raise LeaseConflictError(str(exc)) from exc
             if not is_new:
                 raise LeaseConflictError(f"Plan {plan_id!r} cannot be claimed (status={claimed_plan.status.value})")
+            record = await asyncio.to_thread(self._sync_store.get_plan_record, plan_id)
+            persisted_exp = (
+                float(record["lease_expires_at"])
+                if record is not None and record.get("lease_expires_at") is not None
+                else time.time() + ttl_s
+            )
             fence = self._fences.get(plan_id, 0) + 1
             version = self._versions.get(plan_id, view.version) + 1
             self._fences[plan_id] = fence
@@ -261,7 +269,7 @@ class SyncToAsyncPlanStoreAdapter:
                 plan_id=plan_id,
                 holder=owner_token,
                 fence=fence,
-                expires_at=time.time() + ttl_s,
+                expires_at=persisted_exp,
                 plan_version=version,
             )
 
@@ -295,6 +303,9 @@ class SyncToAsyncPlanStoreAdapter:
             current_version = self._versions.get(lease.plan_id, 1)
             if current_version != expected_version or self._fences.get(lease.plan_id) != lease.fence:
                 raise LeaseConflictError(f"Stale version/fence for plan {lease.plan_id!r}")
+            remaining_s = lease.expires_at - time.time()
+            if remaining_s <= 0:
+                raise LeaseConflictError(f"Lease expired for plan {lease.plan_id!r}")
             attempt_token = receipt.attempt_token or f"att_{uuid.uuid4().hex[:12]}"
             try:
                 attempt = await asyncio.to_thread(
@@ -303,7 +314,7 @@ class SyncToAsyncPlanStoreAdapter:
                     operation_id,
                     owner_token=lease.holder,
                     attempt_token=attempt_token,
-                    lease_seconds=30,
+                    lease_seconds=max(1, math.ceil(remaining_s)),
                 )
                 bound_receipt = replace(receipt, attempt=attempt, attempt_token=attempt_token)
                 await asyncio.to_thread(
@@ -330,16 +341,19 @@ class SyncToAsyncPlanStoreAdapter:
             current_version = self._versions.get(lease.plan_id, 1)
             if current_version != expected_version or self._fences.get(lease.plan_id) != lease.fence:
                 raise LeaseConflictError(f"Stale version/fence for plan {lease.plan_id!r}")
-            if view.status != outcome.status:
+            if time.time() > lease.expires_at:
+                raise LeaseConflictError(f"Lease expired for plan {lease.plan_id!r}")
+            if view.status != outcome.status or view.status in {PlanStatus.EXECUTING, PlanStatus.PARTIAL}:
                 try:
                     await asyncio.to_thread(
-                        self._sync_store.transition_plan,
+                        self._sync_store.finish_plan,
                         lease.plan_id,
-                        expected=PlanStatus.EXECUTING,
+                        owner_token=lease.holder,
                         target=outcome.status,
                     )
                 except PlanTransitionError as exc:
                     raise LeaseConflictError(str(exc)) from exc
+            self._fences.pop(lease.plan_id, None)
             self._versions[lease.plan_id] = current_version + 1
             view = await self._read_unlocked(lease.plan_id, actor)
         if self._event_bus is not None:
@@ -361,13 +375,12 @@ class SyncToAsyncPlanStoreAdapter:
                 raise LeaseConflictError(f"Version mismatch for plan {plan_id!r}")
             try:
                 await asyncio.to_thread(
-                    self._sync_store.transition_plan,
+                    self._sync_store.mark_uncertain_plan,
                     plan_id,
-                    expected=view.status,
-                    target=PlanStatus.UNKNOWN,
                 )
             except PlanTransitionError as exc:
                 raise LeaseConflictError(str(exc)) from exc
+            self._fences.pop(plan_id, None)
             self._versions[plan_id] = current_version + 1
             return await self._read_unlocked(plan_id, actor)
 

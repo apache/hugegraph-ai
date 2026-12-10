@@ -180,6 +180,8 @@ class WkFlowState(GParam):
     vid_scan_incomplete_reason: Optional[str] = None
     removed_vid_vector_num: Optional[int] = None
     added_vid_vector_num: Optional[int] = None
+    index_generation: Optional[int] = None
+    refreshed_at: Optional[str] = None
     raw_texts: Optional[List] = None
     query_examples: Optional[List] = None
     few_shot_schema: Optional[Dict] = None
@@ -241,6 +243,8 @@ class WkFlowState(GParam):
         self.vid_scan_incomplete_reason = None
         self.removed_vid_vector_num = None
         self.added_vid_vector_num = None
+        self.index_generation = None
+        self.refreshed_at = None
 
         self.raw_texts = None
         self.query_examples = None

@@ -270,7 +270,7 @@ Schema 和图数据 dry-run 在操作数超过 200 或 payload 超过 1 MiB 时�
 | `HUGEGRAPH_MCP_TRANSPORT` | `stdio` | MCP 传输方式（`stdio`、`http`、`streamable-http` 或 `sse`） |
 | `HUGEGRAPH_MCP_HTTP_HOST` | `127.0.0.1` | HTTP/SSE 传输监听地址 |
 | `HUGEGRAPH_MCP_HTTP_PORT` | `8000` | HTTP/SSE 传输监听端口；范围 `1..65535` |
-| `HUGEGRAPH_MCP_HTTP_PATH` | `/mcp` | HTTP 传输端点路径 |
+| `HUGEGRAPH_MCP_HTTP_PATH` | `/mcp` | HTTP 传输字面量端点路径（禁止与 `/healthz`、`/readyz`、SSE `FASTMCP_MESSAGE_PATH` 重合，且不允许路由模板参数） |
 | `HUGEGRAPH_MCP_REQUIRE_AUTH` | `true` | HTTP/SSE 传输是否强制要求 Bearer 认证（设为 `0`/`false`/`no`/`off` 关闭；`/healthz` 与 `/readyz` 保持免认证） |
 | `HUGEGRAPH_MCP_BEARER_SECRET` | 未设置 | 可选的 HTTP/SSE 静态共享密钥 Bearer Token（去除空白后非空时生效，且优先于 OAuth2/JWKS） |
 | `HUGEGRAPH_MCP_BEARER_SCOPES` | `mcp:read`（只读）或 `mcp:read,mcp:write`（可写） | 使用 `HUGEGRAPH_MCP_BEARER_SECRET` 认证时授予的逗号分隔权限作用域列表（显式设为空白时 fail-closed 为无作用域；HTTP 管理员工具需额外包含 `mcp:admin`） |

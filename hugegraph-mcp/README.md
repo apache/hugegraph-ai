@@ -278,7 +278,7 @@ Structured reads remain available. `generate_gremlin_tool(execute=false)` additi
 | `HUGEGRAPH_MCP_TRANSPORT` | `stdio` | MCP transport (`stdio`, `http`, `streamable-http`, or `sse`) |
 | `HUGEGRAPH_MCP_HTTP_HOST` | `127.0.0.1` | Bind host for HTTP/SSE transports |
 | `HUGEGRAPH_MCP_HTTP_PORT` | `8000` | Bind port for HTTP/SSE transports; range `1..65535` |
-| `HUGEGRAPH_MCP_HTTP_PATH` | `/mcp` | Endpoint path for HTTP transport |
+| `HUGEGRAPH_MCP_HTTP_PATH` | `/mcp` | Literal endpoint path for HTTP transport (cannot collide with `/healthz`, `/readyz`, SSE `FASTMCP_MESSAGE_PATH`, or use route templates) |
 | `HUGEGRAPH_MCP_REQUIRE_AUTH` | `true` | Require Bearer authentication on HTTP/SSE transports (`0`/`false`/`no`/`off` disables auth; `/healthz` and `/readyz` remain unauthenticated) |
 | `HUGEGRAPH_MCP_BEARER_SECRET` | unset | Optional static shared-secret Bearer token for HTTP/SSE transports (takes precedence over OAuth2/JWKS when non-empty after trimming) |
 | `HUGEGRAPH_MCP_BEARER_SCOPES` | `mcp:read` (readonly) or `mcp:read,mcp:write` (writable) | Comma-separated scopes granted to requests authenticated via `HUGEGRAPH_MCP_BEARER_SECRET` (explicit empty value fails closed with no scopes; include `mcp:admin` to authorize HTTP admin tools) |

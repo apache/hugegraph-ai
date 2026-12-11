@@ -1034,3 +1034,158 @@ def test_route_level_readonly_blocks_writes_and_keeps_preview_consistent(
     assert prep_res["data"]["readonly_preview_only"] is True
     assert prep_res["data"]["confirmable"] is False
     assert "plan_id" not in prep_res["data"]
+
+
+# ========== 7. Reject MCP / SSE path collisions with unauthenticated health probes ==========
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "/healthz",
+        "/readyz",
+        "healthz",
+        "readyz",
+        "/healthz/",
+        "/readyz/",
+        "/HEALTHZ",
+        "/ReadyZ/",
+        "//healthz",
+        "/healthz/mcp",
+        "/readyz/sub",
+        "/{x}",
+        "/{x:path}",
+        "/foo/../healthz",
+        "/./healthz",
+        "/healthz?x=1",
+        "/healthz#frag",
+        "/%68ealthz",
+        r"/\healthz",
+        "/mcp with space",
+    ],
+)
+def test_http_path_rejects_probe_collisions_and_route_templates(
+    bad_path: str,
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ValueError):
+        MCPConfig.from_env({"HUGEGRAPH_MCP_HTTP_PATH": bad_path, "HUGEGRAPH_MCP_STATE_DIR": str(tmp_path)})
+    with pytest.raises(ValueError):
+        MCPConfig(http_path=bad_path, state_dir=tmp_path)
+
+
+def test_http_path_accepts_valid_non_colliding_paths(tmp_path: Path) -> None:
+    assert (
+        MCPConfig.from_env({"HUGEGRAPH_MCP_HTTP_PATH": "", "HUGEGRAPH_MCP_STATE_DIR": str(tmp_path)}).http_path
+        == "/mcp"
+    )
+    assert (
+        MCPConfig.from_env({"HUGEGRAPH_MCP_HTTP_PATH": "mcp-v2", "HUGEGRAPH_MCP_STATE_DIR": str(tmp_path)}).http_path
+        == "/mcp-v2"
+    )
+    assert (
+        MCPConfig.from_env(
+            {"HUGEGRAPH_MCP_HTTP_PATH": "/api/v1/mcp", "HUGEGRAPH_MCP_STATE_DIR": str(tmp_path)}
+        ).http_path
+        == "/api/v1/mcp"
+    )
+    # Segment prefix boundary must not falsely block unrelated paths
+    assert (
+        MCPConfig.from_env(
+            {"HUGEGRAPH_MCP_HTTP_PATH": "/healthz-mcp", "HUGEGRAPH_MCP_STATE_DIR": str(tmp_path)}
+        ).http_path
+        == "/healthz-mcp"
+    )
+
+
+def test_probe_paths_only_exempt_get_and_head_and_respect_root_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from starlette.applications import Starlette
+    from starlette.routing import Mount
+    from starlette.testclient import TestClient
+
+    monkeypatch.setenv("HUGEGRAPH_MCP_BEARER_SECRET", "probe-secret")
+    cfg = MCPConfig(state_dir=tmp_path, transport="streamable-http", readonly=True, http_path="/mcp")
+    app = server.create_http_app(cfg, require_auth=True)
+
+    with TestClient(app) as client:
+        assert client.get("/healthz").status_code == 200
+        assert client.head("/healthz").status_code == 200
+        assert client.get("/readyz").status_code == 200
+        assert client.head("/readyz").status_code == 200
+
+        # Non-GET/HEAD requests on probe paths MUST NOT bypass Bearer auth (401, not 405).
+        assert client.post("/healthz").status_code == 401
+        assert client.delete("/healthz").status_code == 401
+        assert client.put("/healthz").status_code == 401
+        assert client.post("/readyz").status_code == 401
+        assert client.delete("/readyz").status_code == 401
+        assert client.get("/healthz/").status_code == 401
+
+    # Mounted under root_path="/api": GET /api/healthz succeeds, POST /api/healthz -> 401.
+    mounted_api = Starlette(routes=[Mount("/api", app=app)])
+    with TestClient(mounted_api) as client:
+        assert client.get("/api/healthz").status_code == 200
+        assert client.post("/api/healthz").status_code == 401
+
+    # Mounted under root_path="/healthz": GET/POST /healthz/ resolves to app-relative "/" -> MUST NOT bypass auth!
+    root_cfg = MCPConfig(state_dir=tmp_path / "root", transport="streamable-http", readonly=True, http_path="/")
+    root_app = server.create_http_app(root_cfg, require_auth=True)
+    mounted_probe = Starlette(routes=[Mount("/healthz", app=root_app)])
+    with TestClient(mounted_probe, follow_redirects=False) as client:
+        assert client.get("/healthz/").status_code == 401
+        assert client.post("/healthz/").status_code == 401
+        assert client.get("/healthz/healthz").status_code == 200
+        assert client.post("/healthz/healthz").status_code == 401
+
+
+def test_probe_path_binds_anonymous_probe_actor_not_local_stdio() -> None:
+    from starlette.responses import JSONResponse
+    from starlette.testclient import TestClient
+
+    from hugegraph_mcp.auth_middleware import ActorContextMiddleware
+    from hugegraph_mcp.runtime import get_current_actor
+
+    observed: list[tuple[str, bool, frozenset[str]]] = []
+
+    async def _inner(scope, receive, send):
+        actor = get_current_actor()
+        observed.append((actor.issuer, actor.is_anonymous, actor.scopes))
+        resp = JSONResponse({"status": "ok"})
+        await resp(scope, receive, send)
+
+    mw = ActorContextMiddleware(_inner, require_auth=True, verifier=None)
+    client = TestClient(mw)
+    assert client.get("/healthz").status_code == 200
+    assert client.post("/healthz").status_code == 401
+
+    assert observed == [("probe", True, frozenset())]
+
+
+@pytest.mark.parametrize(
+    "bad_msg_path",
+    ["/", "/healthz", "/healthz/", "/readyz", "/readyz/", "/healthz/msg", "/{x}", "/sse", "/sse/"],
+)
+def test_sse_rejects_overlapping_or_probe_colliding_message_path(
+    bad_msg_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import fastmcp
+
+    monkeypatch.setattr(fastmcp.settings, "message_path", bad_msg_path)
+    cfg = MCPConfig(state_dir=tmp_path, transport="sse", http_path="/sse", readonly=True)
+    with pytest.raises(ValueError):
+        server.create_http_app(cfg, require_auth=True)
+
+
+@pytest.mark.parametrize("bad_sse_path", ["/messages", "/messages/", "/messages/sub"])
+def test_sse_rejects_http_path_overlapping_default_message_path(
+    bad_sse_path: str,
+    tmp_path: Path,
+) -> None:
+    cfg = MCPConfig(state_dir=tmp_path, transport="sse", http_path=bad_sse_path, readonly=True)
+    with pytest.raises(ValueError):
+        server.create_http_app(cfg, require_auth=True)

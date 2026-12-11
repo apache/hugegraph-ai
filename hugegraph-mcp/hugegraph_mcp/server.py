@@ -44,11 +44,14 @@ from hugegraph_mcp.authorization import (
 )
 from hugegraph_mcp.backend_capabilities import BackendFeature, profile_for
 from hugegraph_mcp.config import (
+    PUBLIC_PROBE_METHODS,
+    PUBLIC_PROBE_PATHS,
     MCPConfig,
     get_effective_config,
     parse_bool,
     reset_request_config,
     set_request_config,
+    validate_http_path,
 )
 from hugegraph_mcp.confirmation_policy import requires_interactive_confirmation
 from hugegraph_mcp.elicitation import confirm_plan_via_elicitation
@@ -1524,6 +1527,50 @@ def create_server(config: MCPConfig | None = None, *, toolset: str | None = None
     return server
 
 
+def _assert_probe_routes_unshadowed(app: Any) -> None:
+    """Verify reserved probe paths resolve exclusively to health/readiness handlers."""
+    from starlette.routing import Match
+
+    probe_names = {"healthz", "readyz"}
+    for probe_path in sorted(PUBLIC_PROBE_PATHS):
+        for method in sorted(PUBLIC_PROBE_METHODS):
+            scope = {
+                "type": "http",
+                "method": method,
+                "path": probe_path,
+                "root_path": "",
+                "headers": [],
+                "query_string": b"",
+            }
+            matched_route = None
+            for route in getattr(app, "routes", ()):
+                match, _ = route.matches(scope)
+                if match is Match.FULL:
+                    matched_route = route
+                    break
+            if matched_route is None or getattr(matched_route, "name", None) not in probe_names:
+                raise ValueError(
+                    f"Reserved probe endpoint {method} {probe_path!r} is shadowed by another route "
+                    f"({getattr(matched_route, 'path', None)!r})."
+                )
+        for method in ("POST", "DELETE", "PUT", "PATCH"):
+            scope = {
+                "type": "http",
+                "method": method,
+                "path": probe_path,
+                "root_path": "",
+                "headers": [],
+                "query_string": b"",
+            }
+            for route in getattr(app, "routes", ()):
+                match, _ = route.matches(scope)
+                if match is Match.FULL:
+                    raise ValueError(
+                        f"Reserved probe path {probe_path!r} must not accept {method} requests "
+                        f"(matched route {getattr(route, 'path', None)!r})."
+                    )
+
+
 def create_http_app(
     config: MCPConfig | None = None,
     *,
@@ -1532,8 +1579,21 @@ def create_http_app(
 ):
     """Build the Starlette ASGI app for Streamable HTTP / SSE with Actor auth middleware."""
     cfg = config or MCPConfig.from_env()
+    http_path = validate_http_path(cfg.http_path, field_name="HUGEGRAPH_MCP_HTTP_PATH")
     target_mcp = create_server(cfg) if config is not None else mcp
     transport = "streamable-http" if cfg.transport in {"http", "streamable-http"} else cfg.transport
+    if transport == "sse":
+        import fastmcp
+
+        message_path = validate_http_path(
+            fastmcp.settings.message_path,
+            field_name="FASTMCP_MESSAGE_PATH",
+            allow_root=False,
+        )
+        sse_canon = (http_path.rstrip("/") or "/").lower()
+        msg_canon = (message_path.rstrip("/") or "/").lower()
+        if sse_canon == msg_canon or sse_canon.startswith(f"{msg_canon}/") or msg_canon.startswith(f"{sse_canon}/"):
+            raise ValueError(f"HUGEGRAPH_MCP_HTTP_PATH={http_path!r} overlaps with SSE message path {message_path!r}.")
     if verifier is None:
         secret = (os.getenv("HUGEGRAPH_MCP_BEARER_SECRET") or "").strip()
         if secret:
@@ -1553,8 +1613,8 @@ def create_http_app(
                 jwks_payload=cfg.oauth_jwks_json,
                 required_scopes=tuple(sorted(cfg.oauth_required_scopes)),
             )
-    return target_mcp.http_app(
-        path=cfg.http_path,
+    app = target_mcp.http_app(
+        path=http_path,
         transport=transport,  # type: ignore[arg-type]
         middleware=[
             Middleware(
@@ -1566,6 +1626,8 @@ def create_http_app(
             )
         ],
     )
+    _assert_probe_routes_unshadowed(app)
+    return app
 
 
 def main() -> None:

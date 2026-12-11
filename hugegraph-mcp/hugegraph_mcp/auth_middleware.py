@@ -26,6 +26,7 @@ from starlette.authentication import AuthCredentials
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from hugegraph_mcp.config import PUBLIC_PROBE_METHODS, PUBLIC_PROBE_PATHS
 from hugegraph_mcp.runtime import (
     VerifiedClaims,
     actor_from_claims,
@@ -34,11 +35,31 @@ from hugegraph_mcp.runtime import (
     set_current_actor,
     set_current_runtime,
 )
+from hugegraph_mcp.stores.base import Actor
 
 if TYPE_CHECKING:
     from hugegraph_mcp.runtime import RuntimeContainer
 
-PUBLIC_PROBE_PATHS = frozenset({"/healthz", "/readyz"})
+_PUBLIC_PROBE_ACTOR = Actor(
+    issuer="probe",
+    tenant="anonymous",
+    subject="health-probe",
+    scopes=frozenset(),
+    is_anonymous=True,
+)
+
+
+def _resolve_route_path(scope: Scope) -> str:
+    """Resolve the app-relative route path matching Starlette's routing semantics."""
+    path = str(scope.get("path") or "")
+    root_path = str(scope.get("root_path") or "")
+    if not root_path or not path.startswith(root_path):
+        return path
+    if path == root_path:
+        return ""
+    if path[len(root_path)] == "/":
+        return path[len(root_path) :]
+    return path
 
 
 @runtime_checkable
@@ -105,9 +126,14 @@ class ActorContextMiddleware:
                 rt_token = set_current_runtime(rt)
 
         try:
-            path = scope.get("path", "")
-            if path in PUBLIC_PROBE_PATHS:
-                await self.app(scope, receive, send)
+            route_path = _resolve_route_path(scope)
+            method = str(scope.get("method") or "").upper()
+            if route_path in PUBLIC_PROBE_PATHS and method in PUBLIC_PROBE_METHODS:
+                probe_actor_token = set_current_actor(_PUBLIC_PROBE_ACTOR)
+                try:
+                    await self.app(scope, receive, send)
+                finally:
+                    reset_current_actor(probe_actor_token)
                 return
 
             auth_header = ""

@@ -29,6 +29,9 @@ from hugegraph_mcp.toolsets import DEFAULT_CORE_PROFILE, resolve_core_profile
 
 TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+PUBLIC_PROBE_PATHS: frozenset[str] = frozenset({"/healthz", "/readyz"})
+PUBLIC_PROBE_METHODS: frozenset[str] = frozenset({"GET", "HEAD"})
+_FORBIDDEN_HTTP_PATH_TOKENS = ("://", "?", "#", "\\", "%", "{", "}")
 LOGGER = logging.getLogger("hugegraph_mcp.config")
 CONFIG_ENV_NAMES = (
     "HUGEGRAPH_URL",
@@ -137,6 +140,11 @@ class MCPConfig:
     oauth_jwks_json: str | None = None
     oauth_required_scopes: frozenset[str] = frozenset()
     warnings: tuple[str, ...] = field(default_factory=tuple)
+
+    def __post_init__(self) -> None:
+        validated_http_path = validate_http_path(self.http_path, field_name="HUGEGRAPH_MCP_HTTP_PATH")
+        if validated_http_path != self.http_path:
+            object.__setattr__(self, "http_path", validated_http_path)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "MCPConfig":
@@ -284,11 +292,49 @@ def _parse_transport(value: str | None, warnings: list[str]) -> str:
     return "stdio"
 
 
+def validate_http_path(
+    value: str,
+    *,
+    field_name: str = "HUGEGRAPH_MCP_HTTP_PATH",
+    allow_root: bool = True,
+) -> str:
+    """Normalize and validate an HTTP endpoint path, rejecting probe-path collisions and route templates."""
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string path.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} must not be empty.")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError(f"{field_name}={value!r} must not contain whitespace or control characters.")
+    if any(token in cleaned for token in _FORBIDDEN_HTTP_PATH_TOKENS):
+        raise ValueError(
+            f"{field_name}={value!r} must be a literal URL path without route parameters, query, or escape characters."
+        )
+    if "//" in cleaned:
+        raise ValueError(f"{field_name}={value!r} must not contain duplicate slashes.")
+
+    normalized = cleaned if cleaned.startswith("/") else f"/{cleaned}"
+    segments = [seg for seg in normalized.split("/") if seg]
+    if any(seg in {".", ".."} for seg in segments):
+        raise ValueError(f"{field_name}={value!r} must not contain dot path segments.")
+
+    canonical = normalized.rstrip("/") or "/"
+    canonical_lower = canonical.lower()
+    if not allow_root and canonical == "/":
+        raise ValueError(f"{field_name}={value!r} must not be the root path '/'.")
+
+    for probe in sorted(PUBLIC_PROBE_PATHS):
+        if canonical_lower == probe or canonical_lower.startswith(f"{probe}/"):
+            raise ValueError(f"{field_name}={value!r} collides with reserved unauthenticated probe path {probe!r}.")
+        if not allow_root and probe.startswith(f"{canonical_lower}/"):
+            raise ValueError(f"{field_name}={value!r} shadows reserved unauthenticated probe path {probe!r}.")
+    return normalized
+
+
 def _normalize_http_path(value: str | None) -> str:
     if value is None or not value.strip():
         return "/mcp"
-    cleaned = value.strip()
-    return cleaned if cleaned.startswith("/") else f"/{cleaned}"
+    return validate_http_path(value, field_name="HUGEGRAPH_MCP_HTTP_PATH")
 
 
 def _parse_graph_path(graph_path: str) -> tuple[str, str]:

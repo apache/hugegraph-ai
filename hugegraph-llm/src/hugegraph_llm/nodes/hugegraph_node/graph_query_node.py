@@ -380,6 +380,14 @@ class GraphQueryNode(BaseNode):
             if not matched_vids:
                 return context
 
+            # The per-vertex limit is not a budget: N matched vertices can
+            # otherwise accumulate N * max_items paths before the result guard.
+            max_items = max(int(self._max_items), 0)
+            matched_vids = list(matched_vids)[:max_items]
+            if not matched_vids:
+                context["graph_result"] = []
+                return context
+
             gremlin_query = VERTEX_QUERY_TPL.format(keywords=matched_vids)
             vertexes = self._client.gremlin().exec(gremlin=gremlin_query)["data"]
             log.debug("Vids gremlin query: %s", gremlin_query)
@@ -388,6 +396,8 @@ class GraphQueryNode(BaseNode):
             paths: List[Any] = []
             # TODO: use generator or asyncio to speed up the query logic
             for matched_vid in matched_vids:
+                if len(paths) >= max_items:
+                    break
                 gremlin_query = VID_QUERY_NEIGHBOR_TPL.format(
                     keywords=f"'{matched_vid}'",
                     max_deep=self._max_deep,
@@ -396,7 +406,8 @@ class GraphQueryNode(BaseNode):
                     max_items=self._max_items,
                 )
                 log.debug("Kneighbor gremlin query: %s", gremlin_query)
-                paths.extend(self._client.gremlin().exec(gremlin=gremlin_query)["data"])
+                remaining = max_items - len(paths)
+                paths.extend(self._client.gremlin().exec(gremlin=gremlin_query)["data"][:remaining])
 
             (
                 graph_chain_knowledge,

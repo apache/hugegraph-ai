@@ -179,6 +179,7 @@ OpenAI 类型也可连接提供兼容接口的模型服务；服务商必须支�
 | `EDGE_LIMIT_PRE_LABEL` | Optional[Integer] | 8              | 每个标签的边数限制          |
 | `VECTOR_DIS_THRESHOLD` | Optional[Float]   | 0.9            | 向量距离阈值             |
 | `TOPK_PER_KEYWORD`     | Optional[Integer] | 1              | 每个关键词返回的 TopK 数量   |
+| `GRAPH_INDEX_ALLOW_LEGACY_ADOPTION` | Optional[Boolean] | false | 允许采用没有 provenance 的旧 graph_vids 索引；启用前需核对它属于当前 graph/graphspace/server |
 | `TOPK_RETURN_RESULTS`  | Optional[Integer] | 20             | 返回结果数量             |
 
 ### 向量数据库配置

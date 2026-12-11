@@ -19,6 +19,7 @@
 import json
 import re
 from collections.abc import Mapping
+from contextlib import nullcontext
 from typing import Any
 from urllib.parse import quote
 
@@ -28,6 +29,13 @@ from pyhugegraph.utils.exceptions import UnsupportedOperationError
 from pyhugegraph.utils.huge_requests import HGraphSession
 from pyhugegraph.utils.id_format import format_vertex_id
 from pyhugegraph.utils.util import ResponseValidation
+
+
+def target_guard(session):
+    """Serialize a target read/request with graph or graphspace switching."""
+
+    lock = getattr(session, "target_lock", None)
+    return lock if lock is not None else nullcontext()
 
 
 class ParameterHolder:
@@ -65,6 +73,23 @@ class RestResource(HGraphContext):
     """Request an explicit catalog operation through the shared transport."""
 
     def request(
+        self,
+        operation: str,
+        *,
+        path_params: Mapping[str, Any] | None = None,
+        params: Mapping[str, Any] | None = None,
+        body: Any = _UNSET,
+        headers: Mapping[str, str | None] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        # Hold the target for the path build and the send, so a graphspace
+        # switch cannot change the prefix between the two steps.
+        with target_guard(self.session):
+            return self._request(
+                operation, path_params=path_params, params=params, body=body, headers=headers, **kwargs
+            )
+
+    def _request(
         self,
         operation: str,
         *,

@@ -17,6 +17,7 @@
 
 
 import logging
+import threading
 from contextvars import ContextVar
 from copy import copy
 from typing import Any
@@ -72,6 +73,10 @@ class HGraphSession:
         """
         self._cfg = cfg
         self.adapter = ServerAdapter(cfg)
+        # Graph/graphspace switching and every request take this lock, so a
+        # retarget cannot interleave with an operation that is building or
+        # sending a request for the previous target.
+        self._target_lock = threading.RLock()
         self._closed = False
         self._retries = retries
         self._backoff_factor = backoff_factor
@@ -104,6 +109,10 @@ class HGraphSession:
             self._retries,
             self._backoff_factor,
         )
+
+    @property
+    def target_lock(self) -> threading.RLock:
+        return self._target_lock
 
     @property
     def timeout(self) -> tuple[float, float]:
@@ -173,6 +182,17 @@ class HGraphSession:
         method: str = "GET",
         validator=None,
         retries: bool = True,
+        **kwargs: Any,
+    ) -> Any:
+        with self._target_lock:
+            return self._request(path, method, validator, retries, **kwargs)
+
+    def _request(
+        self,
+        path: str,
+        method: str,
+        validator,
+        retries: bool,
         **kwargs: Any,
     ) -> Any:
         if validator is None:

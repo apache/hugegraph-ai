@@ -17,6 +17,7 @@
 
 """Graph administration; legacy get_* helpers retain their text responses."""
 
+from pyhugegraph.api.common import target_guard
 from pyhugegraph.api.rest import GraphsAPI
 from pyhugegraph.utils.util import ResponseValidation
 
@@ -29,18 +30,24 @@ class GraphsManager(GraphsAPI):
         return self.request("version.list", validator=ResponseValidation(content_type="text"))
 
     def get_graph_info(self) -> str:
-        return self.request(
-            "graphs.get",
-            path_params={"name": self.session.cfg.graph_name},
-            validator=ResponseValidation(content_type="text"),
-        )
+        with target_guard(self.session):
+            return self.request(
+                "graphs.get",
+                path_params={"name": self.session.cfg.graph_name},
+                validator=ResponseValidation(content_type="text"),
+            )
 
     def clear_graph_all_data(self):
-        return self.clear(self.session.cfg.graph_name, confirm_message="I'm sure to delete all data")
+        with target_guard(self.session):
+            return self.clear(
+                self.session.cfg.graph_name,
+                confirm_message="I'm sure to delete all data",
+            )
 
     def get_graph_config(self) -> str:
-        return self.request(
-            "graphs.get_conf",
-            path_params={"name": self.session.cfg.graph_name},
-            validator=ResponseValidation(content_type="text"),
-        )
+        with target_guard(self.session):
+            return self.request(
+                "graphs.get_conf",
+                path_params={"name": self.session.cfg.graph_name},
+                validator=ResponseValidation(content_type="text"),
+            )

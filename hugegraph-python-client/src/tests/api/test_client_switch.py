@@ -17,9 +17,13 @@
 
 """Switch the graph and graph space without creating another client."""
 
+import threading
+
 import pytest
 from pyhugegraph.client import PyHugeClient
 from pyhugegraph.utils.exceptions import UnsupportedOperationError
+
+pytestmark = pytest.mark.unit
 
 
 class _VersionResponse:
@@ -98,6 +102,39 @@ def test_use_graphspace_rejects_legacy_server_and_keeps_target(monkeypatch):
         huge.use_graph("g2")
         assert huge.graph().session.resolve("graph/vertices") == ("http://example.test/graphs/g2/graph/vertices")
     finally:
+        huge.close()
+
+
+def test_switch_waits_for_an_in_flight_target():
+    huge = client()
+    session = huge.graph().session
+    started = threading.Event()
+    release = threading.Event()
+    switched = threading.Event()
+
+    def hold_target():
+        with session.target_lock:
+            started.set()
+            assert release.wait(5)
+
+    def switch():
+        huge.use_graphspace("S2")
+        switched.set()
+
+    holder = threading.Thread(target=hold_target)
+    switcher = threading.Thread(target=switch)
+    try:
+        holder.start()
+        assert started.wait(5)
+        switcher.start()
+        assert not switched.wait(0.2)
+        release.set()
+        assert switched.wait(5)
+        assert huge.cfg.graphspace == "S2"
+    finally:
+        release.set()
+        holder.join(5)
+        switcher.join(5)
         huge.close()
 
 

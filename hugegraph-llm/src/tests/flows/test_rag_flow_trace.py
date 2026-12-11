@@ -135,6 +135,45 @@ def test_generated_gremlin_is_kept_and_reset_on_the_workflow_state(monkeypatch):
     assert state.gremlin is None
 
 
+def test_schedule_runs_the_real_graph_only_flow_with_stubbed_nodes(monkeypatch):
+    # Review asked for one path that builds the real flow and still returns
+    # both the answer and the trace. Node work is stubbed; scheduling is not.
+    from hugegraph_llm.flows import FlowName
+    from hugegraph_llm.flows.scheduler import Scheduler
+    from hugegraph_llm.nodes.common_node.merge_rerank_node import MergeRerankNode
+    from hugegraph_llm.nodes.hugegraph_node.graph_query_node import GraphQueryNode
+    from hugegraph_llm.nodes.hugegraph_node.schema import SchemaNode
+    from hugegraph_llm.nodes.index_node.semantic_id_query_node import SemanticIdQueryNode
+    from hugegraph_llm.nodes.llm_node.answer_synthesize_node import AnswerSynthesizeNode
+    from hugegraph_llm.nodes.llm_node.keyword_extract_node import KeywordExtractNode
+
+    payload = dict(ANSWERS, **TRACE)
+
+    def operator_schedule(self, data_json):
+        return payload
+
+    for node_cls in (
+        KeywordExtractNode,
+        SemanticIdQueryNode,
+        SchemaNode,
+        GraphQueryNode,
+        MergeRerankNode,
+        AnswerSynthesizeNode,
+    ):
+        monkeypatch.setattr(node_cls, "operator_schedule", operator_schedule)
+
+    res = Scheduler().schedule_flow(
+        FlowName.RAG_GRAPH_ONLY,
+        query="who is alice",
+        graph_only_answer=True,
+        include_trace=True,
+    )
+    assert res["graph_only_answer"] == "graph"
+    assert res["gremlin"] == "g.V().limit(1)"
+    assert res["keywords"] == ["alice"]
+    assert res["include_trace"] is True
+
+
 def test_graph_only_recall_only_mode_still_returns_the_state():
     # Existing behaviour used by the text2gremlin recall path must survive.
     payload = dict(ANSWERS, **TRACE, is_graph_rag_recall=True)

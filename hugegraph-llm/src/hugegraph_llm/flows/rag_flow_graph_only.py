@@ -144,14 +144,12 @@ class RAGGraphOnlyFlow(BaseFlow):
             return {"error": "No pipeline provided"}
         res = pipeline.getGParamWithNoEmpty("wkflow_state").to_json()
         log.info("RAGGraphOnlyFlow post processing success")
-        return (
-            {
+        keep_full_state = res.get("is_graph_rag_recall", False) or res.get("include_trace", False)
+        if not keep_full_state:
+            return {
                 "raw_answer": res.get("raw_answer", ""),
                 "vector_only_answer": res.get("vector_only_answer", ""),
                 "graph_only_answer": res.get("graph_only_answer", ""),
                 "graph_vector_answer": res.get("graph_vector_answer", ""),
             }
-            if not (res.get("is_graph_rag_recall", False) or
-                    res.get("include_trace", False))
-            else res
-        )
+        return res

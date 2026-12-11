@@ -31,7 +31,6 @@ from hugegraph_llm.flows.scheduler import SchedulerSingleton
 from hugegraph_llm.utils.decorators import with_task_id
 from hugegraph_llm.utils.log import log
 
-
 TRACE_FIELDS = (
     "keywords",
     "match_vids",

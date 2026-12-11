@@ -88,8 +88,11 @@ class TestBuildSemanticIndex(unittest.TestCase):
         self.assertEqual(builder.embedding, self.mock_embedding)
         self.assertEqual(builder.vid_index, self.mock_vector_store)
 
-        # Verify from_name was called with canonical namespaced parameters (including DEFAULT)
-        self.mock_vector_store_class.from_name.assert_called_once_with(384, "7_DEFAULT", "test_graph", "graph_vids_ns")
+        # Verify from_name was called with canonical physical-target bound parameters (including DEFAULT)
+        from hugegraph_llm.operators.index_op.build_semantic_index import vid_index_name_parts
+
+        expected_parts = vid_index_name_parts("test_graph", "DEFAULT", graph_url=self.mock_settings.graph_url)
+        self.mock_vector_store_class.from_name.assert_called_once_with(384, *expected_parts)
 
     def test_extract_names(self):
         # Create a builder
@@ -191,11 +194,12 @@ class TestBuildSemanticIndex(unittest.TestCase):
             self.assertEqual(result["index_generation"], 1)
             self.assertIsNotNone(result["refreshed_at"])
 
-            # Verify that add and save_index_by_name were called with canonical namespaced parts
+            # Verify that add and save_index_by_name were called with physical-target bound parts
+            from hugegraph_llm.operators.index_op.build_semantic_index import vid_index_name_parts
+
+            expected_parts = vid_index_name_parts("test_graph", "DEFAULT", graph_url=self.mock_settings.graph_url)
             self.mock_vector_store.add.assert_called_once()
-            self.mock_vector_store.save_index_by_name.assert_called_once_with(
-                "7_DEFAULT", "test_graph", "graph_vids_ns"
-            )
+            self.mock_vector_store.save_index_by_name.assert_called_once_with(*expected_parts)
 
     def test_run_without_primary_key_strategy(self):
         # Change schema to non-PRIMARY_KEY strategy
@@ -311,7 +315,10 @@ class TestBuildSemanticIndex(unittest.TestCase):
         self.assertEqual(self.mock_vector_store.add.call_count, 3)
         added_chunks = [len(call.args[1]) for call in self.mock_vector_store.add.call_args_list]
         self.assertEqual(added_chunks, [2, 2, 1])
-        self.mock_vector_store.save_index_by_name.assert_called_once_with("7_DEFAULT", "test_graph", "graph_vids_ns")
+        from hugegraph_llm.operators.index_op.build_semantic_index import vid_index_name_parts
+
+        expected_parts = vid_index_name_parts("test_graph", "DEFAULT", graph_url=self.mock_settings.graph_url)
+        self.mock_vector_store.save_index_by_name.assert_called_once_with(*expected_parts)
 
     def test_run_persists_completed_windows_on_partial_failure(self):
         from hugegraph_llm.operators.index_op.build_semantic_index import (
@@ -557,7 +564,7 @@ class TestBuildSemanticIndex(unittest.TestCase):
             legacy_idx.add([[1.0, 0.0]], ["1:legacy_poison"])
             legacy_idx.save_index_by_name(*legacy_parts)
 
-            canonical_parts = vid_index_name_parts("poison_graph", "tenant_p")
+            parts_a = vid_index_name_parts("poison_graph", "tenant_p", graph_url="http://server-a:8080")
             # Build with incomplete scan: must start clean and NEVER copy legacy_poison.
             builder_a = BuildSemanticIndex(self.mock_embedding, FaissVectorIndex)
             builder_a.run(
@@ -567,11 +574,13 @@ class TestBuildSemanticIndex(unittest.TestCase):
                     "vid_scan_incomplete_reason": "truncated",
                 }
             )
-            loaded_a = FaissVectorIndex.from_name(2, *canonical_parts, read_only=True)
+            loaded_a = FaissVectorIndex.from_name(2, *parts_a, read_only=True)
             self.assertEqual(loaded_a.get_all_properties(), ["1:server_a_vid"])
 
-            # Switch graph_url to server-b and run with incomplete scan: must NOT retain server_a_vid.
+            # Switch graph_url to server-b and run with incomplete scan: physically isolated from server-a.
             self.mock_settings.graph_url = "http://server-b:8080"
+            parts_b = vid_index_name_parts("poison_graph", "tenant_p", graph_url="http://server-b:8080")
+            self.assertNotEqual(parts_a, parts_b)
             builder_b = BuildSemanticIndex(self.mock_embedding, FaissVectorIndex)
             builder_b.run(
                 {
@@ -580,17 +589,22 @@ class TestBuildSemanticIndex(unittest.TestCase):
                     "vid_scan_incomplete_reason": "truncated",
                 }
             )
-            loaded_b = FaissVectorIndex.from_name(2, *canonical_parts, read_only=True)
+            loaded_b = FaissVectorIndex.from_name(2, *parts_b, read_only=True)
             self.assertEqual(loaded_b.get_all_properties(), ["1:server_b_vid"])
+            # Server A's index remains completely intact and un-clobbered!
+            self.assertEqual(
+                FaissVectorIndex.from_name(2, *parts_a, read_only=True).get_all_properties(), ["1:server_a_vid"]
+            )
             meta_b = read_vid_index_meta("poison_graph", "tenant_p")
             self.assertEqual(meta_b["graph_url"], "http://server-b:8080")
             self.assertEqual(meta_b["total_vids"], 1)
 
-            # Switch graph_url to server-c whose graph is empty (complete scan): stale file must be overwritten.
+            # Switch graph_url to server-c whose graph is empty (complete scan): isolated empty index created.
             self.mock_settings.graph_url = "http://server-c:8080"
+            parts_c = vid_index_name_parts("poison_graph", "tenant_p", graph_url="http://server-c:8080")
             builder_c = BuildSemanticIndex(self.mock_embedding, FaissVectorIndex)
             builder_c.run({"vertices": [], "vid_scan_complete": True})
-            loaded_c = FaissVectorIndex.from_name(2, *canonical_parts, read_only=True)
+            loaded_c = FaissVectorIndex.from_name(2, *parts_c, read_only=True)
             self.assertEqual(loaded_c.get_all_properties(), [])
             meta_c = read_vid_index_meta("poison_graph", "tenant_p")
             self.assertEqual(meta_c["graph_url"], "http://server-c:8080")
@@ -668,7 +682,6 @@ class TestBuildSemanticIndex(unittest.TestCase):
     def test_remote_vector_stores_isolate_canonical_and_never_read_or_delete_legacy(self):
         from hugegraph_llm.operators.index_op.build_semantic_index import (
             _VID_META_FILE,
-            _write_vid_index_meta,
             legacy_vid_index_name_parts,
             resolve_existing_vid_index_parts,
             vid_index_name_parts,
@@ -759,27 +772,42 @@ class TestBuildSemanticIndex(unittest.TestCase):
                 )
                 self.assertIsNone(resolve_existing_vid_index_parts(remote_cls, "remote_graph", "tenant_r"))
 
-                # Conflicting local vid_index_meta.json (different graph_url) fails closed on reads,
-                # and BuildSemanticIndex cleans & rebuilds canonical cleanly.
-                _write_vid_index_meta(
-                    "remote_graph",
-                    "DEFAULT",
-                    total_vids=1,
-                    added_count=1,
-                    removed_count=0,
-                    graph_url="http://server-a:8080",
-                    backend=store_name,
-                    embed_dim=2,
-                )
+                # Switching to server-b (even on a fresh replica with NO local sidecar!) resolves to a
+                # distinct physical-target remote collection: NEVER reads, mutates, or drops server-a's collection!
                 self.mock_settings.graph_url = "http://server-b:8080"
+                server_b_canonical = vid_index_name_parts("remote_graph", "DEFAULT", graph_url="http://server-b:8080")
+                self.assertNotEqual(server_b_canonical, default_canonical)
                 self.assertIsNone(resolve_existing_vid_index_parts(remote_cls, "remote_graph", "DEFAULT"))
+
+                # clean_all_graph_index from server-b MUST NOT drop server-a's collection or legacy!
+                with (
+                    patch.object(graph_index_utils, "huge_settings", self.mock_settings),
+                    patch("hugegraph_llm.utils.vector_index_utils.get_vector_index_class", return_value=remote_cls),
+                    patch.object(graph_index_utils.gr, "Info"),
+                ):
+                    graph_index_utils.clean_all_graph_index()
+                self.assertIn(default_canonical, collections)
+                self.assertNotIn(default_canonical, cleaned_parts)
+
+                # Building on server-b creates server-b's own isolated remote collection; server-a untouched!
                 rebuilder = BuildSemanticIndex(self.mock_embedding, remote_cls)
                 rebuilder.run({"vertices": ["1:server_b_vid"], "vid_scan_complete": False})
-                self.assertIn(default_canonical, cleaned_parts)
-                self.assertEqual(collections[default_canonical], ["1:server_b_vid"])
+                self.assertEqual(collections[server_b_canonical], ["1:server_b_vid"])
+                self.assertEqual(collections[default_canonical], ["1:default_vid"])
                 self.assertEqual(collections[legacy], ["1:legacy_foreign"])
 
-                # clean_all_graph_index (2 consecutive calls) deletes ONLY canonical, NEVER legacy!
+                # Corrupt local metadata on server-b's own collection fails closed on read and rebuilds only server-b.
+                b_meta_path = os.path.join(self.temp_dir, *server_b_canonical, _VID_META_FILE)
+                with open(b_meta_path, "w", encoding="utf-8") as f:
+                    f.write("{corrupt-json")
+                self.assertIsNone(resolve_existing_vid_index_parts(remote_cls, "remote_graph", "DEFAULT"))
+                rebuilder2 = BuildSemanticIndex(self.mock_embedding, remote_cls)
+                rebuilder2.run({"vertices": ["1:server_b_v2"], "vid_scan_complete": True})
+                self.assertIn(server_b_canonical, cleaned_parts)
+                self.assertEqual(collections[server_b_canonical], ["1:server_b_v2"])
+                self.assertEqual(collections[default_canonical], ["1:default_vid"])
+
+                # clean_all_graph_index (2 consecutive calls) on server-b deletes ONLY server-b, NEVER server-a or legacy!
                 with (
                     patch.object(graph_index_utils, "huge_settings", self.mock_settings),
                     patch("hugegraph_llm.utils.vector_index_utils.get_vector_index_class", return_value=remote_cls),
@@ -787,11 +815,92 @@ class TestBuildSemanticIndex(unittest.TestCase):
                 ):
                     graph_index_utils.clean_all_graph_index()
                     graph_index_utils.clean_all_graph_index()
-                self.assertNotIn(default_canonical, collections)
+                self.assertNotIn(server_b_canonical, collections)
+                self.assertIn(default_canonical, collections)
                 self.assertIn(legacy, collections)
+                self.assertNotIn(default_canonical, cleaned_parts)
                 self.assertNotIn(legacy, cleaned_parts)
                 self.assertNotIn(tenant_canonical, cleaned_parts)
                 self.mock_settings.graph_url = "http://server-a:8080"
+
+    def test_missing_graph_url_fails_closed_and_remote_sanitizers_bind_physical_target(self):
+        import sys
+        import types
+
+        from hugegraph_llm.indices.vector_index.faiss_vector_store import FaissVectorIndex
+        from hugegraph_llm.operators.index_op.build_semantic_index import (
+            _is_valid_vid_index_meta,
+            resolve_existing_vid_index_parts,
+            vid_index_name_parts,
+        )
+
+        # Stub optional pymilvus / qdrant_client drivers if not installed in this venv.
+        fake_pymilvus = types.ModuleType("pymilvus")
+        for attr in ("Collection", "CollectionSchema", "DataType", "FieldSchema", "connections", "utility"):
+            setattr(fake_pymilvus, attr, MagicMock())
+        fake_qdrant = types.ModuleType("qdrant_client")
+        fake_qdrant.__path__ = []  # type: ignore[attr-defined]
+        fake_qdrant.QdrantClient = MagicMock()
+        fake_qdrant_http = types.ModuleType("qdrant_client.http")
+        fake_qdrant_models = types.ModuleType("qdrant_client.http.models")
+        for attr in ("Distance", "PointIdsList", "PointStruct", "VectorParams"):
+            setattr(fake_qdrant_models, attr, MagicMock())
+        fake_qdrant_http.models = fake_qdrant_models
+        fake_qdrant.http = fake_qdrant_http
+        stub_modules = {}
+        if "pymilvus" not in sys.modules:
+            stub_modules["pymilvus"] = fake_pymilvus
+        if "qdrant_client" not in sys.modules:
+            stub_modules["qdrant_client"] = fake_qdrant
+            stub_modules["qdrant_client.http"] = fake_qdrant_http
+            stub_modules["qdrant_client.http.models"] = fake_qdrant_models
+
+        with patch.dict(sys.modules, stub_modules):
+            from hugegraph_llm.indices.vector_index.milvus_vector_store import (
+                _sanitize_collection_name as milvus_sanitize,
+            )
+            from hugegraph_llm.indices.vector_index.qdrant_vector_store import (
+                _sanitize_collection_name as qdrant_sanitize,
+            )
+
+        # Missing graph_url must fail closed everywhere (no None == None bypass).
+        self.assertFalse(
+            _is_valid_vid_index_meta(
+                {"graph": "g", "graphspace": "DEFAULT", "graph_url": None, "index_generation": 1},
+                graph_name="g",
+                space="DEFAULT",
+                graph_url=None,
+            )
+        )
+        self.assertIsNone(resolve_existing_vid_index_parts(FaissVectorIndex, "g", "DEFAULT", graph_url=None))
+        self.assertIsNone(resolve_existing_vid_index_parts(FaissVectorIndex, "g", "DEFAULT", graph_url="   "))
+        with self.assertRaises(ValueError):
+            vid_index_name_parts("g", "DEFAULT", graph_url=None)
+
+        # Equivalent normalized URLs map to the exact same remote collection; distinct URLs map disjointly.
+        parts_a1 = vid_index_name_parts("hugegraph", "DEFAULT", graph_url="http://staging-hg:8080/")
+        parts_a2 = vid_index_name_parts("hugegraph", "DEFAULT", graph_url="HTTP://user:secret@staging-hg:8080")
+        parts_b = vid_index_name_parts("hugegraph", "DEFAULT", graph_url="http://prod-hg:8080")
+        self.assertEqual(parts_a1, parts_a2)
+        self.assertNotEqual(parts_a1, parts_b)
+        self.assertNotEqual(milvus_sanitize(*parts_a1), milvus_sanitize(*parts_b))
+        self.assertNotEqual(qdrant_sanitize(*parts_a1), qdrant_sanitize(*parts_b))
+
+        # Escaping sanitizer must be injective: 'a-b' must never collide with literal 'a_x2d_b',
+        # and 'a/b' must never collide with literal 'a_x2f_b'.
+        self.assertNotEqual(milvus_sanitize("a-b"), milvus_sanitize("a_x2d_b"))
+        self.assertNotEqual(qdrant_sanitize("a/b"), qdrant_sanitize("a_x2f_b"))
+
+        # Long names stay within Milvus/Qdrant 255-char total limit while preserving URL isolation!
+        long_graph = "g_" + ("x" * 240)
+        long_a = vid_index_name_parts(long_graph, "DEFAULT", graph_url="http://staging-hg:8080")
+        long_b = vid_index_name_parts(long_graph, "DEFAULT", graph_url="http://prod-hg:8080")
+        m_a, m_b = milvus_sanitize(*long_a), milvus_sanitize(*long_b)
+        q_a, q_b = qdrant_sanitize(*long_a), qdrant_sanitize(*long_b)
+        self.assertLessEqual(len("hugegraph_llm_") + len(m_a), 255)
+        self.assertLessEqual(len("hugegraph_llm_") + len(q_a), 255)
+        self.assertNotEqual(m_a, m_b)
+        self.assertNotEqual(q_a, q_b)
 
     def test_get_graph_index_info_flow_ignores_unowned_legacy_and_mismatched_url(self):
         import json

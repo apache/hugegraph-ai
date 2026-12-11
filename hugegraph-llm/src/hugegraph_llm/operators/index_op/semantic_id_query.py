@@ -21,10 +21,11 @@ from typing import Any, Dict, List, Literal, Tuple
 
 from pyhugegraph.client import PyHugeClient
 
-from hugegraph_llm.config import huge_settings, resource_path
+from hugegraph_llm.config import huge_settings, resource_path, runtime_config_lock
 from hugegraph_llm.indices.vector_index.base import VectorStoreBase
 from hugegraph_llm.models.embeddings.base import BaseEmbedding
 from hugegraph_llm.operators.index_op.build_semantic_index import (
+    normalize_graph_url,
     resolve_existing_vid_index_parts,
     vid_index_name_parts,
 )
@@ -43,16 +44,28 @@ class SemanticIdQuery:
         topk_per_keyword: int = huge_settings.topk_per_keyword,
         vector_dis_threshold: float = huge_settings.vector_dis_threshold,
     ):
+        with runtime_config_lock:
+            graph_name = huge_settings.graph_name
+            graph_space = huge_settings.graph_space
+            raw_graph_url = getattr(huge_settings, "graph_url", None)
+            graph_user = huge_settings.graph_user
+            graph_pwd = huge_settings.graph_pwd
+        normalized_url = normalize_graph_url(raw_graph_url)
         resolved_parts = resolve_existing_vid_index_parts(
             vector_index,
-            huge_settings.graph_name,
-            huge_settings.graph_space,
-            graph_url=getattr(huge_settings, "graph_url", None),
+            graph_name,
+            graph_space,
+            graph_url=normalized_url,
         )
-        index_parts = resolved_parts or vid_index_name_parts(huge_settings.graph_name, huge_settings.graph_space)
-        self.index_dir = str(os.path.join(resource_path, *index_parts))
         has_exist_check = callable(getattr(vector_index, "exist", None))
-        if has_exist_check and resolved_parts is None:
+        if resolved_parts is not None:
+            index_parts: tuple[str, ...] | None = resolved_parts
+        elif normalized_url is not None:
+            index_parts = vid_index_name_parts(graph_name, graph_space, graph_url=normalized_url)
+        else:
+            index_parts = None
+        self.index_dir = str(os.path.join(resource_path, *index_parts)) if index_parts is not None else ""
+        if (has_exist_check and resolved_parts is None) or index_parts is None:
             self.vector_index = None
         else:
             try:
@@ -65,11 +78,11 @@ class SemanticIdQuery:
         self.topk_per_keyword = topk_per_keyword
         self.vector_dis_threshold = vector_dis_threshold
         self._client = PyHugeClient(
-            url=huge_settings.graph_url,
-            graph=huge_settings.graph_name,
-            user=huge_settings.graph_user,
-            pwd=huge_settings.graph_pwd,
-            graphspace=huge_settings.graph_space,
+            url=raw_graph_url,
+            graph=graph_name,
+            user=graph_user,
+            pwd=graph_pwd,
+            graphspace=graph_space,
         )
 
     def _exact_match_vids(self, keywords: List[str]) -> Tuple[List[str], List[str]]:

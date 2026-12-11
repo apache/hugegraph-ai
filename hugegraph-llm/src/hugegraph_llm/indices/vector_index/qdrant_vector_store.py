@@ -33,14 +33,17 @@ _VALID_QDRANT_CHARS = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 def _sanitize_collection_name(*name: str) -> str:
     raw = "_".join(name)
-    if _VALID_QDRANT_CHARS.fullmatch(raw) and len(COLLECTION_NAME_PREFIX) + len(raw) <= 255:
+    max_body = 255 - len(COLLECTION_NAME_PREFIX)
+    if _VALID_QDRANT_CHARS.fullmatch(raw) and len(raw) <= max_body:
         return raw
     encoded = re.sub(r"[^A-Za-z0-9_.-]", lambda m: f"_x{ord(m.group(0)):02x}_", raw)
-    max_body = 255 - len(COLLECTION_NAME_PREFIX)
-    if len(encoded) > max_body:
-        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-        encoded = f"{encoded[: max_body - 17]}_{digest}"
-    return encoded
+    # Include a structured tuple digest whenever escaping or truncation occurs so
+    # escaped names (e.g. 'a/b' -> 'a_x2f_b') never collide with literal names
+    # and truncated names preserve trailing physical-target fingerprints.
+    framed = "|".join(f"{len(seg)}:{seg}" for seg in name)
+    digest = hashlib.sha256(framed.encode("utf-8")).hexdigest()[:16]
+    prefix = encoded[: max_body - 17] if len(encoded) + 17 > max_body else encoded
+    return f"{prefix}_{digest}"
 
 
 class QdrantVectorIndex(VectorStoreBase):

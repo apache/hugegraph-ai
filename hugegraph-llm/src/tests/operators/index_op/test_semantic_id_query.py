@@ -73,6 +73,8 @@ class TestSemanticIdQuery(unittest.TestCase):
     def test_init(self, mock_settings, mock_resource_path):
         # Configure mocks
         mock_settings.graph_name = "test_graph"
+        mock_settings.graph_space = "DEFAULT"
+        mock_settings.graph_url = "http://127.0.0.1:8080"
         mock_settings.topk_per_keyword = 5
         mock_settings.vector_dis_threshold = 1.5
 
@@ -96,6 +98,8 @@ class TestSemanticIdQuery(unittest.TestCase):
     def test_run_by_query(self, mock_settings, mock_resource_path):
         # Configure mocks
         mock_settings.graph_name = "test_graph"
+        mock_settings.graph_space = "DEFAULT"
+        mock_settings.graph_url = "http://127.0.0.1:8080"
         mock_settings.topk_per_keyword = 5
         mock_settings.vector_dis_threshold = 1.5
 
@@ -121,6 +125,8 @@ class TestSemanticIdQuery(unittest.TestCase):
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient)
     def test_run_by_keywords_with_exact_match(self, mock_settings, mock_resource_path):
         mock_settings.graph_name = "test_graph"
+        mock_settings.graph_space = "DEFAULT"
+        mock_settings.graph_url = "http://127.0.0.1:8080"
         mock_settings.topk_per_keyword = 2
         mock_settings.vector_dis_threshold = 1.5
 
@@ -141,6 +147,8 @@ class TestSemanticIdQuery(unittest.TestCase):
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient)
     def test_run_with_empty_keywords(self, mock_settings, mock_resource_path):
         mock_settings.graph_name = "test_graph"
+        mock_settings.graph_space = "DEFAULT"
+        mock_settings.graph_url = "http://127.0.0.1:8080"
         mock_settings.topk_per_keyword = 5
         mock_settings.vector_dis_threshold = 1.5
 

@@ -16,6 +16,7 @@
 # under the License.
 
 import asyncio
+import hashlib
 import json
 import os
 from datetime import datetime, timezone
@@ -26,7 +27,7 @@ from uuid import uuid4
 
 from tqdm import tqdm
 
-from hugegraph_llm.config import huge_settings, resource_path
+from hugegraph_llm.config import huge_settings, resource_path, runtime_config_lock
 from hugegraph_llm.indices.vector_index.base import VectorStoreBase
 from hugegraph_llm.indices.vector_index.faiss_vector_store import FaissVectorIndex
 from hugegraph_llm.models.embeddings.base import BaseEmbedding
@@ -94,10 +95,40 @@ def legacy_vid_index_name_parts(graph_name: str) -> tuple[str, ...]:
     return (graph_name, "graph_vids")
 
 
-def vid_index_name_parts(graph_name: str, graph_space: Optional[str] = None) -> tuple[str, ...]:
+def snapshot_graph_target() -> tuple[str, Optional[str], Optional[str]]:
+    """Atomically snapshot ``(graph_name, graph_space, normalized_graph_url)`` under ``runtime_config_lock``."""
+    with runtime_config_lock:
+        graph_name = huge_settings.graph_name
+        graph_space = huge_settings.graph_space
+        graph_url = normalize_graph_url(getattr(huge_settings, "graph_url", None))
+    return graph_name, graph_space, graph_url
+
+
+def vid_index_target_fingerprint(
+    graph_name: str,
+    graph_space: Optional[str] = None,
+    *,
+    graph_url: Any = _UNSET_GRAPH_URL,
+) -> str:
+    """Return a deterministic 24-hex fingerprint binding ``(normalized_graph_url, graph_space, graph_name)``."""
+    space = effective_graphspace(graph_space)
+    normalized_url = _resolve_expected_graph_url(graph_url)
+    if normalized_url is None:
+        raise ValueError("A valid normalized graph_url is required to bind VID index storage.")
+    payload = json.dumps([normalized_url, space, str(graph_name)], separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def vid_index_name_parts(
+    graph_name: str,
+    graph_space: Optional[str] = None,
+    *,
+    graph_url: Any = _UNSET_GRAPH_URL,
+) -> tuple[str, ...]:
     space = effective_graphspace(graph_space)
     _validate_path_segment(str(graph_name), field_name="graph_name", allow_separators=True)
-    return (f"{len(space)}_{space}", graph_name, "graph_vids_ns")
+    target_hash = vid_index_target_fingerprint(graph_name, space, graph_url=graph_url)
+    return (f"{len(space)}_{space}", graph_name, f"graph_vids_pt_{target_hash}")
 
 
 def _is_local_faiss_store(vector_index_class: Any) -> bool:
@@ -113,17 +144,32 @@ def _vector_index_backend_name(vector_index_class: Any) -> Optional[str]:
 
 def _resolve_expected_graph_url(graph_url: Any) -> Optional[str]:
     if graph_url is _UNSET_GRAPH_URL:
-        return normalize_graph_url(getattr(huge_settings, "graph_url", None))
+        with runtime_config_lock:
+            raw_url = getattr(huge_settings, "graph_url", None)
+        return normalize_graph_url(raw_url)
     return normalize_graph_url(graph_url)
 
 
-def _vid_index_meta_path(graph_name: str, graph_space: Optional[str] = None) -> str:
-    parts = vid_index_name_parts(graph_name, graph_space)
+def _vid_index_meta_path(
+    graph_name: str,
+    graph_space: Optional[str] = None,
+    *,
+    graph_url: Any = _UNSET_GRAPH_URL,
+) -> str:
+    parts = vid_index_name_parts(graph_name, graph_space, graph_url=graph_url)
     return os.path.join(resource_path, *parts, _VID_META_FILE)
 
 
-def _remove_vid_index_meta(graph_name: str, graph_space: Optional[str] = None) -> None:
-    meta_path = _vid_index_meta_path(graph_name, graph_space)
+def _remove_vid_index_meta(
+    graph_name: str,
+    graph_space: Optional[str] = None,
+    *,
+    graph_url: Any = _UNSET_GRAPH_URL,
+) -> None:
+    expected_url = _resolve_expected_graph_url(graph_url)
+    if expected_url is None:
+        return
+    meta_path = _vid_index_meta_path(graph_name, graph_space, graph_url=expected_url)
     if os.path.exists(meta_path):
         os.remove(meta_path)
 
@@ -167,11 +213,11 @@ def _is_valid_vid_index_meta(
         return False
 
     raw_recorded_url = data.get("graph_url")
-    if raw_recorded_url is not None and not isinstance(raw_recorded_url, str):
+    if not isinstance(raw_recorded_url, str) or not raw_recorded_url.strip():
         return False
     recorded_url = normalize_graph_url(raw_recorded_url)
     expected_url = normalize_graph_url(graph_url)
-    if recorded_url != expected_url:
+    if recorded_url is None or expected_url is None or recorded_url != expected_url:
         return False
 
     recorded_backend = data.get("backend")
@@ -207,14 +253,21 @@ def resolve_existing_vid_index_parts(
       if a local ``vid_index_meta.json`` is present and corrupt or conflicting, fails closed.
     """
     space = effective_graphspace(graph_space)
-    canonical = vid_index_name_parts(graph_name, space)
+    expected_url = _resolve_expected_graph_url(graph_url)
+    if expected_url is None:
+        log.warning(
+            "Refusing to resolve VID index for graph %r (graphspace=%r): missing or invalid graph_url.",
+            graph_name,
+            space,
+        )
+        return None
+    canonical = vid_index_name_parts(graph_name, space, graph_url=expected_url)
     exist_fn = getattr(vector_index_class, "exist", None)
     if not callable(exist_fn) or not exist_fn(*canonical):
         return None
 
-    expected_url = _resolve_expected_graph_url(graph_url)
     backend = _vector_index_backend_name(vector_index_class)
-    meta_path = _vid_index_meta_path(graph_name, space)
+    meta_path = _vid_index_meta_path(graph_name, space, graph_url=expected_url)
     meta_exists, raw_meta = _read_raw_vid_index_meta(meta_path)
 
     if _is_local_faiss_store(vector_index_class):
@@ -263,7 +316,9 @@ def read_vid_index_meta(
         "index_generation": 0,
         "refreshed_at": None,
     }
-    meta_path = _vid_index_meta_path(graph_name, space)
+    if expected_url is None:
+        return default_meta
+    meta_path = _vid_index_meta_path(graph_name, space, graph_url=expected_url)
     meta_exists, data = _read_raw_vid_index_meta(meta_path)
     if not meta_exists or not _is_valid_vid_index_meta(
         data,
@@ -290,7 +345,7 @@ def _write_vid_index_meta(
 ) -> Dict[str, Any]:
     space = effective_graphspace(graph_space)
     effective_url = _resolve_expected_graph_url(graph_url)
-    parts = vid_index_name_parts(graph_name, space)
+    parts = vid_index_name_parts(graph_name, space, graph_url=effective_url)
     prev = read_vid_index_meta(graph_name, space, graph_url=effective_url, backend=backend)
     generation = int(prev.get("index_generation") or 0) + 1
     meta = {
@@ -325,10 +380,12 @@ def _write_vid_index_meta(
 
 class BuildSemanticIndex:
     def __init__(self, embedding: BaseEmbedding, vector_index: type[VectorStoreBase]):
-        self._graph_name = huge_settings.graph_name
-        self._graph_space = huge_settings.graph_space
-        self._graph_url = normalize_graph_url(getattr(huge_settings, "graph_url", None))
-        self._index_parts = vid_index_name_parts(self._graph_name, self._graph_space)
+        self._graph_name, self._graph_space, self._graph_url = snapshot_graph_target()
+        self._index_parts = vid_index_name_parts(
+            self._graph_name,
+            self._graph_space,
+            graph_url=self._graph_url,
+        )
         self._vector_index_class = vector_index
         self._backend_name = _vector_index_backend_name(vector_index)
         raw_dim = embedding.get_embedding_dim()
@@ -376,7 +433,7 @@ class BuildSemanticIndex:
                         "/".join(self._index_parts),
                     )
                     vector_index.clean(*self._index_parts)
-                    _remove_vid_index_meta(self._graph_name, self._graph_space)
+                    _remove_vid_index_meta(self._graph_name, self._graph_space, graph_url=self._graph_url)
                     self._rebuilt_from_fresh = True
             else:
                 self._rebuilt_from_fresh = True

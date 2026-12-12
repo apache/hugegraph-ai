@@ -30,6 +30,7 @@ from hugegraph_llm.operators.document_op.chunk_split import (
 )
 
 from ..config import huge_settings
+from .graph_index_naming import graph_vids_index_names
 from .hugegraph_utils import clean_hg_data
 from .log import log
 from .vector_index_utils import read_documents
@@ -50,7 +51,12 @@ def clean_all_graph_index():
     from .vector_index_utils import get_vector_index_class  # pylint: disable=import-outside-toplevel
 
     vector_index = get_vector_index_class(index_settings.cur_vector_index)
-    vector_index.clean(huge_settings.graph_name, "graph_vids")
+    for index_name in graph_vids_index_names(
+        huge_settings.graph_name,
+        huge_settings.graph_space,
+        huge_settings.graph_url,
+    ):
+        vector_index.clean(index_name, "graph_vids")
     vector_index.clean("gremlin_examples")
     log.warning("Clear graph index and text2gql index successfully!")
     gr.Info("Clear graph index and text2gql index successfully!")

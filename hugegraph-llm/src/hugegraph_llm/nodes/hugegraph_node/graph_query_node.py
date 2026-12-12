@@ -80,6 +80,7 @@ class GraphQueryNode(BaseNode):
     _client: Optional[PyHugeClient] = None
     _max_deep: Optional[int] = None
     _max_items: Optional[int] = None
+    _max_recall_paths: Optional[int] = None
     _prop_to_match: Optional[str] = None
     _num_gremlin_generate_example: int = -1
     gremlin_prompt: str = ""
@@ -93,15 +94,31 @@ class GraphQueryNode(BaseNode):
         """
         Initialize the graph query operator.
         """
-        self._client: PyHugeClient = PyHugeClient(
-            url=huge_settings.graph_url,
-            graph=huge_settings.graph_name,
-            user=huge_settings.graph_user,
-            pwd=huge_settings.graph_pwd,
-            graphspace=huge_settings.graph_space,
-        )
+        graph_connection = getattr(self.wk_input, "graph_client_config", None)
+        if graph_connection:
+            # Request-scoped snapshot validated by the API layer.  Do not read
+            # huge_settings again here: a concurrent config update must not
+            # switch this recall to a different graph.
+            self._client: PyHugeClient = PyHugeClient(
+                url=graph_connection["url"],
+                graph=graph_connection["graph"],
+                user=graph_connection["user"],
+                pwd=graph_connection["pwd"],
+                graphspace=graph_connection.get("graphspace"),
+                timeout=(0.5, huge_settings.graph_gremlin_execute_timeout),
+            )
+        else:
+            self._client: PyHugeClient = PyHugeClient(
+                url=huge_settings.graph_url,
+                graph=huge_settings.graph_name,
+                user=huge_settings.graph_user,
+                pwd=huge_settings.graph_pwd,
+                graphspace=huge_settings.graph_space,
+                timeout=(0.5, huge_settings.graph_gremlin_execute_timeout),
+            )
         self._max_deep = self.wk_input.max_deep or 2
         self._max_items = self.wk_input.max_graph_items or huge_settings.max_graph_items
+        self._max_recall_paths = huge_settings.max_recall_paths
         self._prop_to_match = self.wk_input.prop_to_match
         self._num_gremlin_generate_example = (
             self.wk_input.gremlin_tmpl_num if self.wk_input.gremlin_tmpl_num is not None else -1
@@ -153,7 +170,17 @@ class GraphQueryNode(BaseNode):
             result = self._client.gremlin().exec(gremlin=gremlin)["data"]
             if result == [None]:
                 result = []
-            context["graph_result"] = [json.dumps(item, ensure_ascii=False) for item in result]
+            serialized = [json.dumps(item, ensure_ascii=False) for item in result]
+            result_bytes = sum(len(item.encode("utf-8")) for item in serialized)
+            if result_bytes > huge_settings.graph_gremlin_max_result_bytes:
+                log.warning(
+                    "Generated gremlin result is %d bytes (limit %d); using the subgraph fallback.",
+                    result_bytes,
+                    huge_settings.graph_gremlin_max_result_bytes,
+                )
+                context["graph_result"] = []
+                return context
+            context["graph_result"] = serialized
             if context["graph_result"]:
                 context["graph_result_flag"] = 1
                 context["graph_context_head"] = (
@@ -355,6 +382,18 @@ class GraphQueryNode(BaseNode):
             if not matched_vids:
                 return context
 
+            # The per-vertex limit is not a budget: N matched vertices can
+            # otherwise accumulate N * max_items paths before the result guard.
+            # Give every matched vertex an even share of one aggregate budget,
+            # preserving the sorted per-vertex order instead of truncating a set.
+            matched_vids = sorted(matched_vids, key=str)
+            recall_paths = self._max_recall_paths
+            if recall_paths is None:
+                recall_paths = huge_settings.max_recall_paths
+            budget = max(int(recall_paths), 0)
+            if not matched_vids or budget == 0:
+                context["graph_result"] = []
+                return context
             gremlin_query = VERTEX_QUERY_TPL.format(keywords=matched_vids)
             vertexes = self._client.gremlin().exec(gremlin=gremlin_query)["data"]
             log.debug("Vids gremlin query: %s", gremlin_query)
@@ -362,16 +401,23 @@ class GraphQueryNode(BaseNode):
             vertex_knowledge = self._format_graph_from_vertex(query_result=vertexes)
             paths: List[Any] = []
             # TODO: use generator or asyncio to speed up the query logic
-            for matched_vid in matched_vids:
+            for index, matched_vid in enumerate(matched_vids):
+                remaining = budget - len(paths)
+                if remaining <= 0:
+                    break
+                # Recompute the share so a vertex with few paths leaves its
+                # unused budget to the remaining vertices.
+                per_vid = max(1, remaining // (len(matched_vids) - index))
+                limit = min(int(self._max_items), per_vid, remaining)
                 gremlin_query = VID_QUERY_NEIGHBOR_TPL.format(
                     keywords=f"'{matched_vid}'",
                     max_deep=self._max_deep,
                     edge_labels=edge_labels_str,
                     edge_limit=edge_limit_amount,
-                    max_items=self._max_items,
+                    max_items=limit,
                 )
                 log.debug("Kneighbor gremlin query: %s", gremlin_query)
-                paths.extend(self._client.gremlin().exec(gremlin=gremlin_query)["data"])
+                paths.extend(self._client.gremlin().exec(gremlin=gremlin_query)["data"][:remaining])
 
             (
                 graph_chain_knowledge,
@@ -437,9 +483,16 @@ class GraphQueryNode(BaseNode):
 
             # initial flag: -1 means no result, 0 means subgraph query, 1 means gremlin query
             data_json["graph_result_flag"] = -1
-            # 1. Try to perform a query based on the generated gremlin
+            # 1. Try to perform a query based on the generated gremlin.  A
+            # failure here (missing index/LLM configuration, malformed model
+            # output, etc.) must not skip the safe subgraph fallback.
             if self._num_gremlin_generate_example >= 0:
-                data_json = self._gremlin_generate_query(data_json)
+                try:
+                    data_json = self._gremlin_generate_query(data_json)
+                except Exception as e:  # pylint: disable=broad-except,broad-exception-caught
+                    log.error("GraphRAG Gremlin generation failed; using subgraph fallback: %s", e)
+                    data_json["graph_result"] = []
+                    data_json["graph_result_flag"] = -1
             # 2. Try to perform a query based on subgraph-search if the previous query failed
             if not data_json.get("graph_result"):
                 data_json = self._subgraph_query(data_json)

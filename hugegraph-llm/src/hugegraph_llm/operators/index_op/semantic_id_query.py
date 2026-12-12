@@ -17,13 +17,15 @@
 
 
 import os
-from typing import Any, Dict, List, Literal, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from pyhugegraph.client import PyHugeClient
 
 from hugegraph_llm.config import huge_settings, resource_path
 from hugegraph_llm.indices.vector_index.base import VectorStoreBase
 from hugegraph_llm.models.embeddings.base import BaseEmbedding
+from hugegraph_llm.utils.graph_index_migration import copy_legacy_faiss_index
+from hugegraph_llm.utils.graph_index_naming import graph_index_provenance, graph_vids_index_names
 from hugegraph_llm.utils.log import log
 
 
@@ -38,22 +40,51 @@ class SemanticIdQuery:
         topk_per_query: int = 10,
         topk_per_keyword: int = huge_settings.topk_per_keyword,
         vector_dis_threshold: float = huge_settings.vector_dis_threshold,
+        graph_client_config: Optional[Dict[str, Any]] = None,
     ):
-        self.index_dir = str(os.path.join(resource_path, huge_settings.graph_name, "graph_vids"))
-        self.vector_index = vector_index.from_name(
-            embedding.get_embedding_dim(), huge_settings.graph_name, "graph_vids"
+        if graph_client_config:
+            graph_name = graph_client_config.get("graph") or huge_settings.graph_name
+            url = graph_client_config.get("url") or huge_settings.graph_url
+            user = graph_client_config.get("user", huge_settings.graph_user)
+            pwd = graph_client_config.get("pwd", huge_settings.graph_pwd)
+            graphspace = graph_client_config.get("graphspace")
+        else:
+            graph_name = huge_settings.graph_name
+            url = huge_settings.graph_url
+            user = huge_settings.graph_user
+            pwd = huge_settings.graph_pwd
+            graphspace = huge_settings.graph_space
+        index_names = graph_vids_index_names(graph_name, graphspace, url)
+        copy_legacy_faiss_index(
+            vector_index,
+            index_names[0],
+            index_names[1],
+            graph_index_provenance(graph_name, graphspace, url),
+            verified_target=huge_settings.graph_index_legacy_adoption_target,
         )
+        index_name = index_names[0]
+        self.index_dir = str(os.path.join(resource_path, index_name, "graph_vids"))
+        self.vector_index = vector_index.from_name(embedding.get_embedding_dim(), index_name, "graph_vids")
         self.embedding = embedding
         self.by = by
         self.topk_per_query = topk_per_query
         self.topk_per_keyword = topk_per_keyword
         self.vector_dis_threshold = vector_dis_threshold
         self._client = PyHugeClient(
-            url=huge_settings.graph_url,
-            graph=huge_settings.graph_name,
-            user=huge_settings.graph_user,
-            pwd=huge_settings.graph_pwd,
-            graphspace=huge_settings.graph_space,
+            url=url,
+            graph=graph_name,
+            user=user,
+            pwd=pwd,
+            graphspace=graphspace,
+        )
+
+    def _search(self, query_vector, top_k: int, dis_threshold=None) -> List[Any]:
+        if dis_threshold is None:
+            return self.vector_index.search(query_vector, top_k=top_k)
+        return self.vector_index.search(
+            query_vector,
+            top_k=top_k,
+            dis_threshold=float(dis_threshold),
         )
 
     def _exact_match_vids(self, keywords: List[str]) -> Tuple[List[str], List[str]]:
@@ -80,10 +111,10 @@ class SemanticIdQuery:
         fuzzy_match_result = []
         for keyword in keywords:
             keyword_vector = self.embedding.get_text_embedding(keyword)
-            results = self.vector_index.search(
+            results = self._search(
                 keyword_vector,
                 top_k=self.topk_per_keyword,
-                dis_threshold=float(self.vector_dis_threshold),
+                dis_threshold=self.vector_dis_threshold,
             )
             if results:
                 fuzzy_match_result.extend(results[: self.topk_per_keyword])
@@ -94,7 +125,7 @@ class SemanticIdQuery:
         if self.by == "query":
             query = context["query"]
             query_vector = self.embedding.get_text_embedding(query)
-            results = self.vector_index.search(query_vector, top_k=self.topk_per_query)
+            results = self._search(query_vector, top_k=self.topk_per_query)
             if results:
                 graph_query_list.update(results[: self.topk_per_query])
         else:  # by keywords

@@ -15,6 +15,7 @@
 
 from pycgraph import GPipeline
 
+from hugegraph_llm.config import huge_settings, runtime_config_lock
 from hugegraph_llm.flows.common import BaseFlow
 from hugegraph_llm.nodes.hugegraph_node.fetch_graph_data import FetchGraphDataNode
 from hugegraph_llm.nodes.index_node.build_semantic_index import BuildSemanticIndexNode
@@ -24,7 +25,16 @@ from hugegraph_llm.state.ai_state import WkFlowInput, WkFlowState
 # pylint: disable=arguments-differ,keyword-arg-before-vararg
 class UpdateVidEmbeddingsFlow(BaseFlow):
     def prepare(self, prepared_input: WkFlowInput, **kwargs):
-        pass
+        # Fetching, schema lookup and index naming must all use one target even
+        # if /config/graph changes while the background update runs.
+        with runtime_config_lock:
+            prepared_input.graph_client_config = {
+                "url": huge_settings.graph_url,
+                "graph": huge_settings.graph_name,
+                "user": huge_settings.graph_user,
+                "pwd": huge_settings.graph_pwd,
+                "graphspace": huge_settings.graph_space,
+            }
 
     def build_flow(self, **kwargs):
         pipeline = GPipeline()

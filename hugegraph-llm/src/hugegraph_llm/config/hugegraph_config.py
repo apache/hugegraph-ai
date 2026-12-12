@@ -54,10 +54,19 @@ class HugeGraphConfig(BaseConfig):
     max_graph_path: int = 10
     max_graph_items: int = 30
     edge_limit_pre_label: int = 8
+    # Generated Gremlin executes inside the AI service before MCP can bound the
+    # response; cap the client wait and the materialized result bytes.
+    graph_gremlin_execute_timeout: int = 30
+    graph_gremlin_max_result_bytes: int = 1_048_576
 
     # vector config
     vector_dis_threshold: float = 0.9
     topk_per_keyword: int = 1
+    # Adopt a pre-scoping graph_vids index without provenance only for this
+    # verified target, formatted as "graph|graphspace|server".
+    graph_index_legacy_adoption_target: str = ""
+    # Aggregate path budget for the default recall across all matched vids.
+    max_recall_paths: int = 100
 
     # rerank config
     topk_return_results: int = 20

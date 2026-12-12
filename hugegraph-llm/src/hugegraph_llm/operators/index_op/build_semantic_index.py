@@ -24,14 +24,37 @@ from hugegraph_llm.config import huge_settings
 from hugegraph_llm.indices.vector_index.base import VectorStoreBase
 from hugegraph_llm.models.embeddings.base import BaseEmbedding
 from hugegraph_llm.operators.hugegraph_op.schema_manager import SchemaManager
+from hugegraph_llm.utils.graph_index_migration import copy_legacy_faiss_index, write_index_provenance
+from hugegraph_llm.utils.graph_index_naming import graph_index_provenance, graph_vids_index_names
 from hugegraph_llm.utils.log import log
 
 
 class BuildSemanticIndex:
-    def __init__(self, embedding: BaseEmbedding, vector_index: type[VectorStoreBase]):
-        self.vid_index = vector_index.from_name(embedding.get_embedding_dim(), huge_settings.graph_name, "graph_vids")
+    def __init__(self, embedding: BaseEmbedding, vector_index: type[VectorStoreBase], graph_client_config=None):
+        if graph_client_config:
+            # One snapshot for the schema client, the graph name and the index
+            # key, so a concurrent /config/graph update cannot mix targets.
+            self.graph_name = graph_client_config.get("graph") or huge_settings.graph_name
+            graphspace = graph_client_config.get("graphspace")
+            url = graph_client_config.get("url") or huge_settings.graph_url
+        else:
+            self.graph_name = huge_settings.graph_name
+            graphspace = huge_settings.graph_space
+            url = huge_settings.graph_url
+        index_names = graph_vids_index_names(self.graph_name, graphspace, url)
+        self.provenance = graph_index_provenance(self.graph_name, graphspace, url)
+        copy_legacy_faiss_index(
+            vector_index,
+            index_names[0],
+            index_names[1],
+            self.provenance,
+            verified_target=huge_settings.graph_index_legacy_adoption_target,
+        )
+        self.index_name = index_names[0]
+        self.vid_index = vector_index.from_name(embedding.get_embedding_dim(), self.index_name, "graph_vids")
+        write_index_provenance(self.index_name, self.provenance)
         self.embedding = embedding
-        self.sm = SchemaManager(huge_settings.graph_name)
+        self.sm = SchemaManager(self.graph_name, connection=graph_client_config)
 
     def _extract_names(self, vertices: list[str]) -> list[str]:
         return [v.split(":")[1] for v in vertices]
@@ -73,7 +96,8 @@ class BuildSemanticIndex:
             self.vid_index.add(added_embeddings, added_vids)
 
         if removed_num or added_vids:
-            self.vid_index.save_index_by_name(huge_settings.graph_name, "graph_vids")
+            self.vid_index.save_index_by_name(self.index_name, "graph_vids")
+            write_index_provenance(self.index_name, self.provenance)
         else:
             log.debug("No vertex index changes to save.")
         context.update(

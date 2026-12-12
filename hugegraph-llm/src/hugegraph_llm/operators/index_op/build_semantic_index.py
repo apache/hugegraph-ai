@@ -379,8 +379,23 @@ def _write_vid_index_meta(
 
 
 class BuildSemanticIndex:
-    def __init__(self, embedding: BaseEmbedding, vector_index: type[VectorStoreBase]):
-        self._graph_name, self._graph_space, self._graph_url = snapshot_graph_target()
+    def __init__(
+        self,
+        embedding: BaseEmbedding,
+        vector_index: type[VectorStoreBase],
+        *,
+        graph_connection: Optional[Dict[str, Any]] = None,
+    ):
+        self._graph_connection = dict(graph_connection) if graph_connection is not None else None
+        if self._graph_connection is not None:
+            raw_graph = self._graph_connection.get("graph")
+            if not isinstance(raw_graph, str) or not raw_graph.strip():
+                raise ValueError("graph_connection must include a non-empty 'graph' name.")
+            self._graph_name = raw_graph
+            self._graph_space = self._graph_connection.get("graphspace")
+            self._graph_url = normalize_graph_url(self._graph_connection.get("url"))
+        else:
+            self._graph_name, self._graph_space, self._graph_url = snapshot_graph_target()
         self._index_parts = vid_index_name_parts(
             self._graph_name,
             self._graph_space,
@@ -389,8 +404,10 @@ class BuildSemanticIndex:
         self._vector_index_class = vector_index
         self._backend_name = _vector_index_backend_name(vector_index)
         raw_dim = embedding.get_embedding_dim()
+        self._raw_dim = raw_dim
         self._embed_dim = raw_dim if isinstance(raw_dim, int) and not isinstance(raw_dim, bool) else None
         self._rebuilt_from_fresh = False
+        self._pending_remote_rebuild = False
 
         if _is_local_faiss_store(vector_index):
             verified_parts = resolve_existing_vid_index_parts(
@@ -429,20 +446,26 @@ class BuildSemanticIndex:
                 )
                 if verified_parts is None:
                     log.warning(
-                        "Rebuilding remote VID index %s from scratch due to corrupt or mismatched ownership metadata.",
+                        "Deferring destructive rebuild of remote VID index %s with corrupt or mismatched "
+                        "ownership metadata until a complete scan and embedding pass succeeds.",
                         "/".join(self._index_parts),
                     )
-                    vector_index.clean(*self._index_parts)
-                    _remove_vid_index_meta(self._graph_name, self._graph_space, graph_url=self._graph_url)
+                    self._pending_remote_rebuild = True
                     self._rebuilt_from_fresh = True
+                    self.vid_index = None  # type: ignore[assignment]
+                else:
+                    self.vid_index = vector_index.from_name(raw_dim, *self._index_parts)
             else:
                 self._rebuilt_from_fresh = True
-            self.vid_index = vector_index.from_name(raw_dim, *self._index_parts)
+                self.vid_index = vector_index.from_name(raw_dim, *self._index_parts)
         else:
             self.vid_index = vector_index.from_name(raw_dim, *self._index_parts)
 
         self.embedding = embedding
-        self.sm = SchemaManager(self._graph_name)
+        if self._graph_connection is not None:
+            self.sm = SchemaManager(self._graph_name, connection=self._graph_connection)
+        else:
+            self.sm = SchemaManager(self._graph_name)
 
     def _extract_names(self, vertices: list[Any]) -> list[str]:
         names = []
@@ -474,10 +497,59 @@ class BuildSemanticIndex:
         vertexlabels = self.sm.schema.get_schema()["vertexlabels"]
         all_pk_flag = bool(vertexlabels) and all(data.get("id_strategy") == "PRIMARY_KEY" for data in vertexlabels)
 
-        past_vids = self.vid_index.get_all_properties()
         # TODO: We should build vid vector index separately, especially when the vertices may be very large
         present_vids = context["vertices"]  # Warning: data truncated by fetch_graph_data.py
         scan_complete = context.get("vid_scan_complete") is True
+
+        if self._pending_remote_rebuild:
+            if not scan_complete:
+                raise RuntimeError(
+                    "Refusing to replace remote VID index with corrupt or mismatched ownership metadata "
+                    "from an incomplete vertex scan."
+                )
+            added_vids = list(dict.fromkeys(present_vids))
+            precomputed_chunks: list[tuple[list[Any], list[Any]]] = []
+            if added_vids:
+                log.info(
+                    "Precomputing embeddings for %s vertices before replacing remote VID index...", len(added_vids)
+                )
+                for start in range(0, len(added_vids), _EMBED_WINDOW_SIZE):
+                    chunk_vids = added_vids[start : start + _EMBED_WINDOW_SIZE]
+                    vids_to_process = self._extract_names(chunk_vids) if all_pk_flag else [str(v) for v in chunk_vids]
+                    chunk_embeddings = asyncio.run(self._get_embeddings_parallel(vids_to_process))
+                    precomputed_chunks.append((chunk_embeddings, chunk_vids))
+            # All scan & embedding steps succeeded; now safely replace the remote collection.
+            self._vector_index_class.clean(*self._index_parts)
+            _remove_vid_index_meta(self._graph_name, self._graph_space, graph_url=self._graph_url)
+            self.vid_index = self._vector_index_class.from_name(self._raw_dim, *self._index_parts)
+            added_count = 0
+            for chunk_embeddings, chunk_vids in precomputed_chunks:
+                self.vid_index.add(chunk_embeddings, chunk_vids)
+                added_count += len(chunk_vids)
+            self.vid_index.save_index_by_name(*self._index_parts)
+            self._pending_remote_rebuild = False
+            self._rebuilt_from_fresh = False
+            meta = _write_vid_index_meta(
+                self._graph_name,
+                self._graph_space,
+                total_vids=len(self.vid_index.get_all_properties()),
+                added_count=added_count,
+                removed_count=0,
+                graph_url=self._graph_url,
+                backend=self._backend_name,
+                embed_dim=self._embed_dim,
+            )
+            context.update(
+                {
+                    "removed_vid_vector_num": 0,
+                    "added_vid_vector_num": added_count,
+                    "index_generation": meta["index_generation"],
+                    "refreshed_at": meta["refreshed_at"],
+                }
+            )
+            return context
+
+        past_vids = self.vid_index.get_all_properties()
         if scan_complete:
             removed_vids = set(past_vids) - set(present_vids)
             removed_num = self.vid_index.remove(removed_vids)

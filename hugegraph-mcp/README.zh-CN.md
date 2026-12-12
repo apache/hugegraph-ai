@@ -295,7 +295,7 @@ Schema 和图数据 dry-run 在操作数超过 200 或 payload 超过 1 MiB 时�
 1. 在 MCP 侧设置 `HUGEGRAPH_MCP_ALLOW_AI=true`、`HUGEGRAPH_AI_URL`，以及 `HUGEGRAPH_AI_TOKEN`（若 AI 服务开启认证）。
 2. 在 HugeGraph-AI 服务侧配置与 MCP 一致的 `GRAPH_URL`、`GRAPH_NAME` 与 `GRAPH_SPACE`（未设置或空白 `GRAPH_SPACE` 视为 `DEFAULT`；`HUGEGRAPH_AI_GRAPH_URL` 已失效）。
 3. 使用 `refresh_vid_embeddings_tool`（调用 `POST /v1/vid-embeddings/refresh`）时，需在 MCP 开启 `HUGEGRAPH_MCP_READONLY=false`、`HUGEGRAPH_MCP_ADMIN_MODE=true` 并传入 `confirm=true`；同时在 AI 服务侧开启 `ENABLE_LOGIN=true`、`HUGEGRAPH_LLM_ENABLE_THIN_WRITES=true`，并配置与 `HUGEGRAPH_AI_TOKEN` 一致的 `USER_TOKEN`。
-4. **VID 索引升级说明**：所有 GraphSpace（含 `DEFAULT`）均将本地与远程 VID 索引（`graph_vids_pt_<target_hash>`）绑定至物理图目标（归一化 `graph_url`、`graphspace`、`graph`），并强校验归属元数据（`graph`、`graphspace`、归一化 `graph_url`、`backend`、`index_generation >= 1`）。升级前无命名空间的旧 `graph_vids` 或未绑定物理目标的 `graph_vids_ns` 索引默认 fail-closed（返回 `coverage_status="missing"`），不会被静默复用、迁移或删除；升级后请显式执行一次 `refresh_vid_embeddings_tool(confirm=True)`（或在 HugeGraph-AI 侧重建 VID 索引）。
+4. **VID 索引升级说明**：所有 GraphSpace（含 `DEFAULT`）均将本地与远程 VID 索引（`graph_vids_pt_<target_hash>`）绑定至物理图目标（归一化 `graph_url`、`graphspace`、`graph`）。本地 FAISS 索引强校验 `vid_index_meta.json` 归属元数据（`graph`、`graphspace`、归一化 `graph_url`、`backend`、`index_generation >= 1`）；远程向量库（Milvus / Qdrant）通过 `graph_vids_pt_<target_hash>` 跨副本隔离物理目标而不强制要求本地 sidecar（因此无本地 `vid_index_meta.json` 的新副本仍可读取已有远程集合，返回 `coverage_status="ready"`、`index_generation=0`；若本地 sidecar 存在且损坏或不匹配仍 fail-closed 为 `coverage_status="missing"`）。升级前无命名空间的旧 `graph_vids` 或未绑定物理目标的 `graph_vids_ns` 索引默认 fail-closed（返回 `coverage_status="missing"`），不会被静默复用、迁移或删除；升级后请显式执行一次 `refresh_vid_embeddings_tool(confirm=True)`（或在 HugeGraph-AI 侧重建 VID 索引）。
 
 ## License
 

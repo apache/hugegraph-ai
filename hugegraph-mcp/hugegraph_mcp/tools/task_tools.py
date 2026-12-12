@@ -126,7 +126,7 @@ def list_tasks(
             f"limit must be an integer between 1 and {hard_limit}.",
             details={"reason": "budget_exceeded", "field": "limit", "max": hard_limit},
         )
-    normalized_status: str | None = None
+    wire_status: str | None = None
     if status is not None:
         if not isinstance(status, str) or not status.strip():
             return envelope_err(
@@ -141,11 +141,12 @@ def list_tasks(
                 f"Unsupported task status {status!r}; expected one of {sorted(ALLOWED_TASK_STATUSES)}.",
                 details={"reason": "invalid_status", "status": status},
             )
+        wire_status = normalized_status.upper()
 
     try:
         client = _build_client(cfg)
         with _request_guard(client, cfg):
-            raw = client.task().list_tasks(status=normalized_status, limit=limit, page=page)
+            raw = client.task().list_tasks(status=wire_status, limit=limit, page=page)
     except Exception as exc:
         classified = classify_hugegraph_exception(exc)
         return envelope_err(

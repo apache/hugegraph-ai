@@ -224,7 +224,7 @@ class SyncToAsyncPlanStoreAdapter:
             {
                 "operation_id": op.operation_id,
                 "kind": op.kind,
-                "target": dict(op.target),
+                "target": op.to_dict()["target"],
             }
             for op in plan.operations
         )

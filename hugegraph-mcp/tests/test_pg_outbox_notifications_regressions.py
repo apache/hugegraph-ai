@@ -1136,7 +1136,8 @@ def test_outbox_relay_catchup_drain_prune_batch_limit_gap_and_readyz(tmp_path: P
         assert relay.last_error is not None and "pg connection refused" in relay.last_error
         ok_bad, checks_bad = await rt.check_ready()
         assert ok_bad is False
-        assert "outbox_relay" in checks_bad and checks_bad["outbox_relay"].startswith("error:")
+        assert checks_bad.get("outbox_relay") == "error"
+        assert "pg connection refused" not in checks_bad["outbox_relay"]
 
         # Recovery resets consecutive_failures to 0 and restores check_ready()
         source.fail_polls = False
@@ -1224,5 +1225,5 @@ def test_http_readyz_returns_503_when_outbox_relay_unhealthy(
         bad_resp = client.get("/readyz")
         assert bad_resp.status_code == 503
         assert bad_resp.json()["status"] == "not_ready"
-        assert "outbox_relay" in bad_resp.json()["checks"]
-        assert "outbox query timeout" in bad_resp.json()["checks"]["outbox_relay"]
+        assert bad_resp.json()["checks"].get("outbox_relay") == "error"
+        assert "outbox query timeout" not in bad_resp.text

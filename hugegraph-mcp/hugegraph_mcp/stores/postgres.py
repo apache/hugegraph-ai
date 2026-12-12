@@ -563,6 +563,7 @@ class PostgresPlanStore:
                     summary_json = %s::jsonb,
                     version = version + 1,
                     lease_holder = NULL,
+                    lease_expires_at = NULL,
                     updated_at = NOW()
                 WHERE plan_id = %s
                   AND owner_issuer = %s

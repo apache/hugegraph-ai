@@ -148,21 +148,24 @@ class RuntimeContainer:
         try:
             await self.plan_store.check_ready()
             checks["plan_store"] = "ok"
-        except Exception as exc:
-            checks["plan_store"] = f"error: {exc!s}"
+        except Exception:
+            logger.exception("Readiness check failed for plan_store")
+            checks["plan_store"] = "error"
             return False, checks
         try:
             await self.event_bus.check_ready()
             checks["event_bus"] = "ok"
-        except Exception as exc:
-            checks["event_bus"] = f"error: {exc!s}"
+        except Exception:
+            logger.exception("Readiness check failed for event_bus")
+            checks["event_bus"] = "error"
             return False, checks
         if self.outbox_relay is not None:
             try:
                 await self.outbox_relay.check_ready()
                 checks["outbox_relay"] = "ok"
-            except Exception as exc:
-                checks["outbox_relay"] = f"error: {exc!s}"
+            except Exception:
+                logger.exception("Readiness check failed for outbox_relay")
+                checks["outbox_relay"] = "error"
                 return False, checks
         return True, checks
 

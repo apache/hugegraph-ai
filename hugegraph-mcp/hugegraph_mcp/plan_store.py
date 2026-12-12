@@ -1058,11 +1058,17 @@ class SQLitePlanStore:
 
     def _migrate_legacy(self, connection: sqlite3.Connection) -> None:
         done = connection.execute("SELECT 1 FROM plan_store_meta WHERE key = 'legacy_migration_done'").fetchone()
-        if done is not None:
+        backfill_done = connection.execute(
+            "SELECT 1 FROM plan_store_meta WHERE key = 'legacy_linked_locator_backfill_done'"
+        ).fetchone()
+        if done is not None and backfill_done is not None:
             return
         if not self.legacy_database_path.exists():
             connection.execute(
                 "INSERT OR IGNORE INTO plan_store_meta (key, value) VALUES ('legacy_migration_done', '1')"
+            )
+            connection.execute(
+                "INSERT OR IGNORE INTO plan_store_meta (key, value) VALUES ('legacy_linked_locator_backfill_done', '1')"
             )
             return
         with closing(sqlite3.connect(self.legacy_database_path, timeout=30)) as legacy, legacy:
@@ -1075,12 +1081,19 @@ class SQLitePlanStore:
             issued_row = issued.get(plan_hash)
             consumed_row = consumed.get(plan_hash)
             operation_row = operations.get(plan_hash)
-            # Skip any v2 row already linked to a canonical plan_id or already
-            # represented in write_plans so active operations never spawn ghost
-            # wp_legacy_* plans.
-            if self._row_value(issued_row, "plan_id") is not None:
+            linked_plan_id = self._row_value(issued_row, "plan_id") or self._row_value(operation_row, "plan_id")
+            if linked_plan_id is not None:
+                if backfill_done is None:
+                    self._backfill_linked_legacy_locator(
+                        connection,
+                        linked_plan_id=str(linked_plan_id),
+                        plan_hash=plan_hash,
+                        issued=issued_row,
+                        consumed=consumed_row,
+                        operation=operation_row,
+                    )
                 continue
-            if self._row_value(operation_row, "plan_id") is not None:
+            if done is not None:
                 continue
             if (
                 connection.execute(
@@ -1112,6 +1125,100 @@ class SQLitePlanStore:
                 operation=operation_row,
             )
         connection.execute("INSERT OR IGNORE INTO plan_store_meta (key, value) VALUES ('legacy_migration_done', '1')")
+        connection.execute(
+            "INSERT OR IGNORE INTO plan_store_meta (key, value) VALUES ('legacy_linked_locator_backfill_done', '1')"
+        )
+
+    def _backfill_linked_legacy_locator(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        linked_plan_id: str,
+        plan_hash: str,
+        issued: sqlite3.Row | None,
+        consumed: sqlite3.Row | None,
+        operation: sqlite3.Row | None,
+    ) -> None:
+        """Backfill legacy confirmation locator columns onto an already-linked canonical plan.
+
+        Preserves canonical payload, status, expiry, and receipts; rejects ownership or
+        locator conflicts; and never makes a consumed legacy confirmation executable again.
+        """
+        if issued is None or consumed is not None:
+            return
+        issued_plan_id = self._row_value(issued, "plan_id")
+        operation_plan_id = self._row_value(operation, "plan_id")
+        if (
+            issued_plan_id is not None
+            and operation_plan_id is not None
+            and str(issued_plan_id) != str(operation_plan_id)
+        ):
+            return
+        nonce_digest = self._row_value(issued, "nonce_digest")
+        raw_expires_at = self._row_value(issued, "expires_at")
+        if not isinstance(nonce_digest, str) or not nonce_digest or raw_expires_at is None:
+            return
+        try:
+            legacy_expires_at = int(raw_expires_at)
+        except (TypeError, ValueError):
+            return
+
+        canonical = connection.execute(
+            """
+            SELECT plan_id, principal, status, legacy_nonce_digest, legacy_plan_hash, legacy_expires_at
+            FROM write_plans
+            WHERE plan_id = ?
+            """,
+            (linked_plan_id,),
+        ).fetchone()
+        if canonical is None:
+            return
+
+        # Never make a legacy operation already past ISSUED executable via a canonical ISSUED row.
+        op_status = self._row_value(operation, "status")
+        if (
+            op_status is not None
+            and str(op_status) != PlanStatus.ISSUED.value
+            and canonical[2] == PlanStatus.ISSUED.value
+        ):
+            return
+
+        # Verify principal ownership consistency when both records carry an owner.
+        issued_owner = str(self._row_value(issued, "owner_principal") or "").strip()
+        canonical_owner = str(canonical[1] or "").strip()
+        if issued_owner and canonical_owner and issued_owner != canonical_owner:
+            return
+
+        # Reject conflicts if the canonical row already has any legacy locator columns set.
+        if canonical[3] is not None or canonical[4] is not None or canonical[5] is not None:
+            return
+
+        # Reject conflicts if another plan already claims this nonce digest.
+        if (
+            connection.execute(
+                "SELECT 1 FROM write_plans WHERE legacy_nonce_digest = ? LIMIT 1",
+                (nonce_digest,),
+            ).fetchone()
+            is not None
+        ):
+            return
+
+        try:
+            connection.execute(
+                """
+                UPDATE write_plans
+                SET legacy_nonce_digest = ?,
+                    legacy_plan_hash = ?,
+                    legacy_expires_at = ?
+                WHERE plan_id = ?
+                  AND legacy_nonce_digest IS NULL
+                  AND legacy_plan_hash IS NULL
+                  AND legacy_expires_at IS NULL
+                """,
+                (nonce_digest, plan_hash, legacy_expires_at, linked_plan_id),
+            )
+        except sqlite3.IntegrityError:
+            return
 
     def _migrate_legacy_plan(
         self,

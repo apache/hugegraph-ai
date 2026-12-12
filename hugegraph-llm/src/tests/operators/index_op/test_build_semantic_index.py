@@ -974,6 +974,223 @@ class TestBuildSemanticIndex(unittest.TestCase):
         with self.assertRaises(ValueError):
             vid_index_name_parts("../g", "DEFAULT")
 
+    def test_remote_corrupt_metadata_rebuild_is_non_destructive_until_scan_and_embeddings_succeed(self):
+        """T18: Corrupt/mismatched remote metadata must not erase a working collection on failed/partial refresh."""
+        from hugegraph_llm.indices.vector_index.base import VectorStoreBase
+        from hugegraph_llm.operators.index_op.build_semantic_index import (
+            _VID_META_FILE,
+            vid_index_name_parts,
+        )
+
+        self.mock_settings.graph_name = "safe_remote_graph"
+        self.mock_settings.graph_space = "DEFAULT"
+        self.mock_settings.graph_url = "http://server-a:8080"
+        canonical = vid_index_name_parts("safe_remote_graph", "DEFAULT", graph_url="http://server-a:8080")
+
+        collections: dict[tuple[str, ...], list[str]] = {canonical: ["1:working_v1", "1:working_v2"]}
+        events: list[str] = []
+
+        class _FakeRemoteStore(VectorStoreBase):
+            def __init__(self, key: tuple[str, ...]):
+                self._key = key
+
+            @staticmethod
+            def exist(*name: str) -> bool:
+                return tuple(name) in collections
+
+            @staticmethod
+            def from_name(embed_dim: int, *name: str, read_only: bool = False):
+                key = tuple(name)
+                if key not in collections:
+                    collections[key] = []
+                return _FakeRemoteStore(key)
+
+            def add(self, vectors, props):
+                events.append("add")
+                collections[self._key].extend(props)
+
+            def remove(self, props):
+                return 0
+
+            def search(self, query_vector, top_k, dis_threshold=0.9):
+                return list(collections[self._key][:top_k])
+
+            def get_all_properties(self):
+                return list(collections[self._key])
+
+            def save_index_by_name(self, *name: str):
+                events.append("save")
+
+            def get_vector_index_info(self):
+                return {"vector_info": {"graph_vid_vector_num": len(collections[self._key])}}
+
+            @staticmethod
+            def clean(*name: str):
+                events.append("clean")
+                collections.pop(tuple(name), None)
+
+        # Write corrupt local sidecar metadata for the existing working remote collection.
+        meta_dir = os.path.join(self.temp_dir, *canonical)
+        os.makedirs(meta_dir, exist_ok=True)
+        with open(os.path.join(meta_dir, _VID_META_FILE), "w", encoding="utf-8") as f:
+            f.write("{corrupt-json")
+
+        # 1. Constructing BuildSemanticIndex must NOT delete the remote collection.
+        builder = BuildSemanticIndex(self.mock_embedding, _FakeRemoteStore)
+        self.assertEqual(events, [])
+        self.assertEqual(collections[canonical], ["1:working_v1", "1:working_v2"])
+
+        # 2. Incomplete scan must fail closed without touching the existing remote collection.
+        with self.assertRaises(RuntimeError):
+            builder.run({"vertices": ["1:partial_only"], "vid_scan_complete": False})
+        self.assertEqual(events, [])
+        self.assertEqual(collections[canonical], ["1:working_v1", "1:working_v2"])
+
+        # 3. Embedding failure must leave the existing remote collection untouched.
+        def _fail_embed(_batch):
+            events.append("embed_fail")
+            raise RuntimeError("embedding provider down")
+
+        self.mock_embedding.get_texts_embeddings.side_effect = _fail_embed
+        with self.assertRaises(RuntimeError):
+            builder.run({"vertices": ["1:new_v1", "1:new_v2"], "vid_scan_complete": True})
+        self.assertEqual(events, ["embed_fail"])
+        self.assertEqual(collections[canonical], ["1:working_v1", "1:working_v2"])
+
+        # 4. Complete scan + successful embeddings cleans ONLY after embeddings finish and populates fresh data.
+        events.clear()
+
+        def _ok_embed(batch):
+            events.append("embed_ok")
+            return [[1.0, 0.0] for _ in batch]
+
+        self.mock_embedding.get_texts_embeddings.side_effect = _ok_embed
+        result = builder.run({"vertices": ["1:new_v1", "1:new_v2"], "vid_scan_complete": True})
+        self.assertEqual(events, ["embed_ok", "clean", "add", "save"])
+        self.assertEqual(collections[canonical], ["1:new_v1", "1:new_v2"])
+        self.assertEqual(result["added_vid_vector_num"], 2)
+        self.assertEqual(result["index_generation"], 1)
+
+    def test_update_vid_embeddings_flow_uses_single_connection_snapshot_across_config_switch(self):
+        """T22: Switching huge_settings between fetch and build must not corrupt the new target's index."""
+        from types import SimpleNamespace
+
+        from hugegraph_llm.flows.update_vid_embeddings import UpdateVidEmbeddingsFlow
+        from hugegraph_llm.operators.index_op.build_semantic_index import (
+            read_vid_index_meta,
+            resolve_existing_vid_index_parts,
+            vid_index_name_parts,
+        )
+
+        # Shared mutable settings object swapped between fetch and build.
+        live_settings = SimpleNamespace(
+            graph_url="http://server-a:8080",
+            graph_name="graph_a",
+            graph_space="SPACE_A",
+            graph_user="admin",
+            graph_pwd="pa",
+        )
+        schema_connections: list[dict | None] = []
+        fetch_urls: list[str] = []
+
+        class _FakeGraphAPI:
+            def __init__(self, url: str):
+                self._url = url
+
+            def list_vertices(self, limit=1000, page=""):
+                if self._url == "http://server-a:8080":
+                    # Simulate operator switching global graph config right after fetch returns!
+                    live_settings.graph_url = "http://server-b:8080"
+                    live_settings.graph_name = "graph_b"
+                    live_settings.graph_space = "SPACE_B"
+                    return {"vertices": [{"id": "1:only_in_a"}], "page": None}
+                return {"vertices": [{"id": "1:only_in_b"}], "page": None}
+
+        class _FakePyHugeClient:
+            def __init__(self, *, url, graph, user, pwd, graphspace):
+                self.url = url
+                self.graph_name = graph
+                self.graphspace = graphspace
+                fetch_urls.append(url)
+
+            def graph(self):
+                return _FakeGraphAPI(self.url)
+
+        class _FakeSchemaMgr:
+            def __init__(self, graph_name: str, *, connection=None):
+                schema_connections.append(connection)
+                self.schema = MagicMock()
+                self.schema.get_schema.return_value = {
+                    "vertexlabels": [{"name": "person", "id_strategy": "PRIMARY_KEY"}]
+                }
+
+        self.mock_embedding.get_texts_embeddings.side_effect = lambda batch: [[1.0, 0.0] for _ in batch]
+
+        # Pre-seed an existing valid index for target B to verify it is NEVER overwritten or pruned by target A's scan.
+        parts_b = vid_index_name_parts("graph_b", "SPACE_B", graph_url="http://server-b:8080")
+        idx_b = FaissVectorIndex(2)
+        idx_b.add([[0.0, 1.0]], ["1:existing_b"])
+        idx_b.save_index_by_name(*parts_b)
+        from hugegraph_llm.operators.index_op.build_semantic_index import _write_vid_index_meta
+
+        _write_vid_index_meta(
+            "graph_b",
+            "SPACE_B",
+            total_vids=1,
+            added_count=1,
+            removed_count=0,
+            graph_url="http://server-b:8080",
+            backend="FaissVectorIndex",
+            embed_dim=2,
+        )
+
+        with (
+            patch("hugegraph_llm.utils.hugegraph_utils.huge_settings", live_settings),
+            patch("hugegraph_llm.operators.index_op.build_semantic_index.huge_settings", live_settings),
+            patch("hugegraph_llm.operators.index_op.build_semantic_index.SchemaManager", _FakeSchemaMgr),
+            patch("hugegraph_llm.nodes.hugegraph_node.fetch_graph_data.PyHugeClient", _FakePyHugeClient),
+            patch("hugegraph_llm.utils.vector_index_utils.get_vector_index_class", return_value=FaissVectorIndex),
+            patch("hugegraph_llm.nodes.index_node.build_semantic_index.Embeddings") as mock_emb_cls,
+        ):
+            mock_emb_cls.return_value.get_embedding.return_value = self.mock_embedding
+            flow = UpdateVidEmbeddingsFlow()
+            pipeline = flow.build_flow()
+            self.assertFalse(pipeline.init().isErr())
+
+            # Run 1: captured target A before fetch; config switches to target B during fetch.
+            self.assertFalse(pipeline.run().isErr())
+            self.assertEqual(fetch_urls, ["http://server-a:8080"])
+            self.assertEqual(schema_connections[-1]["url"], "http://server-a:8080")
+            self.assertEqual(schema_connections[-1]["graph"], "graph_a")
+
+            # Target A's index received target A's VID; Target B's index & metadata remain 100% untouched!
+            parts_a = vid_index_name_parts("graph_a", "SPACE_A", graph_url="http://server-a:8080")
+            self.assertEqual(
+                resolve_existing_vid_index_parts(
+                    FaissVectorIndex, "graph_a", "SPACE_A", graph_url="http://server-a:8080"
+                ),
+                parts_a,
+            )
+            loaded_a = FaissVectorIndex.from_name(2, *parts_a, read_only=True)
+            self.assertEqual(loaded_a.get_all_properties(), ["1:only_in_a"])
+            loaded_b = FaissVectorIndex.from_name(2, *parts_b, read_only=True)
+            self.assertEqual(loaded_b.get_all_properties(), ["1:existing_b"])
+            meta_b = read_vid_index_meta(
+                "graph_b", "SPACE_B", graph_url="http://server-b:8080", backend="FaissVectorIndex"
+            )
+            self.assertEqual(meta_b["index_generation"], 1)
+
+            # Run 2 (reused pipeline): prepare() captures target B cleanly and updates ONLY target B.
+            prepared_input = pipeline.getGParamWithNoEmpty("wkflow_input")
+            flow.prepare(prepared_input)
+            self.assertFalse(pipeline.run().isErr())
+            self.assertEqual(fetch_urls[-1], "http://server-b:8080")
+            self.assertEqual(schema_connections[-1]["url"], "http://server-b:8080")
+            loaded_b_after = FaissVectorIndex.from_name(2, *parts_b, read_only=True)
+            self.assertEqual(loaded_b_after.get_all_properties(), ["1:only_in_b"])
+            loaded_a_after = FaissVectorIndex.from_name(2, *parts_a, read_only=True)
+            self.assertEqual(loaded_a_after.get_all_properties(), ["1:only_in_a"])
+
 
 if __name__ == "__main__":
     unittest.main()

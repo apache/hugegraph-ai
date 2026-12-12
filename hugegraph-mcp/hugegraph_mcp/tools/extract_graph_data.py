@@ -161,7 +161,11 @@ def extract_graph_data(
                 encoded_response,
                 owner_key=owner_key,
                 tenant=tenant,
-                target_graph={"url": cfg.url, "graph": cfg.graph, "graphspace": cfg.graphspace or "DEFAULT"},
+                target_graph={
+                    "deployment": cfg.deployment_id,
+                    "graph": cfg.graph,
+                    "graphspace": cfg.graphspace or "DEFAULT",
+                },
                 kind="extraction_result",
                 schema_fingerprint=(
                     schema_ref.get("fingerprint") or schema_ref.get("sha256") if isinstance(schema_ref, dict) else None

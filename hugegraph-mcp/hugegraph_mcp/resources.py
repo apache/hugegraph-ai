@@ -59,11 +59,22 @@ def _artifact_matches_target(manifest: Any, cfg: MCPConfig) -> bool:
     if not isinstance(target, dict) or not target:
         return True
     expected_gs = cfg.graphspace or "DEFAULT"
+    if "deployment" in target and target["deployment"] is not None and target["deployment"] != cfg.deployment_id:
+        return False
     if "graph" in target and target["graph"] is not None and target["graph"] != cfg.graph:
         return False
     if "graphspace" in target and target["graphspace"] is not None and target["graphspace"] != expected_gs:
         return False
     return not ("url" in target and target["url"] is not None and target["url"] != cfg.url)
+
+
+def _sanitize_artifact_manifest_dict(manifest_dict: dict[str, Any]) -> dict[str, Any]:
+    """Strip connection URLs (which may contain credentials) before exposing an artifact manifest."""
+    sanitized = dict(manifest_dict)
+    raw_target = sanitized.get("target_graph")
+    if isinstance(raw_target, dict) and "url" in raw_target:
+        sanitized["target_graph"] = {k: v for k, v in raw_target.items() if k != "url"}
+    return sanitized
 
 
 def _resolve_target_guard(deployment: str, graphspace: str, graph: str, cfg: MCPConfig) -> MCPConfig:
@@ -281,7 +292,11 @@ async def read_artifact_manifest_resource(
         raise ValueError(f"Resource {uri} not found") from exc
     if not _artifact_matches_target(manifest, cfg):
         raise ValueError(f"Resource {uri} not found")
-    return json.dumps({"uri": uri, "manifest": manifest.to_dict()}, ensure_ascii=False, indent=2)
+    return json.dumps(
+        {"uri": uri, "manifest": _sanitize_artifact_manifest_dict(manifest.to_dict())},
+        ensure_ascii=False,
+        indent=2,
+    )
 
 
 async def read_artifact_part_resource(

@@ -17,6 +17,8 @@
 
 
 import logging
+import threading
+from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
 from typing import Any
@@ -72,6 +74,15 @@ class HGraphSession:
         """
         self._cfg = cfg
         self.adapter = ServerAdapter(cfg)
+        # Graph/graphspace switching and every request take this lock, so a
+        # retarget cannot interleave with an operation that is building or
+        # sending a request for the previous target.
+        self._target_lock = threading.RLock()
+        # Multi-request jobs register here so a switch waits for them; they
+        # share the counter instead of serializing each other.
+        self._operation_condition = threading.Condition()
+        self._active_operations = 0
+        self._switching = False
         self._closed = False
         self._retries = retries
         self._backoff_factor = backoff_factor
@@ -104,6 +115,39 @@ class HGraphSession:
             self._retries,
             self._backoff_factor,
         )
+
+    @property
+    def target_lock(self) -> threading.RLock:
+        return self._target_lock
+
+    @contextmanager
+    def operation(self):
+        with self._operation_condition:
+            while self._switching:
+                self._operation_condition.wait()
+            self._active_operations += 1
+        try:
+            yield
+        finally:
+            with self._operation_condition:
+                self._active_operations -= 1
+                self._operation_condition.notify_all()
+
+    @contextmanager
+    def switch(self):
+        """Wait for in-flight jobs, then hold the target for a retarget."""
+
+        with self._operation_condition:
+            self._switching = True
+            while self._active_operations:
+                self._operation_condition.wait()
+        try:
+            with self._target_lock:
+                yield
+        finally:
+            with self._operation_condition:
+                self._switching = False
+                self._operation_condition.notify_all()
 
     @property
     def timeout(self) -> tuple[float, float]:
@@ -175,11 +219,25 @@ class HGraphSession:
         retries: bool = True,
         **kwargs: Any,
     ) -> Any:
+        # Snapshot the target into an absolute URL, then send outside the lock
+        # so unrelated requests on a shared client still run concurrently.
+        with self._target_lock:
+            url = self.resolve(path)
+        return self.send_resolved(url, path, method, validator, retries, **kwargs)
+
+    def send_resolved(
+        self,
+        url: str,
+        path: str,
+        method: str = "GET",
+        validator=None,
+        retries: bool = True,
+        **kwargs: Any,
+    ) -> Any:
         if validator is None:
             validator = ResponseValidation()
         if self._closed:
             raise RuntimeError("The HugeGraph client is closed")
-        url = self.resolve(path)
         headers = CaseInsensitiveDict(self._headers)
         request_headers = kwargs.pop("headers", None) or {}
         headers.update({key: value for key, value in request_headers.items() if value is not None})

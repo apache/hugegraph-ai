@@ -190,7 +190,7 @@ class _InMemoryPgConn:
                 "lease_active": True,
             }
         if q.startswith("UPDATE plan_operations SET status = %s"):
-            op_status, attempt, apply_status, receipt_json, plan_id, op_id, exp_status, exp_attempt, att_tok = params
+            op_status, _attempt, apply_status, receipt_json, plan_id, op_id, exp_status, exp_attempt, att_tok = params
             for op in self.state.ops:
                 if (
                     op["plan_id"] == plan_id

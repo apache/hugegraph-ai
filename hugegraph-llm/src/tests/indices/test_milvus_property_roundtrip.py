@@ -19,13 +19,34 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import json
 import sys
 from types import ModuleType
 from unittest.mock import MagicMock
 
+import pytest
 
-def _load_milvus_cls(monkeypatch):
+_MILVUS_MODULE = "hugegraph_llm.indices.vector_index.milvus_vector_store"
+
+
+def _has_pymilvus() -> bool:
+    if "pymilvus" in sys.modules:
+        return True
+    try:
+        return importlib.util.find_spec("pymilvus") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+@pytest.fixture
+def milvus_vector_index_cls(monkeypatch):
+    """Load MilvusVectorIndex without leaking stubbed pymilvus modules across tests."""
+    if _has_pymilvus():
+        yield importlib.import_module(_MILVUS_MODULE).MilvusVectorIndex
+        return
+
     fake_pymilvus = ModuleType("pymilvus")
     fake_pymilvus.Collection = MagicMock()
     fake_pymilvus.CollectionSchema = MagicMock()
@@ -33,16 +54,26 @@ def _load_milvus_cls(monkeypatch):
     fake_pymilvus.FieldSchema = MagicMock()
     fake_pymilvus.connections = MagicMock()
     fake_pymilvus.utility = MagicMock()
+
+    parent_pkg = importlib.import_module("hugegraph_llm.indices.vector_index")
+    had_attr = hasattr(parent_pkg, "milvus_vector_store")
+    previous_attr = getattr(parent_pkg, "milvus_vector_store", None)
+    previous_mod = sys.modules.pop(_MILVUS_MODULE, None)
     monkeypatch.setitem(sys.modules, "pymilvus", fake_pymilvus)
-    sys.modules.pop("hugegraph_llm.indices.vector_index.milvus_vector_store", None)
-    from hugegraph_llm.indices.vector_index.milvus_vector_store import MilvusVectorIndex
+    try:
+        yield importlib.import_module(_MILVUS_MODULE).MilvusVectorIndex
+    finally:
+        sys.modules.pop(_MILVUS_MODULE, None)
+        if previous_mod is not None:
+            sys.modules[_MILVUS_MODULE] = previous_mod
+        if had_attr:
+            setattr(parent_pkg, "milvus_vector_store", previous_attr)
+        elif hasattr(parent_pkg, "milvus_vector_store"):
+            delattr(parent_pkg, "milvus_vector_store")
 
-    return MilvusVectorIndex
 
-
-def test_milvus_property_roundtrip_preserves_numeric_and_json_like_string_ids(monkeypatch):
-    milvus_cls = _load_milvus_cls(monkeypatch)
-    idx = object.__new__(milvus_cls)
+def test_milvus_property_roundtrip_preserves_numeric_and_json_like_string_ids(milvus_vector_index_cls):
+    idx = object.__new__(milvus_vector_index_cls)
 
     samples = [
         123,
@@ -65,9 +96,8 @@ def test_milvus_property_roundtrip_preserves_numeric_and_json_like_string_ids(mo
     assert idx._serialize_property("1:legacy_plain_vid") == "1:legacy_plain_vid"
 
 
-def test_milvus_remove_deletes_both_typed_and_legacy_unquoted_string_rows(monkeypatch):
-    milvus_cls = _load_milvus_cls(monkeypatch)
-    idx = object.__new__(milvus_cls)
+def test_milvus_remove_deletes_both_typed_and_legacy_unquoted_string_rows(milvus_vector_index_cls):
+    idx = object.__new__(milvus_vector_index_cls)
     deleted_exprs: list[str] = []
 
     class _FakeCollection:

@@ -824,6 +824,8 @@ class TestBuildSemanticIndex(unittest.TestCase):
                 self.mock_settings.graph_url = "http://server-a:8080"
 
     def test_missing_graph_url_fails_closed_and_remote_sanitizers_bind_physical_target(self):
+        import importlib
+        import importlib.util
         import sys
         import types
 
@@ -834,34 +836,67 @@ class TestBuildSemanticIndex(unittest.TestCase):
             vid_index_name_parts,
         )
 
-        # Stub optional pymilvus / qdrant_client drivers if not installed in this venv.
-        fake_pymilvus = types.ModuleType("pymilvus")
-        for attr in ("Collection", "CollectionSchema", "DataType", "FieldSchema", "connections", "utility"):
-            setattr(fake_pymilvus, attr, MagicMock())
-        fake_qdrant = types.ModuleType("qdrant_client")
-        fake_qdrant.__path__ = []  # type: ignore[attr-defined]
-        fake_qdrant.QdrantClient = MagicMock()
-        fake_qdrant_http = types.ModuleType("qdrant_client.http")
-        fake_qdrant_models = types.ModuleType("qdrant_client.http.models")
-        for attr in ("Distance", "PointIdsList", "PointStruct", "VectorParams"):
-            setattr(fake_qdrant_models, attr, MagicMock())
-        fake_qdrant_http.models = fake_qdrant_models
-        fake_qdrant.http = fake_qdrant_http
+        def _module_available(mod_name: str) -> bool:
+            if mod_name in sys.modules:
+                return True
+            try:
+                return importlib.util.find_spec(mod_name) is not None
+            except (ImportError, ValueError):
+                return False
+
+        # Stub optional pymilvus / qdrant_client drivers only when not installed in this venv,
+        # and restore any stub-loaded adapter modules so later tests see the real drivers.
         stub_modules = {}
-        if "pymilvus" not in sys.modules:
+        stubbed_adapters: list[tuple[str, str]] = []
+        if not _module_available("pymilvus"):
+            fake_pymilvus = types.ModuleType("pymilvus")
+            for attr in ("Collection", "CollectionSchema", "DataType", "FieldSchema", "connections", "utility"):
+                setattr(fake_pymilvus, attr, MagicMock())
             stub_modules["pymilvus"] = fake_pymilvus
-        if "qdrant_client" not in sys.modules:
+            stubbed_adapters.append(("milvus_vector_store", "hugegraph_llm.indices.vector_index.milvus_vector_store"))
+        if not _module_available("qdrant_client"):
+            fake_qdrant = types.ModuleType("qdrant_client")
+            fake_qdrant.__path__ = []  # type: ignore[attr-defined]
+            fake_qdrant.QdrantClient = MagicMock()
+            fake_qdrant_http = types.ModuleType("qdrant_client.http")
+            fake_qdrant_models = types.ModuleType("qdrant_client.http.models")
+            for attr in ("Distance", "PointIdsList", "PointStruct", "VectorParams"):
+                setattr(fake_qdrant_models, attr, MagicMock())
+            fake_qdrant_http.models = fake_qdrant_models
+            fake_qdrant.http = fake_qdrant_http
             stub_modules["qdrant_client"] = fake_qdrant
             stub_modules["qdrant_client.http"] = fake_qdrant_http
             stub_modules["qdrant_client.http.models"] = fake_qdrant_models
+            stubbed_adapters.append(("qdrant_vector_store", "hugegraph_llm.indices.vector_index.qdrant_vector_store"))
 
-        with patch.dict(sys.modules, stub_modules):
-            from hugegraph_llm.indices.vector_index.milvus_vector_store import (
-                _sanitize_collection_name as milvus_sanitize,
+        parent_pkg = importlib.import_module("hugegraph_llm.indices.vector_index")
+        saved_adapters = [
+            (
+                attr_name,
+                mod_name,
+                hasattr(parent_pkg, attr_name),
+                getattr(parent_pkg, attr_name, None),
+                sys.modules.pop(mod_name, None),
             )
-            from hugegraph_llm.indices.vector_index.qdrant_vector_store import (
-                _sanitize_collection_name as qdrant_sanitize,
-            )
+            for attr_name, mod_name in stubbed_adapters
+        ]
+        try:
+            with patch.dict(sys.modules, stub_modules):
+                milvus_sanitize = importlib.import_module(
+                    "hugegraph_llm.indices.vector_index.milvus_vector_store"
+                )._sanitize_collection_name
+                qdrant_sanitize = importlib.import_module(
+                    "hugegraph_llm.indices.vector_index.qdrant_vector_store"
+                )._sanitize_collection_name
+        finally:
+            for attr_name, mod_name, had_attr, prev_attr, prev_mod in saved_adapters:
+                sys.modules.pop(mod_name, None)
+                if prev_mod is not None:
+                    sys.modules[mod_name] = prev_mod
+                if had_attr:
+                    setattr(parent_pkg, attr_name, prev_attr)
+                elif hasattr(parent_pkg, attr_name):
+                    delattr(parent_pkg, attr_name)
 
         # Missing graph_url must fail closed everywhere (no None == None bypass).
         self.assertFalse(

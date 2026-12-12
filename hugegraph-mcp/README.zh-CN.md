@@ -243,7 +243,7 @@ AI 服务访问，例如 Docker 内的 `http://server:8080`；图名与 graphspa
 目标校验将 AI 侧未设置、null、空字符串或全空白的 graphspace 视为 `GRAPH_SPACE=DEFAULT`；
 该比较不修改保存的配置。`graph_vids` 索引按 graphspace 与完整服务端地址（含代理路径）隔离，
 避免两个目标复用彼此的顶点 ID。升级后，只有记录了相同 graph、graphspace 和 server 的旧 FAISS 索引才会被
-采用；没有该 provenance 的索引需要在核对后设置 `GRAPH_INDEX_ALLOW_LEGACY_ADOPTION=true`。采用时先复制到临时
+采用；没有该 provenance 的索引需要在核对后为核对过的单一目标设置 `GRAPH_INDEX_LEGACY_ADOPTION_TARGET=graph|graphspace|server`。采用时先复制到临时
 目录再原子发布；其他向量后端需要重新构建。旧的裸 graph 名索引会保留给未升级实例，只有显式清理索引时才会删除。
 
 GraphRAG 会在 AI 服务内执行模型生成的 Gremlin，因此只有在 AI 服务使用只读权限的 HugeGraph 账号、并设置

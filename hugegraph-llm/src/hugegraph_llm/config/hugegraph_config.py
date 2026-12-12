@@ -62,8 +62,11 @@ class HugeGraphConfig(BaseConfig):
     # vector config
     vector_dis_threshold: float = 0.9
     topk_per_keyword: int = 1
-    # Adopt a pre-scoping graph_vids index only after verifying its target.
-    graph_index_allow_legacy_adoption: bool = False
+    # Adopt a pre-scoping graph_vids index without provenance only for this
+    # verified target, formatted as "graph|graphspace|server".
+    graph_index_legacy_adoption_target: str = ""
+    # Aggregate path budget for the default recall across all matched vids.
+    max_recall_paths: int = 100
 
     # rerank config
     topk_return_results: int = 20

@@ -80,6 +80,7 @@ class GraphQueryNode(BaseNode):
     _client: Optional[PyHugeClient] = None
     _max_deep: Optional[int] = None
     _max_items: Optional[int] = None
+    _max_recall_paths: Optional[int] = None
     _prop_to_match: Optional[str] = None
     _num_gremlin_generate_example: int = -1
     gremlin_prompt: str = ""
@@ -117,6 +118,7 @@ class GraphQueryNode(BaseNode):
             )
         self._max_deep = self.wk_input.max_deep or 2
         self._max_items = self.wk_input.max_graph_items or huge_settings.max_graph_items
+        self._max_recall_paths = huge_settings.max_recall_paths
         self._prop_to_match = self.wk_input.prop_to_match
         self._num_gremlin_generate_example = (
             self.wk_input.gremlin_tmpl_num if self.wk_input.gremlin_tmpl_num is not None else -1
@@ -382,11 +384,17 @@ class GraphQueryNode(BaseNode):
 
             # The per-vertex limit is not a budget: N matched vertices can
             # otherwise accumulate N * max_items paths before the result guard.
-            max_items = max(int(self._max_items), 0)
-            matched_vids = list(matched_vids)[:max_items]
-            if not matched_vids:
+            # Give every matched vertex an even share of one aggregate budget,
+            # preserving the sorted per-vertex order instead of truncating a set.
+            matched_vids = sorted(matched_vids, key=str)
+            recall_paths = self._max_recall_paths
+            if recall_paths is None:
+                recall_paths = huge_settings.max_recall_paths
+            budget = max(int(recall_paths), 0)
+            if not matched_vids or budget == 0:
                 context["graph_result"] = []
                 return context
+            per_vid = max(1, budget // len(matched_vids))
 
             gremlin_query = VERTEX_QUERY_TPL.format(keywords=matched_vids)
             vertexes = self._client.gremlin().exec(gremlin=gremlin_query)["data"]
@@ -396,17 +404,18 @@ class GraphQueryNode(BaseNode):
             paths: List[Any] = []
             # TODO: use generator or asyncio to speed up the query logic
             for matched_vid in matched_vids:
-                if len(paths) >= max_items:
+                remaining = budget - len(paths)
+                if remaining <= 0:
                     break
+                limit = min(int(self._max_items), per_vid, remaining)
                 gremlin_query = VID_QUERY_NEIGHBOR_TPL.format(
                     keywords=f"'{matched_vid}'",
                     max_deep=self._max_deep,
                     edge_labels=edge_labels_str,
                     edge_limit=edge_limit_amount,
-                    max_items=self._max_items,
+                    max_items=limit,
                 )
                 log.debug("Kneighbor gremlin query: %s", gremlin_query)
-                remaining = max_items - len(paths)
                 paths.extend(self._client.gremlin().exec(gremlin=gremlin_query)["data"][:remaining])
 
             (

@@ -60,7 +60,7 @@ class SemanticIdQuery:
             index_names[0],
             index_names[1],
             graph_index_provenance(graph_name, graphspace, url),
-            allow_unverified=huge_settings.graph_index_allow_legacy_adoption,
+            verified_target=huge_settings.graph_index_legacy_adoption_target,
         )
         index_name = index_names[0]
         self.index_dir = str(os.path.join(resource_path, index_name, "graph_vids"))

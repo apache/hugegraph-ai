@@ -258,8 +258,8 @@ stored configuration. The `graph_vids` index is scoped by graphspace and the
 full server endpoint, including any proxy path, so two targets cannot reuse
 each other's vertex ids. On upgrade, a legacy FAISS index is adopted only when
 it records the same graph, graphspace and server; an index without that
-provenance requires `GRAPH_INDEX_ALLOW_LEGACY_ADOPTION=true` after the operator
-verifies it. Adoption copies to a temporary directory and publishes it
+provenance requires `GRAPH_INDEX_LEGACY_ADOPTION_TARGET=graph|graphspace|server` for the
+single verified target. Adoption copies to a temporary directory and publishes it
 atomically; other vector backends need a rebuild. The old bare-name index is
 kept for older instances and is only removed by an explicit index clean.
 

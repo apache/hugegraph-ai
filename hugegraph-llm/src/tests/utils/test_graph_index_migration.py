@@ -30,6 +30,7 @@ class MilvusVectorIndex:
 
 
 PROVENANCE = graph_index_provenance("hugegraph", "DEFAULT", "http://127.0.0.1:8080")
+TARGET = "hugegraph|DEFAULT|http://127.0.0.1:8080"
 
 
 def write_provenance(directory, provenance):
@@ -78,13 +79,24 @@ def test_unverified_legacy_index_requires_explicit_adoption(monkeypatch, tmp_pat
     assert module.copy_legacy_faiss_index(FaissVectorIndex, "hugegraph_abc12345", "hugegraph", PROVENANCE) is False
     assert not (tmp_path / "hugegraph_abc12345").exists()
 
+    wrong = "hugegraph|DEFAULT|http://127.0.0.1:8081"
     assert (
         module.copy_legacy_faiss_index(
             FaissVectorIndex,
             "hugegraph_abc12345",
             "hugegraph",
             PROVENANCE,
-            allow_unverified=True,
+            verified_target=wrong,
+        )
+        is False
+    )
+    assert (
+        module.copy_legacy_faiss_index(
+            FaissVectorIndex,
+            "hugegraph_abc12345",
+            "hugegraph",
+            PROVENANCE,
+            verified_target=TARGET,
         )
         is True
     )
@@ -111,6 +123,49 @@ def test_scoped_name_equal_to_legacy_is_a_noop(monkeypatch, tmp_path):
     (tmp_path / "hugegraph" / "graph_vids").mkdir(parents=True)
 
     assert module.copy_legacy_faiss_index(FaissVectorIndex, "hugegraph", "hugegraph", PROVENANCE) is False
+
+
+def test_source_change_during_copy_is_discarded(monkeypatch, tmp_path):
+    monkeypatch.setattr(module, "resource_path", str(tmp_path))
+    legacy = legacy_index(tmp_path, PROVENANCE)
+    real_copytree = module.shutil.copytree
+
+    def changing_copy(source, target):
+        real_copytree(source, target)
+        (legacy / "index.faiss").write_bytes(b"index-changed")
+
+    monkeypatch.setattr(module.shutil, "copytree", changing_copy)
+
+    assert (
+        module.copy_legacy_faiss_index(
+            FaissVectorIndex,
+            "hugegraph_abc12345",
+            "hugegraph",
+            PROVENANCE,
+        )
+        is False
+    )
+    assert not (tmp_path / "hugegraph_abc12345" / "graph_vids").exists()
+    assert not list((tmp_path / "hugegraph_abc12345").glob(".graph_vids.tmp-*"))
+
+
+def test_missing_index_file_is_not_adopted(monkeypatch, tmp_path):
+    monkeypatch.setattr(module, "resource_path", str(tmp_path))
+    legacy = tmp_path / "hugegraph" / "graph_vids"
+    legacy.mkdir(parents=True)
+    (legacy / "index.faiss").write_bytes(b"index")
+
+    assert (
+        module.copy_legacy_faiss_index(
+            FaissVectorIndex,
+            "hugegraph_abc12345",
+            "hugegraph",
+            PROVENANCE,
+            verified_target=TARGET,
+        )
+        is False
+    )
+    assert not (tmp_path / "hugegraph_abc12345").exists()
 
 
 def test_incomplete_copy_never_publishes_a_partial_target(monkeypatch, tmp_path):

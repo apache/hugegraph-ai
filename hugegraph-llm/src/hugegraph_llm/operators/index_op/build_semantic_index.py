@@ -48,7 +48,7 @@ class BuildSemanticIndex:
             index_names[0],
             index_names[1],
             self.provenance,
-            allow_unverified=huge_settings.graph_index_allow_legacy_adoption,
+            verified_target=huge_settings.graph_index_legacy_adoption_target,
         )
         self.index_name = index_names[0]
         self.vid_index = vector_index.from_name(embedding.get_embedding_dim(), self.index_name, "graph_vids")

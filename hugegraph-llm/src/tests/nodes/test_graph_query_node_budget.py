@@ -43,6 +43,7 @@ def test_subgraph_query_bounds_vids_and_paths():
     node._client = client
     node._max_deep = 2
     node._max_items = 3
+    node._max_recall_paths = 3
     node._prop_to_match = None
     node._extract_labels_from_schema = lambda: ([], [])
     node._format_graph_from_vertex = lambda query_result: {}

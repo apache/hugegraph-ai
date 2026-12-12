@@ -31,6 +31,7 @@ from hugegraph_llm.utils.log import log
 PROVENANCE_FILE = "provenance.json"
 _PROVENANCE_KEYS = ("graph", "graphspace", "server")
 _STALE_TEMP_SECONDS = 3600
+_INDEX_FILES = ("index.faiss", "properties.pkl")
 
 
 def write_index_provenance(scoped_name: str, provenance: Mapping[str, str]) -> bool:
@@ -64,6 +65,28 @@ def _matches(recorded: dict, provenance: Mapping[str, str]) -> bool:
     return all(recorded.get(key) == provenance[key] for key in _PROVENANCE_KEYS)
 
 
+def _target_string(provenance: Mapping[str, str]) -> str:
+    return "|".join(provenance[key] for key in _PROVENANCE_KEYS)
+
+
+def _file_snapshot(directory: Path) -> Optional[dict]:
+    snapshot = {}
+    for name in _INDEX_FILES:
+        try:
+            stat = (directory / name).stat()
+        except OSError:
+            return None
+        if stat.st_size <= 0:
+            return None
+        snapshot[name] = (stat.st_size, stat.st_mtime_ns)
+    return snapshot
+
+
+def _file_sizes(directory: Path) -> Optional[dict]:
+    snapshot = _file_snapshot(directory)
+    return {name: value[0] for name, value in snapshot.items()} if snapshot else None
+
+
 def _cleanup_stale_temps(parent: Path, name: str) -> None:
     for candidate in parent.glob(f".{name}.tmp-*"):
         try:
@@ -79,16 +102,19 @@ def copy_legacy_faiss_index(
     scoped_name: str,
     legacy_name: str,
     provenance: Mapping[str, str],
-    allow_unverified: bool = False,
+    verified_target: str = "",
 ) -> bool:
     """Copy a pre-scoping FAISS index without removing the legacy copy.
 
     The legacy directory is written first to a temporary sibling and published
     with a rename, so a lookup never observes a half-copied index.  A recorded
     target must match the current one; an index without provenance is adopted
-    only when the operator explicitly allows it, because a bare-name index can
-    belong to a different graphspace or server.  Other vector backends keep
-    their data server-side, so they still need an explicit rebuild.
+    only for the single target the operator verified in
+    ``GRAPH_INDEX_LEGACY_ADOPTION_TARGET``, because a bare-name index can belong
+    to a different graphspace or server.  The two index files must also be
+    unchanged while the copy runs, and both must be present and non-empty.
+    Other vector backends keep their data server-side, so they still need an
+    explicit rebuild.
     """
 
     if getattr(vector_index_class, "__name__", "") != "FaissVectorIndex":
@@ -111,13 +137,19 @@ def copy_legacy_faiss_index(
             recorded["server"],
         )
         return False
-    if recorded is None and not allow_unverified:
+    if recorded is None and verified_target.strip() != _target_string(provenance):
         log.warning(
             "Skipped legacy graph_vids index %s: it has no target provenance. "
-            + "Set GRAPH_INDEX_ALLOW_LEGACY_ADOPTION=true only after verifying that it "
-            + "belongs to the requested graph, graphspace and server",
+            + "Set GRAPH_INDEX_LEGACY_ADOPTION_TARGET=%s only after verifying that it "
+            + "belongs to this graph, graphspace and server",
             legacy_name,
+            _target_string(provenance),
         )
+        return False
+
+    before = _file_snapshot(source)
+    if before is None:
+        log.warning("Skipped legacy graph_vids index %s: it is missing a non-empty index file", legacy_name)
         return False
 
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -125,6 +157,12 @@ def copy_legacy_faiss_index(
     temporary = target.parent / f".{target.name}.tmp-{uuid.uuid4().hex}"
     try:
         shutil.copytree(source, temporary)
+        if _file_snapshot(source) != before:
+            log.warning("Discarded legacy graph_vids copy %s: the source changed during the copy", legacy_name)
+            return False
+        if _file_sizes(temporary) != _file_sizes(source):
+            log.warning("Discarded legacy graph_vids copy %s: the copied files are incomplete", legacy_name)
+            return False
         with open(temporary / PROVENANCE_FILE, "w", encoding="utf-8") as handle:
             json.dump({key: provenance[key] for key in _PROVENANCE_KEYS}, handle, sort_keys=True)
         try:

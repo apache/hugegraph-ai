@@ -133,6 +133,67 @@ def test_request_does_not_hold_the_target_lock_during_send():
         huge.close()
 
 
+def test_operations_share_the_hold():
+    huge = client()
+    session = huge.graph().session
+    entered_a = threading.Event()
+    entered_b = threading.Event()
+    release = threading.Event()
+
+    def operation(entered):
+        with session.operation():
+            entered.set()
+            assert release.wait(5)
+
+    first = threading.Thread(target=operation, args=(entered_a,))
+    second = threading.Thread(target=operation, args=(entered_b,))
+    try:
+        first.start()
+        assert entered_a.wait(5)
+        second.start()
+        # The second job must not wait for the first to finish.
+        assert entered_b.wait(5)
+        release.set()
+    finally:
+        release.set()
+        first.join(5)
+        second.join(5)
+        huge.close()
+
+
+def test_switch_waits_for_an_active_operation():
+    huge = client()
+    session = huge.graph().session
+    started = threading.Event()
+    release = threading.Event()
+    switched = threading.Event()
+
+    def operation():
+        with session.operation():
+            started.set()
+            assert release.wait(5)
+
+    def switch():
+        huge.use_graphspace("S2")
+        switched.set()
+
+    worker = threading.Thread(target=operation)
+    switcher = threading.Thread(target=switch)
+    try:
+        worker.start()
+        assert started.wait(5)
+        switcher.start()
+        assert not switched.wait(0.2)
+        release.set()
+        assert switched.wait(5)
+        assert huge.cfg.graphspace == "S2"
+    finally:
+        release.set()
+        worker.join(5)
+        switcher.join(5)
+        huge.close()
+
+
 def test_switch_waits_for_an_in_flight_target():
     huge = client()
     session = huge.graph().session

@@ -29,25 +29,30 @@ class GraphsManager(GraphsAPI):
     def get_version(self) -> str:
         return self.request("version.list", validator=ResponseValidation(content_type="text"))
 
-    def get_graph_info(self) -> str:
+    def _graph_target(self):
         with target_guard(self.session):
-            return self.request(
-                "graphs.get",
-                path_params={"name": self.session.cfg.graph_name},
-                validator=ResponseValidation(content_type="text"),
-            )
+            return self.session.cfg.graph_name, self.session.cfg.graphspace
+
+    def get_graph_info(self) -> str:
+        name, space = self._graph_target()
+        return self.request(
+            "graphs.get",
+            path_params={"name": name, "graphspace": space},
+            validator=ResponseValidation(content_type="text"),
+        )
 
     def clear_graph_all_data(self):
-        with target_guard(self.session):
-            return self.clear(
-                self.session.cfg.graph_name,
-                confirm_message="I'm sure to delete all data",
-            )
+        name, space = self._graph_target()
+        return self.request(
+            "graphs.clear",
+            path_params={"name": name, "graphspace": space},
+            params={"confirm_message": "I'm sure to delete all data"},
+        )
 
     def get_graph_config(self) -> str:
-        with target_guard(self.session):
-            return self.request(
-                "graphs.get_conf",
-                path_params={"name": self.session.cfg.graph_name},
-                validator=ResponseValidation(content_type="text"),
-            )
+        name, space = self._graph_target()
+        return self.request(
+            "graphs.get_conf",
+            path_params={"name": name, "graphspace": space},
+            validator=ResponseValidation(content_type="text"),
+        )

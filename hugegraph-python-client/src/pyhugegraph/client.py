@@ -74,14 +74,14 @@ class PyHugeClient:
         """Switch this client to another graph on the same server."""
         if not isinstance(graph, str) or not graph.strip():
             raise ValueError("graph must be a non-empty string")
-        with self._session.operation(), self._session.target_lock:
+        with self._session.switch():
             self.cfg.graph_name = graph
 
     def use_graphspace(self, graphspace: str) -> None:
         """Switch this client to another graph space on the same server."""
         if not isinstance(graphspace, str) or not graphspace.strip():
             raise ValueError("graphspace must be a non-empty string")
-        with self._session.operation(), self._session.target_lock:
+        with self._session.switch():
             if not self.cfg.gs_supported:
                 raise UnsupportedOperationError(
                     "This server does not support graph spaces; the current graph remains unchanged"

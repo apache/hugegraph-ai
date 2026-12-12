@@ -78,9 +78,11 @@ class HGraphSession:
         # retarget cannot interleave with an operation that is building or
         # sending a request for the previous target.
         self._target_lock = threading.RLock()
-        # Multi-request jobs (OLAP submit + task polling) hold this lock so a
-        # switch cannot move the later requests to another target.
-        self._operation_lock = threading.RLock()
+        # Multi-request jobs register here so a switch waits for them; they
+        # share the counter instead of serializing each other.
+        self._operation_condition = threading.Condition()
+        self._active_operations = 0
+        self._switching = False
         self._closed = False
         self._retries = retries
         self._backoff_factor = backoff_factor
@@ -120,8 +122,32 @@ class HGraphSession:
 
     @contextmanager
     def operation(self):
-        with self._operation_lock:
+        with self._operation_condition:
+            while self._switching:
+                self._operation_condition.wait()
+            self._active_operations += 1
+        try:
             yield
+        finally:
+            with self._operation_condition:
+                self._active_operations -= 1
+                self._operation_condition.notify_all()
+
+    @contextmanager
+    def switch(self):
+        """Wait for in-flight jobs, then hold the target for a retarget."""
+
+        with self._operation_condition:
+            self._switching = True
+            while self._active_operations:
+                self._operation_condition.wait()
+        try:
+            with self._target_lock:
+                yield
+        finally:
+            with self._operation_condition:
+                self._switching = False
+                self._operation_condition.notify_all()
 
     @property
     def timeout(self) -> tuple[float, float]:

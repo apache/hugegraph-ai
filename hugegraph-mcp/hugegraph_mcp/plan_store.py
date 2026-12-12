@@ -43,6 +43,10 @@ class PlanTransitionError(Exception):
     """The requested plan transition does not match durable state."""
 
 
+class LegacyNonceConflictError(PlanTransitionError):
+    """The legacy confirmation nonce is already bound to another persisted write plan."""
+
+
 class PlanStoreUnavailableError(Exception):
     """The configured durable plan store cannot safely serve writes."""
 
@@ -51,11 +55,22 @@ class PlanStoreUnavailableError(Exception):
 class PlanStore(Protocol):
     def prepare(self) -> None: ...
 
-    def save_plan(self, plan: WritePlan) -> None: ...
+    def save_plan(
+        self,
+        plan: WritePlan,
+        *,
+        legacy_nonce_digest: str | None = None,
+        legacy_plan_hash: str | None = None,
+        legacy_expires_at: int | None = None,
+    ) -> None: ...
 
     def get_plan(self, plan_id: str) -> WritePlan | None: ...
 
     def get_plan_record(self, plan_id: str) -> dict[str, Any] | None: ...
+
+    def find_plan_by_legacy_locator(self, *, nonce_digest: str) -> dict[str, Any] | None: ...
+
+    def find_plan_by_legacy_plan_hash(self, *, plan_hash: str) -> dict[str, Any] | None: ...
 
     def transition_plan(
         self,
@@ -109,9 +124,9 @@ class SQLitePlanStore:
     @classmethod
     def from_config(cls, cfg=None) -> SQLitePlanStore:
         if cfg is None:
-            from hugegraph_mcp.config import MCPConfig
+            from hugegraph_mcp.config import get_effective_config
 
-            cfg = MCPConfig.from_env()
+            cfg = get_effective_config()
         return cls(cfg.state_dir)
 
     @staticmethod
@@ -133,37 +148,105 @@ class SQLitePlanStore:
                     f"write plan database schema {version} is newer than supported {SCHEMA_VERSION}"
                 )
             self._migrate_schema(connection, version)
+            plan_columns = {row[1] for row in connection.execute("PRAGMA table_info(write_plans)")}
+            if "owner_principal" not in plan_columns:
+                connection.execute("ALTER TABLE write_plans ADD COLUMN owner_principal TEXT NOT NULL DEFAULT ''")
+            if "legacy_nonce_digest" not in plan_columns:
+                connection.execute("ALTER TABLE write_plans ADD COLUMN legacy_nonce_digest TEXT")
+            if "legacy_plan_hash" not in plan_columns:
+                connection.execute("ALTER TABLE write_plans ADD COLUMN legacy_plan_hash TEXT")
+            if "legacy_expires_at" not in plan_columns:
+                connection.execute("ALTER TABLE write_plans ADD COLUMN legacy_expires_at INTEGER")
+            connection.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_write_plans_legacy_nonce_digest
+                ON write_plans (legacy_nonce_digest)
+                WHERE legacy_nonce_digest IS NOT NULL
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_write_plans_legacy_plan_hash
+                ON write_plans (legacy_plan_hash)
+                WHERE legacy_plan_hash IS NOT NULL
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS plan_store_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
             self._migrate_legacy(connection)
             connection.commit()
 
-    def save_plan(self, plan: WritePlan) -> None:
-        """Persist one immutable plan and its ordered operations atomically."""
+    def save_plan(
+        self,
+        plan: WritePlan,
+        *,
+        owner_principal: str | None = None,
+        legacy_nonce_digest: str | None = None,
+        legacy_plan_hash: str | None = None,
+        legacy_expires_at: int | None = None,
+    ) -> None:
+        """Persist one immutable plan, optional legacy locator, and its ordered operations atomically."""
         self.prepare()
         payload_json = canonical_plan_json(plan)
         with closing(sqlite3.connect(self.database_path, timeout=30)) as connection, connection:
             connection.execute("PRAGMA foreign_keys = ON")
             connection.execute("BEGIN IMMEDIATE")
-            connection.execute(
-                """
-                INSERT INTO write_plans (
-                    plan_id, tool_name, graph_target_json, principal,
-                    payload_json, payload_digest, schema_fingerprint, status,
-                    created_at, expires_at, confirmed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
-                """,
-                (
-                    plan.plan_id,
-                    plan.tool_name,
-                    self._canonical_json(plan.graph_target.to_dict()),
-                    plan.principal,
-                    payload_json,
-                    plan.payload_digest,
-                    plan.schema_fingerprint,
-                    plan.status.value,
-                    plan.created_at,
-                    plan.expires_at,
-                ),
-            )
+            if legacy_nonce_digest is not None:
+                existing = connection.execute(
+                    "SELECT 1 FROM write_plans WHERE legacy_nonce_digest = ? LIMIT 1",
+                    (legacy_nonce_digest,),
+                ).fetchone()
+                if existing is not None:
+                    connection.rollback()
+                    raise LegacyNonceConflictError(
+                        "The legacy confirmation nonce is already bound to an existing write plan."
+                    )
+            try:
+                connection.execute(
+                    """
+                    INSERT INTO write_plans (
+                        plan_id, tool_name, graph_target_json, principal, owner_principal,
+                        payload_json, payload_digest, schema_fingerprint, status,
+                        created_at, expires_at, confirmed_at,
+                        legacy_nonce_digest, legacy_plan_hash, legacy_expires_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                    """,
+                    (
+                        plan.plan_id,
+                        plan.tool_name,
+                        self._canonical_json(plan.graph_target.to_dict()),
+                        plan.principal,
+                        owner_principal or "",
+                        payload_json,
+                        plan.payload_digest,
+                        plan.schema_fingerprint,
+                        plan.status.value,
+                        plan.created_at,
+                        plan.expires_at,
+                        legacy_nonce_digest,
+                        legacy_plan_hash,
+                        int(legacy_expires_at) if legacy_expires_at is not None else None,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                if legacy_nonce_digest is not None:
+                    collided = connection.execute(
+                        "SELECT 1 FROM write_plans WHERE legacy_nonce_digest = ? LIMIT 1",
+                        (legacy_nonce_digest,),
+                    ).fetchone()
+                    if collided is not None:
+                        connection.rollback()
+                        raise LegacyNonceConflictError(
+                            "The legacy confirmation nonce is already bound to an existing write plan."
+                        ) from exc
+                connection.rollback()
+                raise
             for ordinal, operation in enumerate(plan.operations):
                 connection.execute(
                     """
@@ -236,6 +319,16 @@ class SQLitePlanStore:
         self.prepare()
         with closing(sqlite3.connect(self.database_path, timeout=30)) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute(
+                "SELECT tool_name, status FROM write_plans WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+            if existing is None or existing[1] != expected.value:
+                connection.rollback()
+                raise PlanTransitionError("durable plan state did not match the expected state")
+            if existing[0] == "legacy":
+                connection.rollback()
+                raise PlanTransitionError("legacy migrated plan cannot undergo canonical transition")
             confirmed_at_sql = (
                 ", confirmed_at = COALESCE(confirmed_at, strftime('%s','now'))"
                 if target is PlanStatus.EXECUTING
@@ -257,6 +350,38 @@ class SQLitePlanStore:
             raise PlanTransitionError("plan disappeared after transition")
         return plan
 
+    def expire_plan(self, plan_id: str) -> None:
+        """Cancel/expire an ISSUED plan (including pre-v2 legacy migrated plans)."""
+        self.prepare()
+        with closing(sqlite3.connect(self.database_path, timeout=30)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT tool_name, status FROM write_plans WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+            if row is None or row[1] != PlanStatus.ISSUED.value:
+                connection.rollback()
+                raise PlanTransitionError("durable plan state did not match the expected state")
+            updated = connection.execute(
+                """
+                UPDATE write_plans SET status = ?
+                WHERE plan_id = ? AND status = ?
+                """,
+                (PlanStatus.EXPIRED.value, plan_id, PlanStatus.ISSUED.value),
+            )
+            if updated.rowcount != 1:
+                connection.rollback()
+                raise PlanTransitionError("durable plan state did not match the expected state")
+            if row[0] == "legacy":
+                connection.execute(
+                    """
+                    UPDATE write_operations SET status = ?
+                    WHERE plan_id = ? AND status = ?
+                    """,
+                    (PlanStatus.EXPIRED.value, plan_id, PlanStatus.ISSUED.value),
+                )
+            connection.commit()
+
     def claim_plan(
         self,
         plan_id: str,
@@ -264,6 +389,7 @@ class SQLitePlanStore:
         owner_token: str | None = None,
         lease_seconds: int = 30,
         resume: bool = False,
+        check_expiry: bool = False,
     ) -> tuple[WritePlan, bool]:
         """Atomically elect one executor and persist its fencing lease."""
         if lease_seconds <= 0:
@@ -275,7 +401,7 @@ class SQLitePlanStore:
         with closing(sqlite3.connect(self.database_path, timeout=30)) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT status, lease_expires_at FROM write_plans WHERE plan_id = ?",
+                "SELECT status, lease_expires_at, expires_at FROM write_plans WHERE plan_id = ?",
                 (plan_id,),
             ).fetchone()
             if row is None:
@@ -285,17 +411,14 @@ class SQLitePlanStore:
             claimable = {PlanStatus.ISSUED}
             if resume:
                 claimable.update({PlanStatus.RETRYABLE_NOT_APPLIED, PlanStatus.PARTIAL})
+            if check_expiry and current in claimable and int(row[2]) <= now:
+                connection.rollback()
+                raise PlanTransitionError("plan has expired")
             lease_available = row[1] is None or int(row[1]) <= now
             if current in claimable and lease_available:
                 target = PlanStatus.EXECUTING if current is not PlanStatus.PARTIAL else current
-                updated = connection.execute(
-                    """
-                    UPDATE write_plans
-                    SET status = ?, confirmed_at = COALESCE(confirmed_at, ?),
-                        lease_owner = ?, lease_expires_at = ?
-                    WHERE plan_id = ? AND status = ?
-                      AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
-                    """,
+                expiry_clause = "AND expires_at > ?" if check_expiry else ""
+                params: tuple[Any, ...] = (
                     (
                         target.value,
                         now,
@@ -304,7 +427,29 @@ class SQLitePlanStore:
                         plan_id,
                         current.value,
                         now,
-                    ),
+                        now,
+                    )
+                    if check_expiry
+                    else (
+                        target.value,
+                        now,
+                        owner_token,
+                        now + lease_seconds,
+                        plan_id,
+                        current.value,
+                        now,
+                    )
+                )
+                updated = connection.execute(
+                    f"""
+                    UPDATE write_plans
+                    SET status = ?, confirmed_at = COALESCE(confirmed_at, ?),
+                        lease_owner = ?, lease_expires_at = ?
+                    WHERE plan_id = ? AND status = ?
+                      {expiry_clause}
+                      AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+                    """,
+                    params,
                 )
                 claimed = updated.rowcount == 1
             connection.commit()
@@ -312,6 +457,118 @@ class SQLitePlanStore:
         if plan is None:
             raise PlanTransitionError("plan disappeared after claim")
         return plan, claimed
+
+    def finish_plan(
+        self,
+        plan_id: str,
+        *,
+        owner_token: str,
+        target: PlanStatus,
+    ) -> WritePlan:
+        """Atomically complete an actively leased plan and clear its lease."""
+        self.prepare()
+        now = int(time.time())
+        with closing(sqlite3.connect(self.database_path, timeout=30)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT status, lease_owner, lease_expires_at
+                FROM write_plans
+                WHERE plan_id = ?
+                """,
+                (plan_id,),
+            ).fetchone()
+            if row is None:
+                connection.rollback()
+                raise PlanTransitionError("plan was not found")
+            current = PlanStatus(row[0])
+            if (
+                current not in {PlanStatus.EXECUTING, PlanStatus.PARTIAL}
+                or row[1] != owner_token
+                or row[2] is None
+                or int(row[2]) <= now
+            ):
+                connection.rollback()
+                raise PlanTransitionError("executor lease is absent, fenced out, or expired")
+            if current is not target and not can_transition(current, target):
+                connection.rollback()
+                raise PlanTransitionError(f"illegal transition: {current} -> {target}")
+            updated = connection.execute(
+                """
+                UPDATE write_plans
+                SET status = ?, lease_owner = NULL, lease_expires_at = NULL
+                WHERE plan_id = ?
+                  AND status = ?
+                  AND lease_owner = ?
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > ?
+                """,
+                (target.value, plan_id, current.value, owner_token, now),
+            )
+            if updated.rowcount != 1:
+                connection.rollback()
+                raise PlanTransitionError("executor lease is absent, fenced out, or expired")
+            connection.commit()
+        plan = self.get_plan(plan_id)
+        if plan is None:
+            raise PlanTransitionError("plan disappeared after finish")
+        return plan
+
+    def mark_uncertain_plan(self, plan_id: str) -> WritePlan:
+        """Transition a non-terminal plan to UNKNOWN and clear any active lease."""
+        self.prepare()
+        with closing(sqlite3.connect(self.database_path, timeout=30)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            updated = connection.execute(
+                """
+                UPDATE write_plans
+                SET status = ?, lease_owner = NULL, lease_expires_at = NULL
+                WHERE plan_id = ?
+                  AND status IN ('ISSUED', 'EXECUTING', 'PARTIAL', 'UNKNOWN')
+                """,
+                (PlanStatus.UNKNOWN.value, plan_id),
+            )
+            if updated.rowcount != 1:
+                connection.rollback()
+                raise PlanTransitionError("plan is missing or already in a terminal state")
+            connection.commit()
+        plan = self.get_plan(plan_id)
+        if plan is None:
+            raise PlanTransitionError("plan disappeared after mark_uncertain")
+        return plan
+
+    def renew_lease(
+        self,
+        plan_id: str,
+        *,
+        owner_token: str,
+        lease_seconds: int = 30,
+    ) -> int:
+        """Extend an active executor lease if owner_token matches and the lease has not expired."""
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        self.prepare()
+        with closing(sqlite3.connect(self.database_path, timeout=30)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            now = int(time.time())
+            new_expires_at = now + lease_seconds
+            updated = connection.execute(
+                """
+                UPDATE write_plans
+                SET lease_expires_at = ?
+                WHERE plan_id = ?
+                  AND status IN ('EXECUTING', 'PARTIAL')
+                  AND lease_owner = ?
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at > ?
+                """,
+                (new_expires_at, plan_id, owner_token, now),
+            )
+            if updated.rowcount != 1:
+                connection.rollback()
+                raise PlanTransitionError("executor lease is absent, fenced out, or expired")
+            connection.commit()
+        return new_expires_at
 
     def claim_operation(
         self,
@@ -607,6 +864,7 @@ class SQLitePlanStore:
             "tool_name": plan["tool_name"],
             "graph_target": json.loads(plan["graph_target_json"]),
             "principal": plan["principal"],
+            "owner_principal": plan["owner_principal"] if "owner_principal" in plan.keys() else "",  # noqa: SIM118
             "payload": json.loads(plan["payload_json"]),
             "payload_digest": plan["payload_digest"],
             "schema_fingerprint": plan["schema_fingerprint"],
@@ -616,6 +874,15 @@ class SQLitePlanStore:
             "confirmed_at": plan["confirmed_at"],
             "lease_owner": plan["lease_owner"],
             "lease_expires_at": plan["lease_expires_at"],
+            "legacy_nonce_digest": (
+                plan["legacy_nonce_digest"] if "legacy_nonce_digest" in plan.keys() else None  # noqa: SIM118
+            ),
+            "legacy_plan_hash": (
+                plan["legacy_plan_hash"] if "legacy_plan_hash" in plan.keys() else None  # noqa: SIM118
+            ),
+            "legacy_expires_at": (
+                plan["legacy_expires_at"] if "legacy_expires_at" in plan.keys() else None  # noqa: SIM118
+            ),
             "operations": [
                 {
                     "operation_id": operation["operation_id"],
@@ -632,6 +899,103 @@ class SQLitePlanStore:
                 for operation in operations
             ],
         }
+
+    def find_plan_by_legacy_locator(self, *, nonce_digest: str) -> dict[str, Any] | None:
+        """Look up a persisted canonical plan by its SHA-256 legacy nonce digest."""
+        if not nonce_digest:
+            return None
+        self.prepare()
+        with closing(sqlite3.connect(self.database_path, timeout=30)) as connection, connection:
+            row = connection.execute(
+                "SELECT plan_id FROM write_plans WHERE legacy_nonce_digest = ? LIMIT 1",
+                (nonce_digest,),
+            ).fetchone()
+        if row is None:
+            return None
+        return self.get_plan_record(str(row[0]))
+
+    def find_plan_by_legacy_plan_hash(
+        self,
+        *,
+        plan_hash: str,
+        owner_principals: tuple[str, ...] | None = None,
+    ) -> dict[str, Any] | None:
+        """Look up the latest persisted canonical plan matching a legacy plan_hash."""
+        if not plan_hash:
+            return None
+        self.prepare()
+        clauses = ["legacy_plan_hash = ?"]
+        params: list[Any] = [plan_hash]
+        if owner_principals is not None:
+            if not owner_principals:
+                return None
+            placeholders = ", ".join("?" for _ in owner_principals)
+            clauses.append(f"owner_principal IN ({placeholders})")
+            params.extend(owner_principals)
+        with closing(sqlite3.connect(self.database_path, timeout=30)) as connection, connection:
+            row = connection.execute(
+                f"""
+                SELECT plan_id FROM write_plans
+                WHERE {" AND ".join(clauses)}
+                ORDER BY created_at DESC, plan_id DESC
+                LIMIT 1
+                """,
+                params,
+            ).fetchone()
+        if row is None:
+            return None
+        return self.get_plan_record(str(row[0]))
+
+    def list_plans(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 20,
+        owner_principals: tuple[str, ...] | None = None,
+    ) -> list[dict[str, Any]]:
+        self.prepare()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if owner_principals is not None:
+            if not owner_principals:
+                return []
+            placeholders = ", ".join("?" for _ in owner_principals)
+            clauses.append(f"owner_principal IN ({placeholders})")
+            params.extend(owner_principals)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        with closing(sqlite3.connect(self.database_path, timeout=30)) as connection, connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                f"""
+                SELECT plan_id, tool_name, status, graph_target_json,
+                       created_at, expires_at, confirmed_at
+                FROM write_plans
+                {where_sql}
+                ORDER BY created_at DESC, plan_id DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            target = json.loads(row["graph_target_json"])
+            items.append(
+                {
+                    "plan_id": row["plan_id"],
+                    "tool_name": row["tool_name"],
+                    "status": row["status"],
+                    "graphspace": target.get("graphspace") or "DEFAULT",
+                    "graph": target.get("graph_name") or target.get("graph") or "",
+                    "created_at": row["created_at"],
+                    "expires_at": row["expires_at"],
+                    "confirmed_at": row["confirmed_at"],
+                }
+            )
+        return items
 
     def _migrate_schema(self, connection: sqlite3.Connection, version: int) -> None:
         """Apply additive schema steps in order; never silently downgrade."""
@@ -693,7 +1057,19 @@ class SQLitePlanStore:
         )
 
     def _migrate_legacy(self, connection: sqlite3.Connection) -> None:
+        done = connection.execute("SELECT 1 FROM plan_store_meta WHERE key = 'legacy_migration_done'").fetchone()
+        backfill_done = connection.execute(
+            "SELECT 1 FROM plan_store_meta WHERE key = 'legacy_linked_locator_backfill_done'"
+        ).fetchone()
+        if done is not None and backfill_done is not None:
+            return
         if not self.legacy_database_path.exists():
+            connection.execute(
+                "INSERT OR IGNORE INTO plan_store_meta (key, value) VALUES ('legacy_migration_done', '1')"
+            )
+            connection.execute(
+                "INSERT OR IGNORE INTO plan_store_meta (key, value) VALUES ('legacy_linked_locator_backfill_done', '1')"
+            )
             return
         with closing(sqlite3.connect(self.legacy_database_path, timeout=30)) as legacy, legacy:
             legacy.row_factory = sqlite3.Row
@@ -702,13 +1078,147 @@ class SQLitePlanStore:
             operations = self._legacy_rows(legacy, "write_operations", "plan_hash")
 
         for plan_hash in sorted(set(issued) | set(consumed) | set(operations)):
+            issued_row = issued.get(plan_hash)
+            consumed_row = consumed.get(plan_hash)
+            operation_row = operations.get(plan_hash)
+            linked_plan_id = self._row_value(issued_row, "plan_id") or self._row_value(operation_row, "plan_id")
+            if linked_plan_id is not None:
+                if backfill_done is None:
+                    self._backfill_linked_legacy_locator(
+                        connection,
+                        linked_plan_id=str(linked_plan_id),
+                        plan_hash=plan_hash,
+                        issued=issued_row,
+                        consumed=consumed_row,
+                        operation=operation_row,
+                    )
+                continue
+            if done is not None:
+                continue
+            if (
+                connection.execute(
+                    "SELECT 1 FROM write_plans WHERE legacy_plan_hash = ? LIMIT 1",
+                    (plan_hash,),
+                ).fetchone()
+                is not None
+            ):
+                continue
+            legacy_nonce = (
+                self._row_value(issued_row, "nonce_digest")
+                or self._row_value(consumed_row, "nonce_digest")
+                or self._row_value(operation_row, "nonce_digest")
+            )
+            if (
+                legacy_nonce is not None
+                and connection.execute(
+                    "SELECT 1 FROM write_plans WHERE legacy_nonce_digest = ? LIMIT 1",
+                    (str(legacy_nonce),),
+                ).fetchone()
+                is not None
+            ):
+                continue
             self._migrate_legacy_plan(
                 connection,
                 plan_hash=plan_hash,
-                issued=issued.get(plan_hash),
-                consumed=consumed.get(plan_hash),
-                operation=operations.get(plan_hash),
+                issued=issued_row,
+                consumed=consumed_row,
+                operation=operation_row,
             )
+        connection.execute("INSERT OR IGNORE INTO plan_store_meta (key, value) VALUES ('legacy_migration_done', '1')")
+        connection.execute(
+            "INSERT OR IGNORE INTO plan_store_meta (key, value) VALUES ('legacy_linked_locator_backfill_done', '1')"
+        )
+
+    def _backfill_linked_legacy_locator(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        linked_plan_id: str,
+        plan_hash: str,
+        issued: sqlite3.Row | None,
+        consumed: sqlite3.Row | None,
+        operation: sqlite3.Row | None,
+    ) -> None:
+        """Backfill legacy confirmation locator columns onto an already-linked canonical plan.
+
+        Preserves canonical payload, status, expiry, and receipts; rejects ownership or
+        locator conflicts; and never makes a consumed legacy confirmation executable again.
+        """
+        if issued is None or consumed is not None:
+            return
+        issued_plan_id = self._row_value(issued, "plan_id")
+        operation_plan_id = self._row_value(operation, "plan_id")
+        if (
+            issued_plan_id is not None
+            and operation_plan_id is not None
+            and str(issued_plan_id) != str(operation_plan_id)
+        ):
+            return
+        nonce_digest = self._row_value(issued, "nonce_digest")
+        raw_expires_at = self._row_value(issued, "expires_at")
+        if not isinstance(nonce_digest, str) or not nonce_digest or raw_expires_at is None:
+            return
+        try:
+            legacy_expires_at = int(raw_expires_at)
+        except (TypeError, ValueError):
+            return
+
+        canonical = connection.execute(
+            """
+            SELECT plan_id, principal, status, legacy_nonce_digest, legacy_plan_hash, legacy_expires_at
+            FROM write_plans
+            WHERE plan_id = ?
+            """,
+            (linked_plan_id,),
+        ).fetchone()
+        if canonical is None:
+            return
+
+        # Never make a legacy operation already past ISSUED executable via a canonical ISSUED row.
+        op_status = self._row_value(operation, "status")
+        if (
+            op_status is not None
+            and str(op_status) != PlanStatus.ISSUED.value
+            and canonical[2] == PlanStatus.ISSUED.value
+        ):
+            return
+
+        # Verify principal ownership consistency when both records carry an owner.
+        issued_owner = str(self._row_value(issued, "owner_principal") or "").strip()
+        canonical_owner = str(canonical[1] or "").strip()
+        if issued_owner and canonical_owner and issued_owner != canonical_owner:
+            return
+
+        # Reject conflicts if the canonical row already has any legacy locator columns set.
+        if canonical[3] is not None or canonical[4] is not None or canonical[5] is not None:
+            return
+
+        # Reject conflicts if another plan already claims this nonce digest.
+        if (
+            connection.execute(
+                "SELECT 1 FROM write_plans WHERE legacy_nonce_digest = ? LIMIT 1",
+                (nonce_digest,),
+            ).fetchone()
+            is not None
+        ):
+            return
+
+        try:
+            connection.execute(
+                """
+                UPDATE write_plans
+                SET legacy_nonce_digest = ?,
+                    legacy_plan_hash = ?,
+                    legacy_expires_at = ?
+                WHERE plan_id = ?
+                  AND legacy_nonce_digest IS NULL
+                  AND legacy_plan_hash IS NULL
+                  AND legacy_expires_at IS NULL
+                """,
+                (nonce_digest, plan_hash, legacy_expires_at, linked_plan_id),
+            )
+        except sqlite3.IntegrityError:
+            return
 
     def _migrate_legacy_plan(
         self,
@@ -854,10 +1364,203 @@ class SQLitePlanStore:
 
 
 def plan_store_from_config(cfg=None) -> PlanStore:
-    if cfg is None:
-        from hugegraph_mcp.config import MCPConfig
+    from hugegraph_mcp.runtime import get_current_actor, get_current_runtime
 
-        cfg = MCPConfig.from_env()
+    rt = get_current_runtime()
+    if cfg is None:
+        if rt is not None:
+            cfg = rt.config
+        else:
+            from hugegraph_mcp.config import get_effective_config
+
+            cfg = get_effective_config()
     if not cfg.has_safe_write_store():
         raise PlanStoreUnavailableError("The configured plan store is not safe for this write topology")
-    return SQLitePlanStore(cfg.state_dir)
+    if cfg.plan_store_backend == "postgres":
+        from hugegraph_mcp.stores.postgres import PostgresPlanStore, PostgresSyncPlanStore
+
+        actor = get_current_actor()
+        if rt is not None and isinstance(rt.plan_store, PostgresPlanStore):
+            return PostgresSyncPlanStore(rt.plan_store, actor=actor, loop=rt._loop)
+        if not cfg.plan_store_dsn:
+            raise PlanStoreUnavailableError("PostgreSQL plan store requires plan_store_dsn")
+        return PostgresSyncPlanStore(
+            PostgresPlanStore(cfg.plan_store_dsn, deployment_id=cfg.deployment_id),
+            actor=actor,
+            loop=None,
+        )
+    if cfg.plan_store_backend != "sqlite":
+        raise PlanStoreUnavailableError(f"Unsupported plan_store_backend: {cfg.plan_store_backend!r}")
+    from hugegraph_mcp.runtime import get_current_actor
+
+    return ActorScopedSQLitePlanStore(SQLitePlanStore(cfg.state_dir), actor=get_current_actor())
+
+
+class ActorScopedSQLitePlanStore(SQLitePlanStore):
+    """Actor-scoped sync wrapper around SQLitePlanStore enforcing plan ownership."""
+
+    def __init__(self, base: SQLitePlanStore, *, actor: Any) -> None:
+        super().__init__(base.state_dir)
+        self._base = base
+        self._actor = actor
+
+    def _is_owner_record(self, record: dict[str, Any] | None) -> bool:
+        if record is None:
+            return False
+        owner = str(record.get("owner_principal") or "")
+        if getattr(self._actor, "issuer", "") == "local-stdio":
+            return owner in {"", self._actor.principal_key}
+        return owner == self._actor.principal_key
+
+    def _require_owner(self, plan_id: str) -> None:
+        record = self._base.get_plan_record(plan_id)
+        if not self._is_owner_record(record):
+            raise PlanTransitionError(f"plan {plan_id!r} was not found")
+
+    def save_plan(
+        self,
+        plan: WritePlan,
+        *,
+        owner_principal: str | None = None,
+        legacy_nonce_digest: str | None = None,
+        legacy_plan_hash: str | None = None,
+        legacy_expires_at: int | None = None,
+    ) -> None:
+        self._base.save_plan(
+            plan,
+            owner_principal=owner_principal or self._actor.principal_key,
+            legacy_nonce_digest=legacy_nonce_digest,
+            legacy_plan_hash=legacy_plan_hash,
+            legacy_expires_at=legacy_expires_at,
+        )
+
+    def get_plan(self, plan_id: str) -> WritePlan | None:
+        record = self._base.get_plan_record(plan_id)
+        if not self._is_owner_record(record):
+            return None
+        return self._base.get_plan(plan_id)
+
+    def get_plan_record(self, plan_id: str) -> dict[str, Any] | None:
+        record = self._base.get_plan_record(plan_id)
+        if not self._is_owner_record(record):
+            return None
+        return record
+
+    def find_plan_by_legacy_locator(self, *, nonce_digest: str) -> dict[str, Any] | None:
+        record = self._base.find_plan_by_legacy_locator(nonce_digest=nonce_digest)
+        if not self._is_owner_record(record):
+            return None
+        return record
+
+    def find_plan_by_legacy_plan_hash(self, *, plan_hash: str) -> dict[str, Any] | None:
+        if getattr(self._actor, "issuer", "") == "local-stdio":
+            owners: tuple[str, ...] = ("", self._actor.principal_key)
+        else:
+            owners = (self._actor.principal_key,)
+        return self._base.find_plan_by_legacy_plan_hash(plan_hash=plan_hash, owner_principals=owners)
+
+    def transition_plan(
+        self,
+        plan_id: str,
+        *,
+        expected: PlanStatus,
+        target: PlanStatus,
+    ) -> WritePlan:
+        self._require_owner(plan_id)
+        return self._base.transition_plan(plan_id, expected=expected, target=target)
+
+    def expire_plan(self, plan_id: str) -> None:
+        self._require_owner(plan_id)
+        self._base.expire_plan(plan_id)
+
+    def claim_plan(
+        self,
+        plan_id: str,
+        *,
+        owner_token: str | None = None,
+        lease_seconds: int = 30,
+        resume: bool = False,
+        check_expiry: bool = False,
+    ) -> tuple[WritePlan, bool]:
+        self._require_owner(plan_id)
+        return self._base.claim_plan(
+            plan_id,
+            owner_token=owner_token,
+            lease_seconds=lease_seconds,
+            resume=resume,
+            check_expiry=check_expiry,
+        )
+
+    def renew_lease(
+        self,
+        plan_id: str,
+        *,
+        owner_token: str,
+        lease_seconds: int = 30,
+    ) -> int:
+        self._require_owner(plan_id)
+        return self._base.renew_lease(
+            plan_id,
+            owner_token=owner_token,
+            lease_seconds=lease_seconds,
+        )
+
+    def finish_plan(
+        self,
+        plan_id: str,
+        *,
+        owner_token: str,
+        target: PlanStatus,
+    ) -> WritePlan:
+        self._require_owner(plan_id)
+        return self._base.finish_plan(plan_id, owner_token=owner_token, target=target)
+
+    def mark_uncertain_plan(self, plan_id: str) -> WritePlan:
+        self._require_owner(plan_id)
+        return self._base.mark_uncertain_plan(plan_id)
+
+    def claim_operation(
+        self,
+        plan_id: str,
+        operation_id: str,
+        *,
+        owner_token: str | None = None,
+        attempt_token: str | None = None,
+        lease_seconds: int = 30,
+    ) -> int:
+        self._require_owner(plan_id)
+        return self._base.claim_operation(
+            plan_id,
+            operation_id,
+            owner_token=owner_token,
+            attempt_token=attempt_token,
+            lease_seconds=lease_seconds,
+        )
+
+    def record_receipt(
+        self,
+        receipt: ApplyReceipt,
+        *,
+        owner_token: str | None = None,
+        attempt_token: str | None = None,
+    ) -> None:
+        self._require_owner(receipt.plan_id)
+        self._base.record_receipt(receipt, owner_token=owner_token, attempt_token=attempt_token)
+
+    def begin_reconcile(self, plan_id: str) -> WritePlan:
+        self._require_owner(plan_id)
+        return self._base.begin_reconcile(plan_id)
+
+    def record_reconciliation_receipt(self, receipt: ApplyReceipt) -> None:
+        self._require_owner(receipt.plan_id)
+        self._base.record_reconciliation_receipt(receipt)
+
+    def list_plans(self, *, status: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        if getattr(self._actor, "issuer", "") == "local-stdio":
+            owners: tuple[str, ...] = ("", self._actor.principal_key)
+        else:
+            owners = (self._actor.principal_key,)
+        return self._base.list_plans(status=status, limit=limit, owner_principals=owners)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)

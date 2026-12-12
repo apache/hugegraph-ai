@@ -245,6 +245,7 @@ class ApplyReceipt:
             "attempt": self.attempt,
             "reconciliation_required": self.reconciliation_required,
             "committed_at": self.committed_at,
+            **({"reason": self.reason} if self.reason is not None else {}),
             **({"attempt_token": self.attempt_token} if self.attempt_token is not None else {}),
         }
 
@@ -308,9 +309,9 @@ def _freeze_mapping(value: Mapping[str, Any]) -> Mapping[str, Any]:
 def _freeze(value: Any) -> Any:
     if isinstance(value, Mapping):
         return _freeze_mapping(value)
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, list | tuple):
         return tuple(_freeze(item) for item in value)
-    if isinstance(value, (set, frozenset)):
+    if isinstance(value, set | frozenset):
         return frozenset(_freeze(item) for item in value)
     return value
 
@@ -320,7 +321,7 @@ def _thaw(value: Any) -> Any:
         return None
     if isinstance(value, Mapping):
         return {str(key): _thaw(item) for key, item in value.items()}
-    if isinstance(value, tuple):
+    if isinstance(value, list | tuple):
         return [_thaw(item) for item in value]
     if isinstance(value, frozenset):
         return sorted((_thaw(item) for item in value), key=repr)

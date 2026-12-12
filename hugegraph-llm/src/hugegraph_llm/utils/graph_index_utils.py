@@ -46,11 +46,38 @@ def get_graph_index_info():
 
 def clean_all_graph_index():
     # Lazy import to avoid circular dependency
-    from ..config import index_settings  # pylint: disable=import-outside-toplevel
+    from ..config import index_settings, runtime_config_lock  # pylint: disable=import-outside-toplevel
+    from ..operators.index_op.build_semantic_index import (  # pylint: disable=import-outside-toplevel
+        _remove_vid_index_meta,
+        normalize_graph_url,
+        resolve_existing_vid_index_parts,
+        vid_index_name_parts,
+    )
     from .vector_index_utils import get_vector_index_class  # pylint: disable=import-outside-toplevel
 
+    with runtime_config_lock:
+        graph_name = huge_settings.graph_name
+        graph_space = huge_settings.graph_space
+        graph_url = normalize_graph_url(getattr(huge_settings, "graph_url", None))
     vector_index = get_vector_index_class(index_settings.cur_vector_index)
-    vector_index.clean(huge_settings.graph_name, "graph_vids")
+    verified_parts = resolve_existing_vid_index_parts(
+        vector_index,
+        graph_name,
+        graph_space,
+        graph_url=graph_url,
+    )
+    if verified_parts is not None:
+        vector_index.clean(*verified_parts)
+        _remove_vid_index_meta(graph_name, graph_space, graph_url=graph_url)
+    elif graph_url is not None:
+        index_parts = vid_index_name_parts(graph_name, graph_space, graph_url=graph_url)
+        if callable(getattr(vector_index, "exist", None)) and vector_index.exist(*index_parts):
+            log.warning(
+                "Skipping VID index cleanup for %s because ownership could not be verified for the current target.",
+                "/".join(index_parts),
+            )
+    else:
+        log.warning("Skipping VID index cleanup because graph_url is missing or invalid.")
     vector_index.clean("gremlin_examples")
     log.warning("Clear graph index and text2gql index successfully!")
     gr.Info("Clear graph index and text2gql index successfully!")

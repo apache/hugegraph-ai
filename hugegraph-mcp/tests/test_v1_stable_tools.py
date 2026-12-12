@@ -61,6 +61,14 @@ CORE_TOOL_NAMES = LEGACY_TOOL_NAMES | {
     "get_write_status_tool",
     "inspect_schema_tool",
     "query_graph_data_tool",
+    "traverse_graph_tool",
+    "search_vid_embeddings_tool",
+    "get_task_status_tool",
+    "list_tasks_tool",
+    "cancel_task_tool",
+    "list_graphs_tool",
+    "list_write_plans_tool",
+    "cancel_write_plan_tool",
     "reconcile_write_tool",
     "mutate_graph_properties_tool",
 }
@@ -181,6 +189,7 @@ def test_toolset_selection_metadata_and_startup_snapshot(monkeypatch, caplog, va
         assert result["data"]["toolset"] == canonical
         assert result["meta"]["toolset"] == canonical
         assert result["meta"]["mcp_tool_contract_version"] == "2.0"
+        monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
         applied = server.apply_schema_tool(mode="apply", operations=[])
         if canonical == "legacy":
             assert applied["error"]["type"] == "FEATURE_DISABLED"
@@ -356,6 +365,7 @@ def test_apply_schema_tool_dry_run_routes_to_manage_schema(monkeypatch):
 
 
 def test_apply_schema_tool_apply_routes_in_core(monkeypatch):
+    monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
     expected = envelope_ok({"status": "planned"})
     mock = Mock(return_value=expected)
     monkeypatch.setattr(server, "manage_schema", mock)
@@ -434,6 +444,7 @@ def test_legacy_write_wrappers_reject_partial_locator_before_business_logic(
 
 
 def test_canonical_confirm_wrapper_passes_only_plan_id(monkeypatch):
+    monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
     expected = envelope_ok({"plan_id": "wp-1", "status": "APPLIED"})
     mock = Mock(return_value=expected)
     monkeypatch.setattr(server, "confirm_write", mock)

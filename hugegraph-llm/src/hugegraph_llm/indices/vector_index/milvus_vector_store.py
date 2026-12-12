@@ -15,7 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import hashlib
 import json
+import re
 from typing import Any, List, Set, Union
 
 from pymilvus import (  # pylint: disable=import-error
@@ -32,6 +34,22 @@ from hugegraph_llm.indices.vector_index.base import VectorStoreBase
 from hugegraph_llm.utils.log import log
 
 COLLECTION_NAME_PREFIX = "hugegraph_llm_"
+_VALID_MILVUS_CHARS = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+def _sanitize_collection_name(*name: str) -> str:
+    raw = "_".join(name)
+    max_body = 255 - len(COLLECTION_NAME_PREFIX)
+    if _VALID_MILVUS_CHARS.fullmatch(raw) and len(raw) <= max_body:
+        return raw
+    encoded = re.sub(r"[^A-Za-z0-9_]", lambda m: f"_x{ord(m.group(0)):02x}_", raw)
+    # Include a structured tuple digest whenever escaping or truncation occurs so
+    # escaped names (e.g. 'a-b' -> 'a_x2d_b') never collide with literal names
+    # and truncated names preserve trailing physical-target fingerprints.
+    framed = "|".join(f"{len(seg)}:{seg}" for seg in name)
+    digest = hashlib.sha256(framed.encode("utf-8")).hexdigest()[:16]
+    prefix = encoded[: max_body - 17] if len(encoded) + 17 > max_body else encoded
+    return f"{prefix}_{digest}"
 
 
 class MilvusVectorIndex(VectorStoreBase):
@@ -43,6 +61,8 @@ class MilvusVectorIndex(VectorStoreBase):
         user="",
         password="",
         embed_dim: int = 1024,
+        *,
+        read_only: bool = False,
     ):
         self.embed_dim = embed_dim
         self.host = host
@@ -51,6 +71,8 @@ class MilvusVectorIndex(VectorStoreBase):
         connections.connect(host=host, port=port, user=user, password=password)
 
         if not utility.has_collection(self.name):
+            if read_only:
+                raise FileNotFoundError(f"Milvus collection '{self.name}' does not exist")
             self._create_collection()
         else:
             # dim is different, recreate
@@ -60,6 +82,10 @@ class MilvusVectorIndex(VectorStoreBase):
                 if field.name == "embedding" and field.params.get("dim"):
                     existing_dim = int(field.params["dim"])
                     if existing_dim != self.embed_dim:
+                        if read_only:
+                            raise ValueError(
+                                f"Milvus collection '{self.name}' dimension mismatch: {existing_dim} != {self.embed_dim}"
+                            )
                         log.debug(
                             "Milvus collection '%s' dimension mismatch: %d != %d. Recreating.",
                             self.name,
@@ -97,17 +123,15 @@ class MilvusVectorIndex(VectorStoreBase):
         self.collection.flush()
 
     def _deserialize_property(self, prop) -> str:
-        """If input is a string, return as-is. If dict or list, convert to JSON string."""
-        if isinstance(prop, str):
-            return prop
-        return json.dumps(prop)
+        """Encode properties as type-preserving JSON so numeric-looking strings round-trip faithfully."""
+        return json.dumps(prop, ensure_ascii=False)
 
     def _serialize_property(self, prop: str):
-        """If input is a JSON string, parse it. Otherwise, return as-is."""
+        """Decode type-preserving JSON properties; fall back verbatim for legacy unquoted strings."""
         try:
             return json.loads(prop)
         except (json.JSONDecodeError, TypeError):
-            # a simple string
+            # Legacy unquoted plain string stored by earlier versions.
             return prop
 
     def add(self, vectors: List[List[float]], props: List[Any]):
@@ -118,7 +142,7 @@ class MilvusVectorIndex(VectorStoreBase):
         count = self.collection.num_entities
         entities = []
 
-        for i, (vector, prop) in enumerate(zip(vectors, props)):
+        for i, (vector, prop) in enumerate(zip(vectors, props, strict=False)):
             idx = count + i
             entities.append(
                 {
@@ -138,10 +162,14 @@ class MilvusVectorIndex(VectorStoreBase):
             self.collection.load()
             remove_num = 0
             for prop in props:
-                expr = f'property == "{self._deserialize_property(prop)}"'
-                res = self.collection.delete(expr)
-                if hasattr(res, "delete_count"):
-                    remove_num += res.delete_count
+                candidates = [self._deserialize_property(prop)]
+                if isinstance(prop, str) and prop not in candidates:
+                    candidates.append(prop)
+                for serialized in candidates:
+                    expr = f"property == {json.dumps(serialized, ensure_ascii=False)}"
+                    res = self.collection.delete(expr)
+                    if hasattr(res, "delete_count"):
+                        remove_num += res.delete_count
             if remove_num > 0:
                 self.collection.flush()
             return remove_num
@@ -194,7 +222,7 @@ class MilvusVectorIndex(VectorStoreBase):
                 output_fields=["property"],
             )
 
-            return [self._deserialize_property(item["property"]) for item in results]
+            return [self._serialize_property(item["property"]) for item in results]
 
         finally:
             self.collection.release()
@@ -225,7 +253,7 @@ class MilvusVectorIndex(VectorStoreBase):
 
     @staticmethod
     def clean(*name: str):
-        name_str = "_".join(name)
+        name_str = _sanitize_collection_name(*name)
         connections.connect(
             host=index_settings.milvus_host,
             port=index_settings.milvus_port,
@@ -236,8 +264,8 @@ class MilvusVectorIndex(VectorStoreBase):
             utility.drop_collection(COLLECTION_NAME_PREFIX + name_str)
 
     @staticmethod
-    def from_name(embed_dim: int, *name: str) -> "MilvusVectorIndex":
-        name_str = "_".join(name)
+    def from_name(embed_dim: int, *name: str, read_only: bool = False) -> "MilvusVectorIndex":
+        name_str = _sanitize_collection_name(*name)
         assert index_settings.milvus_host, "Milvus host is not configured"
         return MilvusVectorIndex(
             name_str,
@@ -246,11 +274,12 @@ class MilvusVectorIndex(VectorStoreBase):
             user=index_settings.milvus_user,
             password=index_settings.milvus_password,
             embed_dim=embed_dim,
+            read_only=read_only,
         )
 
     @staticmethod
     def exist(*name: str) -> bool:
-        name_str = "_".join(name)
+        name_str = _sanitize_collection_name(*name)
         connections.connect(
             host=index_settings.milvus_host,
             port=index_settings.milvus_port,

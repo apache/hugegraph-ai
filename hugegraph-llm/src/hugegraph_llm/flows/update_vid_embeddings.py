@@ -19,12 +19,13 @@ from hugegraph_llm.flows.common import BaseFlow
 from hugegraph_llm.nodes.hugegraph_node.fetch_graph_data import FetchGraphDataNode
 from hugegraph_llm.nodes.index_node.build_semantic_index import BuildSemanticIndexNode
 from hugegraph_llm.state.ai_state import WkFlowInput, WkFlowState
+from hugegraph_llm.utils.hugegraph_utils import snapshot_graph_connection
 
 
 # pylint: disable=arguments-differ,keyword-arg-before-vararg
 class UpdateVidEmbeddingsFlow(BaseFlow):
     def prepare(self, prepared_input: WkFlowInput, **kwargs):
-        pass
+        prepared_input.graph_client_config = snapshot_graph_connection()
 
     def build_flow(self, **kwargs):
         pipeline = GPipeline()
@@ -35,7 +36,7 @@ class UpdateVidEmbeddingsFlow(BaseFlow):
         pipeline.createGParam(prepared_input, "wkflow_input")
         pipeline.createGParam(WkFlowState(), "wkflow_state")
 
-        fetch_node = FetchGraphDataNode()
+        fetch_node = FetchGraphDataNode(fetch_all_vids=True)
         build_node = BuildSemanticIndexNode()
         pipeline.registerGElement(fetch_node, set(), "fetch_node")
         pipeline.registerGElement(build_node, {fetch_node}, "build_node")

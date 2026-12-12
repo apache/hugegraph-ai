@@ -25,14 +25,12 @@ from typing import Any
 from pyhugegraph.client import PyHugeClient
 
 from hugegraph_mcp import schema_tools
-from hugegraph_mcp.config import MCPConfig
+from hugegraph_mcp.config import get_effective_config
 from hugegraph_mcp.confirmable_workflow import (
     confirm_required_error,
-    issue_plan,
+    nonce_digest,
     plan_hash_error,
-    record_write_outcome,
-    replayed_plan_error,
-    verify_and_consume_plan,
+    resolve_legacy_plan_for_confirm,
 )
 from hugegraph_mcp.envelope import ErrorType, envelope_err, envelope_ok
 from hugegraph_mcp.guard import Capability, guard
@@ -42,8 +40,9 @@ from hugegraph_mcp.plan_hash import (
     build_plan_context,
     compute_payload_digest,
     compute_plan_hash,
+    verify_plan_hash,
 )
-from hugegraph_mcp.plan_store import plan_store_from_config
+from hugegraph_mcp.plan_store import LegacyNonceConflictError, plan_store_from_config
 from hugegraph_mcp.tools.live_schema import current_live_schema
 from hugegraph_mcp.tools.schema_contract import (
     SUPPORTED_FIELDS,
@@ -70,6 +69,8 @@ ALLOWED_OPERATION_TYPES = frozenset(
         "create_vertex_label",
         "create_edge_label",
         "create_index_label",
+        "append_vertex_label",
+        "append_edge_label",
     }
 )
 P0A_APPLY_OPERATION_TYPES = frozenset(
@@ -77,6 +78,8 @@ P0A_APPLY_OPERATION_TYPES = frozenset(
         "create_property_key",
         "create_vertex_label",
         "create_edge_label",
+        "append_vertex_label",
+        "append_edge_label",
     }
 )
 
@@ -85,6 +88,8 @@ REQUIRED_FIELDS = {
     "create_vertex_label": ("name",),
     "create_edge_label": ("name", "source_label", "target_label"),
     "create_index_label": ("name", "base_type", "base_label"),
+    "append_vertex_label": ("name",),
+    "append_edge_label": ("name",),
 }
 
 IDENTIFIER_FIELDS = {
@@ -92,6 +97,8 @@ IDENTIFIER_FIELDS = {
     "create_vertex_label": ("name",),
     "create_edge_label": ("name", "source_label", "target_label"),
     "create_index_label": ("name", "base_label"),
+    "append_vertex_label": ("name",),
+    "append_edge_label": ("name",),
 }
 
 UNSUPPORTED_EDGE_LABEL_FIELDS = frozenset({"parent_label", "parentLabel", "edgelabel_type", "edgeLabelType"})
@@ -919,6 +926,73 @@ def validate_schema_operations(
                 property_keys=available_property_keys,
                 errors=errors,
             )
+        elif op_type in {"append_vertex_label", "append_edge_label"}:
+            target_labels = live_vertex_labels if op_type == "append_vertex_label" else live_edge_labels
+            kind_label = "vertex label" if op_type == "append_vertex_label" else "edge label"
+            if name not in target_labels:
+                errors.append(
+                    _validation_error(
+                        idx,
+                        operation,
+                        f"{kind_label} does not exist: {name}",
+                        f"Create {kind_label} {name!r} before appending to it.",
+                    )
+                )
+            has_append_payload = any(
+                bool(operation.get(field)) for field in ("properties", "nullable_keys", "user_data")
+            )
+            if not has_append_payload:
+                errors.append(
+                    _validation_error(
+                        idx,
+                        operation,
+                        f"{op_type} requires at least one of properties, nullable_keys, or user_data",
+                        "Provide properties, nullable_keys, or user_data to append.",
+                    )
+                )
+            _validate_property_references(
+                idx=idx,
+                operation=operation,
+                field="properties",
+                property_keys=available_property_keys,
+                errors=errors,
+            )
+            _validate_property_references(
+                idx=idx,
+                operation=operation,
+                field="nullable_keys",
+                property_keys=available_property_keys,
+                errors=errors,
+            )
+            schema_root = live_schema.get("schema") if isinstance(live_schema, dict) else None
+            if not isinstance(schema_root, dict):
+                schema_root = live_schema if isinstance(live_schema, dict) else {}
+            collection_name = "vertexlabels" if op_type == "append_vertex_label" else "edgelabels"
+            existing_obj = _find_schema_item(schema_root, collection_name, name) or {}
+            existing_props = set(_normalize_name_list(_field_value(existing_obj, "properties") or []) or [])
+            requested_props = _normalize_name_list(operation.get("properties") or []) or []
+            requested_nullable = set(_normalize_name_list(operation.get("nullable_keys") or []) or [])
+            declared_props = set(requested_props) | existing_props
+            for key in requested_nullable:
+                if key not in declared_props:
+                    errors.append(
+                        _validation_error(
+                            idx,
+                            operation,
+                            f"nullable_keys references property {key} not on {kind_label} {name}",
+                            "Include the property in properties or ensure it already exists on the label.",
+                        )
+                    )
+            for key in requested_props:
+                if key not in existing_props and key not in requested_nullable:
+                    errors.append(
+                        _validation_error(
+                            idx,
+                            operation,
+                            f"appended property {key} on {kind_label} {name} must be included in nullable_keys",
+                            "Add newly appended properties to nullable_keys when appending to an existing label.",
+                        )
+                    )
         elif op_type == "create_edge_label":
             if name in live_edge_labels:
                 errors.append(
@@ -1257,7 +1331,7 @@ def _design_from_operations(operations: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _schema_manager():
-    cfg = MCPConfig.from_env()
+    cfg = get_effective_config()
     return build_hugegraph_client(
         cfg,
         client_cls=PyHugeClient,
@@ -1277,7 +1351,16 @@ def apply_schema_operations(
         raise ValueError("A schema apply plan must contain exactly one operation")
 
     operation = operations[0]
+    op_type = _operation_type(operation)
     existing_state, existing_object = _schema_object_state(operation, live_schema)
+    if op_type in {"append_vertex_label", "append_edge_label"} and existing_state == "missing":
+        return ApplyReceipt(
+            status=ApplyStatus.CONFLICT,
+            operation=operation,
+            observed_state=existing_object,
+            reason="target schema label does not exist",
+            reconciliation_required=False,
+        ).to_dict()
     if existing_state == "identical":
         return ApplyReceipt(
             status=ApplyStatus.ALREADY_APPLIED,
@@ -1377,7 +1460,27 @@ def _apply_one_operation(manager, operation: dict[str, Any]) -> None:
         _apply_edge_label_options(builder, operation)
         builder.create()
         return
+    if op_type == "append_vertex_label":
+        builder = manager.vertex_label(operation["name"])
+        _apply_append_label_options(builder, op_type, operation)
+        builder.append()
+        return
+    if op_type == "append_edge_label":
+        builder = manager.edge_label(operation["name"])
+        _apply_append_label_options(builder, op_type, operation)
+        builder.append()
+        return
     raise ValueError(f"Unsupported P0a schema apply operation: {op_type}")
+
+
+def _apply_append_label_options(builder, op_type: str, operation: dict[str, Any]) -> None:
+    properties = _normalize_name_list(operation.get("properties")) or []
+    if properties:
+        builder.properties(*properties)
+    nullable_keys = _normalize_name_list(operation.get("nullable_keys")) or []
+    if nullable_keys:
+        builder.nullable_keys(*nullable_keys)
+    _forward_parameter_fields(builder, op_type, operation)
 
 
 def _apply_property_key_options(builder, operation: dict[str, Any]) -> None:
@@ -1522,9 +1625,47 @@ def _schema_object_state(
     )
     if observed is None:
         return "missing", None
+    op_type = _operation_type(operation)
+    if op_type in {"append_vertex_label", "append_edge_label"}:
+        if _append_fields_match(operation, observed):
+            return "identical", observed
+        return "pending", observed
     if _operation_fields_match(operation, observed):
         return "identical", observed
     return "conflict", observed
+
+
+def _append_fields_match(operation: dict[str, Any], observed: dict[str, Any]) -> bool:
+    op_type = _operation_type(operation)
+    if op_type not in SUPPORTED_FIELDS or any(field not in SUPPORTED_FIELDS[op_type] for field in operation):
+        return False
+    req_props = set(_normalize_name_list(operation.get("properties")) or [])
+    obs_props = set(_normalize_name_list(_field_value(observed, "properties") or []) or [])
+    if not req_props.issubset(obs_props):
+        return False
+    req_nullable = set(_normalize_name_list(operation.get("nullable_keys")) or [])
+    obs_nullable = set(_normalize_name_list(_field_value(observed, "nullable_keys", "nullableKeys") or []) or [])
+    if not req_nullable.issubset(obs_nullable):
+        return False
+    req_user_data = operation.get("user_data")
+    if isinstance(req_user_data, dict) and req_user_data:
+        obs_user_data = _field_value(observed, "user_data", "userData", "userdata")
+        if not isinstance(obs_user_data, dict):
+            return False
+        for key, value in req_user_data.items():
+            if key not in obs_user_data or not _json_values_equal(obs_user_data[key], value):
+                return False
+    return True
+
+
+def _json_values_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) != isinstance(right, bool):
+        return False
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_json_values_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_json_values_equal(a, b) for a, b in zip(left, right, strict=False))
+    return left == right
 
 
 def _find_schema_item(
@@ -1597,7 +1738,13 @@ def _list_field_matches(
     )
     if observed_values is None:
         return False
-    return observed_values == operation[field]
+    expected_raw = operation[field]
+    expected_values = [] if expected_raw is None else _normalize_name_list(expected_raw)
+    if expected_values is None:
+        return False
+    if field in {"properties", "nullable_keys"}:
+        return len(observed_values) == len(expected_values) and set(observed_values) == set(expected_values)
+    return observed_values == expected_values
 
 
 def _enum_field_matches(
@@ -1764,7 +1911,7 @@ def manage_schema(
         if error:
             return error
         result = dry_run_schema_operations(operations, live_schema, nonce=nonce)
-        if result.get("valid") and not MCPConfig.from_env().is_readonly():
+        if result.get("valid") and not get_effective_config().is_readonly():
             plan_context = _build_schema_plan_context(
                 operations=operations,
                 live_schema=live_schema,
@@ -1774,16 +1921,25 @@ def manage_schema(
                 plan_context,
                 expires_at=int(result["plan_context"]["expires_at"]),
             )
-            issue_error = issue_plan(plan_context, result["plan_hash"])
-            if issue_error is not None:
-                return issue_error
             try:
                 canonical_plan = compile_schema_write_plan(
                     operations[0],
                     plan_context=plan_context,
                     live_schema=live_schema,
                 )
-                plan_store_from_config().save_plan(canonical_plan)
+                plan_store_from_config().save_plan(
+                    canonical_plan,
+                    legacy_nonce_digest=nonce_digest(plan_context.nonce),
+                    legacy_plan_hash=result["plan_hash"],
+                    legacy_expires_at=int(plan_context.expires_at),
+                )
+            except LegacyNonceConflictError:
+                return plan_hash_error(
+                    error_type=ErrorType.PLAN_HASH_MISMATCH,
+                    details={"reason": "The nonce is already bound to another issued plan."},
+                    mismatch_message="The confirmation nonce conflicts with another plan.",
+                    suggestion="Run mode='dry_run' again without supplying a nonce.",
+                )
             except Exception as exc:
                 return envelope_err(
                     ErrorType.SERVER_ERROR,
@@ -1794,7 +1950,7 @@ def manage_schema(
             result["plan_id"] = canonical_plan.plan_id
             result["status"] = canonical_plan.status.value
             result["expires_at"] = canonical_plan.expires_at
-        if result.get("valid") and MCPConfig.from_env().is_readonly():
+        if result.get("valid") and get_effective_config().is_readonly():
             result["confirmable"] = False
             result["readonly_preview_only"] = True
             return envelope_ok(
@@ -1827,34 +1983,65 @@ def manage_schema(
         )
 
     if mode == "apply":
-        if confirm:
-            replay_error = replayed_plan_error(nonce)
-            if replay_error is not None:
-                return replay_error
-        live_schema, error = _safe_fetch_live_schema()
-        if error:
-            return error
-        dry_run_result = dry_run_schema_operations(operations, live_schema, nonce=nonce)
-        if not dry_run_result.get("valid"):
-            return envelope_err(
-                ErrorType.SCHEMA_MISMATCH,
-                "Schema operations are not valid for P0a apply.",
-                details={"errors": dry_run_result.get("errors", [])},
-                warnings=dry_run_result.get("warnings", []),
-                next_actions=["Fix validation errors and rerun apply_schema_tool(mode='dry_run')."],
-            )
-        violation = guard(Capability.SCHEMA_WRITE)
-        if violation is not None:
-            return violation
         if not confirm:
+            live_schema, error = _safe_fetch_live_schema()
+            if error:
+                return error
+            dry_run_result = dry_run_schema_operations(operations, live_schema, nonce=nonce)
+            if not dry_run_result.get("valid"):
+                return envelope_err(
+                    ErrorType.SCHEMA_MISMATCH,
+                    "Schema operations are not valid for P0a apply.",
+                    details={"errors": dry_run_result.get("errors", [])},
+                    warnings=dry_run_result.get("warnings", []),
+                    next_actions=["Fix validation errors and rerun apply_schema_tool(mode='dry_run')."],
+                )
+            violation = guard(Capability.SCHEMA_WRITE)
+            if violation is not None:
+                return violation
             return confirm_required_error(
                 message="Schema apply requires confirm=True after dry_run.",
                 suggestion=(
                     "Run mode='dry_run', review the plan, then pass confirm=True with plan_hash, nonce, and expires_at."
                 ),
             )
-        valid, error_type, details = verify_and_consume_plan(
-            submitted_hash=plan_hash,
+
+        violation = guard(Capability.SCHEMA_WRITE)
+        if violation is not None:
+            return violation
+
+        record, store, locator_err = resolve_legacy_plan_for_confirm(
+            plan_hash=plan_hash,
+            nonce=nonce,
+            expires_at=expires_at,
+            expected_tool_names={"apply_schema_tool"},
+            mismatch_message="Provided plan_hash does not match the current schema apply plan.",
+            expired_message="Schema apply plan has expired.",
+            suggestion="Run mode='dry_run' again and use the returned plan_hash.",
+        )
+        if locator_err is not None:
+            return locator_err
+        assert record is not None and store is not None
+
+        plan_id = str(record["plan_id"])
+        canonical_plan = store.get_plan(plan_id)
+        if canonical_plan is None or not canonical_plan.operations:
+            return plan_hash_error(
+                error_type=ErrorType.PLAN_HASH_MISMATCH,
+                details={
+                    "plan_id": plan_id,
+                    "reason": "No executable canonical schema plan matches this confirmation.",
+                },
+                mismatch_message="Provided plan_hash does not match the current schema apply plan.",
+                suggestion="Run mode='dry_run' again and use the returned plan_hash.",
+            )
+
+        live_schema, error = _safe_fetch_live_schema()
+        if error:
+            return error
+
+        valid, error_type, details = verify_plan_hash(
+            submitted_hash=plan_hash or "",
             tool_name="apply_schema_tool",
             mode="apply",
             payload_digest=_schema_payload_digest(operations),
@@ -1865,78 +2052,54 @@ def manage_schema(
         if not valid:
             return plan_hash_error(
                 error_type=error_type,
-                details=details,
+                details=details or {},
                 mismatch_message="Provided plan_hash does not match the current schema apply plan.",
+                expired_message="Schema apply plan has expired.",
                 suggestion="Run mode='dry_run' again and use the returned plan_hash.",
             )
 
-        apply_result = apply_schema_operations(operations, live_schema=live_schema)
-        try:
-            result_status = ApplyStatus(apply_result["status"])
-        except (KeyError, TypeError, ValueError) as exc:
-            apply_result = ApplyReceipt(
-                status=ApplyStatus.UNKNOWN,
-                operation=operations[0],
-                reason=f"schema executor returned a non-canonical receipt: {exc}",
-                reconciliation_required=True,
-            ).to_dict()
-            result_status = ApplyStatus.UNKNOWN
-        if result_status is ApplyStatus.UNKNOWN:
-            record_write_outcome(
-                plan_hash=plan_hash,
-                status=PlanStatus.UNKNOWN,
-                receipt=apply_result,
-            )
-            return envelope_err(
-                ErrorType.WRITE_OUTCOME_UNKNOWN,
-                "The schema create may have committed; reconcile before retrying.",
-                suggestion=(
-                    "Inspect the schema and compare it with the confirmed operation before issuing another write."
-                ),
-                retryable=False,
-                details=apply_result,
-                next_actions=["Call inspect_schema_tool and reconcile the confirmed schema object."],
-            )
-        if result_status is ApplyStatus.CONFLICT:
-            if not record_write_outcome(
-                plan_hash=plan_hash,
-                status=PlanStatus.CONFLICT,
-                receipt=apply_result,
-            ):
-                return envelope_err(
-                    ErrorType.WRITE_OUTCOME_UNKNOWN,
-                    "The schema conflict was observed, but its durable receipt could not be recorded.",
-                    retryable=False,
-                    details={
-                        "status": ApplyStatus.UNKNOWN.value,
-                        "reconciliation_required": True,
-                    },
-                )
-            return envelope_err(
-                ErrorType.WRITE_CONFLICT,
-                "A different schema object exists with the confirmed name.",
-                retryable=False,
-                details=apply_result,
-            )
-        persisted_status = (
-            PlanStatus.ALREADY_APPLIED if result_status is ApplyStatus.ALREADY_APPLIED else PlanStatus.APPLIED
-        )
-        if not record_write_outcome(
-            plan_hash=plan_hash,
-            status=persisted_status,
-            receipt=apply_result,
-        ):
-            return envelope_err(
-                ErrorType.WRITE_OUTCOME_UNKNOWN,
-                "The schema create completed, but its durable receipt could not be recorded.",
-                retryable=False,
-                details={
-                    "status": ApplyStatus.UNKNOWN.value,
-                    "reconciliation_required": True,
-                },
-            )
+        from hugegraph_mcp.write_executor import confirm_write
+
+        exec_result = confirm_write(plan_id, reject_if_already_claimed=True)
+        return _map_schema_executor_result(exec_result, canonical_plan)
+
+    return envelope_err(
+        ErrorType.VALIDATION_ERROR,
+        f"Unsupported manage_schema mode: {mode}",
+        suggestion="Use one of: design, validate, dry_run, apply.",
+    )
+
+
+def _map_schema_executor_result(exec_result: dict[str, Any], canonical_plan: Any) -> dict[str, Any]:
+    """Translate canonical WriteExecutor.confirm() output to legacy manage_schema shape."""
+    plan_id = canonical_plan.plan_id
+    persisted_op = dict(canonical_plan.operations[0].to_dict()["target"]["operation"])
+
+    if exec_result.get("ok") is True:
+        data = exec_result.get("data") or {}
+        op_records = data.get("operations") or []
+        op_receipt = (op_records[0].get("receipt") or {}) if op_records else {}
+        status_value = str(data.get("status") or PlanStatus.APPLIED.value)
+        payload = {
+            "plan_id": plan_id,
+            "status": status_value,
+            "valid": True,
+            "operation": persisted_op,
+            "observed_state": op_receipt.get("observed_state"),
+            "reconciliation_required": False,
+            "applied_operations": [persisted_op],
+            "operation_results": [
+                {
+                    "operation_index": 0,
+                    "operation": persisted_op,
+                    "status": status_value,
+                }
+            ],
+            "operations": op_records,
+            "mutation_summary": _mutation_summary([persisted_op]),
+        }
         return envelope_ok(
-            apply_result,
+            payload,
             warnings=[
                 (
                     "LEGACY_CONFIRMATION_DEPRECATED: use plan_id with confirm_write_tool; "
@@ -1946,8 +2109,62 @@ def manage_schema(
             next_actions=["Call inspect_schema_tool to verify the applied schema."],
         )
 
+    err = exec_result.get("error") or {}
+    err_type = str(err.get("type") or ErrorType.WRITE_OUTCOME_UNKNOWN.value)
+    exec_details = err.get("details") if isinstance(err.get("details"), dict) else {}
+    op_records = exec_details.get("operations") or []
+    op_receipt = (op_records[0].get("receipt") or {}) if op_records else {}
+
+    if op_receipt.get("reason_code") == "READONLY_VIOLATION":
+        return envelope_err(
+            ErrorType.READONLY_VIOLATION,
+            "Schema writes are disabled in readonly mode.",
+            retryable=False,
+            details={**exec_details, "plan_id": plan_id},
+        )
+
+    if err_type == ErrorType.WRITE_OUTCOME_UNKNOWN.value:
+        details = {
+            **exec_details,
+            "plan_id": plan_id,
+            "status": PlanStatus.UNKNOWN.value,
+            "operation": persisted_op,
+            "observed_state": op_receipt.get("observed_state"),
+            "reason": op_receipt.get("reason") or op_receipt.get("reason_code"),
+            "reconciliation_required": True,
+        }
+        return envelope_err(
+            ErrorType.WRITE_OUTCOME_UNKNOWN,
+            "The schema create may have committed; reconcile before retrying.",
+            suggestion=(
+                f"Inspect the schema and call reconcile_write_tool(plan_id={plan_id!r}) before issuing another write."
+            ),
+            retryable=False,
+            details=details,
+            next_actions=[f"Call reconcile_write_tool(plan_id={plan_id!r}) and inspect_schema_tool."],
+        )
+
+    if err_type == ErrorType.WRITE_CONFLICT.value:
+        details = {
+            **exec_details,
+            "plan_id": plan_id,
+            "status": exec_details.get("status") or PlanStatus.CONFLICT.value,
+            "operation": persisted_op,
+            "observed_state": op_receipt.get("observed_state"),
+            "reason": op_receipt.get("reason") or op_receipt.get("reason_code") or err.get("message"),
+            "reconciliation_required": False,
+        }
+        return envelope_err(
+            ErrorType.WRITE_CONFLICT,
+            "A different schema object exists with the confirmed name.",
+            retryable=False,
+            details=details,
+        )
+
     return envelope_err(
-        ErrorType.VALIDATION_ERROR,
-        f"Unsupported manage_schema mode: {mode}",
-        suggestion="Use one of: design, validate, dry_run, apply.",
+        err_type,
+        str(err.get("message") or "The confirmed schema write plan did not complete."),
+        suggestion=err.get("suggestion"),
+        retryable=bool(err.get("retryable", False)),
+        details={**exec_details, "plan_id": plan_id},
     )

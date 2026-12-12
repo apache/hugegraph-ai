@@ -15,6 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import hashlib
+import re
 import uuid
 from typing import Any, Dict, List, Set, Union
 
@@ -26,10 +28,35 @@ from hugegraph_llm.indices.vector_index.base import VectorStoreBase
 from hugegraph_llm.utils.log import log
 
 COLLECTION_NAME_PREFIX = "hugegraph_llm_"
+_VALID_QDRANT_CHARS = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def _sanitize_collection_name(*name: str) -> str:
+    raw = "_".join(name)
+    max_body = 255 - len(COLLECTION_NAME_PREFIX)
+    if _VALID_QDRANT_CHARS.fullmatch(raw) and len(raw) <= max_body:
+        return raw
+    encoded = re.sub(r"[^A-Za-z0-9_.-]", lambda m: f"_x{ord(m.group(0)):02x}_", raw)
+    # Include a structured tuple digest whenever escaping or truncation occurs so
+    # escaped names (e.g. 'a/b' -> 'a_x2f_b') never collide with literal names
+    # and truncated names preserve trailing physical-target fingerprints.
+    framed = "|".join(f"{len(seg)}:{seg}" for seg in name)
+    digest = hashlib.sha256(framed.encode("utf-8")).hexdigest()[:16]
+    prefix = encoded[: max_body - 17] if len(encoded) + 17 > max_body else encoded
+    return f"{prefix}_{digest}"
 
 
 class QdrantVectorIndex(VectorStoreBase):
-    def __init__(self, name: str, host: str, port: int, api_key=None, embed_dim: int = 1024):
+    def __init__(
+        self,
+        name: str,
+        host: str,
+        port: int,
+        api_key=None,
+        embed_dim: int = 1024,
+        *,
+        read_only: bool = False,
+    ):
         self.embed_dim = embed_dim
         self.host = host
         self.port = port
@@ -38,11 +65,17 @@ class QdrantVectorIndex(VectorStoreBase):
         collections = self.client.get_collections().collections
         collection_names = [collection.name for collection in collections]
         if self.name not in collection_names:
+            if read_only:
+                raise FileNotFoundError(f"Qdrant collection '{self.name}' does not exist")
             self._create_collection()
         else:
             collection_info = self.client.get_collection(self.name)
             existing_dim = collection_info.config.params.vectors.size  # type: ignore
             if existing_dim != self.embed_dim:
+                if read_only:
+                    raise ValueError(
+                        f"Qdrant collection '{self.name}' dimension mismatch: {existing_dim} != {self.embed_dim}"
+                    )
                 log.debug(
                     "Qdrant collection '%s' dimension mismatch: %d != %d. Recreating.",
                     self.name,
@@ -70,7 +103,7 @@ class QdrantVectorIndex(VectorStoreBase):
 
         points = []
 
-        for vector, prop in zip(vectors, props):
+        for vector, prop in zip(vectors, props, strict=False):
             # Use UUID to ensure unique point IDs across multiple add operations
             # This prevents data loss from ID collisions
             points.append(
@@ -186,7 +219,7 @@ class QdrantVectorIndex(VectorStoreBase):
 
     @staticmethod
     def clean(*name: str):
-        name_str = "_".join(name)
+        name_str = _sanitize_collection_name(*name)
         client = QdrantClient(
             host=index_settings.qdrant_host,
             port=index_settings.qdrant_port,
@@ -199,20 +232,21 @@ class QdrantVectorIndex(VectorStoreBase):
             client.delete_collection(collection_name=name_str)
 
     @staticmethod
-    def from_name(embed_dim: int, *name: str) -> "QdrantVectorIndex":
+    def from_name(embed_dim: int, *name: str, read_only: bool = False) -> "QdrantVectorIndex":
         assert index_settings.qdrant_host, "Qdrant host is not configured"
-        name_str = "_".join(name)
+        name_str = _sanitize_collection_name(*name)
         return QdrantVectorIndex(
             name=name_str,
             host=index_settings.qdrant_host,
             port=index_settings.qdrant_port,
             embed_dim=embed_dim,
             api_key=index_settings.qdrant_api_key,
+            read_only=read_only,
         )
 
     @staticmethod
     def exist(*name: str) -> bool:
-        name_str = "_".join(name)
+        name_str = _sanitize_collection_name(*name)
         client = QdrantClient(
             host=index_settings.qdrant_host,
             port=index_settings.qdrant_port,

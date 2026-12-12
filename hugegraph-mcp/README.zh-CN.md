@@ -217,7 +217,7 @@ Windows PowerShell：
 
 `APPLIED` 表示全部操作均已证明写入成功。`PARTIAL` 表示至少一个操作已写入，但整个 workflow 未完全成功。`UNKNOWN` 表示服务无法证明某个操作是否已经提交；调用方必须查询状态并执行 reconcile，禁止盲目重复写入。
 
-旧的 `plan_hash`、`nonce`、`expires_at` locator 只在 plan-ID 合同引入后的首个兼容版本中保留于 legacy 写入入口。这三个字段必须同时提供，不得与 `plan_id` 混用，并会返回 `LEGACY_CONFIRMATION_DEPRECATED` 警告。新集成必须调用 `confirm_write_tool(plan_id)`。
+旧的 `plan_hash`、`nonce`、`expires_at` locator 只在 plan-ID 合同引入后的首个兼容版本中保留于 legacy 写入入口。这三个字段必须同时提供，不得与 `plan_id` 混用，并会返回 `LEGACY_CONFIRMATION_DEPRECATED` 警告；兼容确认与 `plan_id` 共享同一份 `PlanStore` 账本并通过 `WriteExecutor` 执行（任一协议取消或消费均同步生效）。新集成必须调用 `confirm_write_tool(plan_id)`。
 
 内置 SQLite plan store（`HUGEGRAPH_MCP_PLAN_STORE=sqlite`）只适用于单个可写 MCP 实例，当 `HUGEGRAPH_MCP_WRITE_INSTANCE_COUNT` 大于一时会 fail closed。多实例部署请安装可选 PostgreSQL 依赖（`hugegraph-mcp[postgres]`），配置 `HUGEGRAPH_MCP_PLAN_STORE=postgres` 及 `HUGEGRAPH_MCP_PLAN_STORE_DSN`，并在所有实例间为 `HUGEGRAPH_MCP_STATE_DIR` 挂载共享读写卷，以确保 `LocalArtifactStore`（`artifact://`）的清单与分片可跨实例读取。
 
@@ -266,7 +266,7 @@ Schema 和图数据 dry-run 在操作数超过 200 或 payload 超过 1 MiB 时�
 | `HUGEGRAPH_MCP_PLAN_STORE` | `sqlite` | 持久化 plan store 后端（`sqlite` 或 `postgres`） |
 | `HUGEGRAPH_MCP_PLAN_STORE_DSN` | 未设置 | PostgreSQL 连接 DSN（当 `HUGEGRAPH_MCP_PLAN_STORE=postgres` 时必填） |
 | `HUGEGRAPH_MCP_WRITE_INSTANCE_COUNT` | `1` | 可写 MCP 实例数；SQLite 要求精确为一 |
-| `HUGEGRAPH_MCP_STATE_DIR` | `$XDG_STATE_HOME/hugegraph-mcp` 或 `~/.local/state/hugegraph-mcp` | SQLite plan store（`write_plans.sqlite3`）、旧版确认缓存（`confirmations.sqlite3`，单机本地）与 `LocalArtifactStore`（`artifacts/`）目录；PostgreSQL 多实例部署需为 `artifacts/` 挂载共享读写卷 |
+| `HUGEGRAPH_MCP_STATE_DIR` | `$XDG_STATE_HOME/hugegraph-mcp` 或 `~/.local/state/hugegraph-mcp` | SQLite plan store（`write_plans.sqlite3`）、可选的只读升级前遗留迁移源（`confirmations.sqlite3`，单机本地）与 `LocalArtifactStore`（`artifacts/`）目录；PostgreSQL 多实例部署需为 `artifacts/` 挂载共享读写卷 |
 | `HUGEGRAPH_MCP_TRANSPORT` | `stdio` | MCP 传输方式（`stdio`、`http`、`streamable-http` 或 `sse`） |
 | `HUGEGRAPH_MCP_HTTP_HOST` | `127.0.0.1` | HTTP/SSE 传输监听地址 |
 | `HUGEGRAPH_MCP_HTTP_PORT` | `8000` | HTTP/SSE 传输监听端口；范围 `1..65535` |
@@ -295,7 +295,7 @@ Schema 和图数据 dry-run 在操作数超过 200 或 payload 超过 1 MiB 时�
 1. 在 MCP 侧设置 `HUGEGRAPH_MCP_ALLOW_AI=true`、`HUGEGRAPH_AI_URL`，以及 `HUGEGRAPH_AI_TOKEN`（若 AI 服务开启认证）。
 2. 在 HugeGraph-AI 服务侧配置与 MCP 一致的 `GRAPH_URL`、`GRAPH_NAME` 与 `GRAPH_SPACE`（未设置或空白 `GRAPH_SPACE` 视为 `DEFAULT`；`HUGEGRAPH_AI_GRAPH_URL` 已失效）。
 3. 使用 `refresh_vid_embeddings_tool`（调用 `POST /v1/vid-embeddings/refresh`）时，需在 MCP 开启 `HUGEGRAPH_MCP_READONLY=false`、`HUGEGRAPH_MCP_ADMIN_MODE=true` 并传入 `confirm=true`；同时在 AI 服务侧开启 `ENABLE_LOGIN=true`、`HUGEGRAPH_LLM_ENABLE_THIN_WRITES=true`，并配置与 `HUGEGRAPH_AI_TOKEN` 一致的 `USER_TOKEN`。
-4. **VID 索引升级说明**：所有 GraphSpace（含 `DEFAULT`）均使用隔离命名空间 VID 索引并强校验归属元数据（`graph`、`graphspace`、归一化 `graph_url`）。升级前无归属元数据的旧 `graph_vids` 索引默认 fail-closed（返回 `coverage_status="missing"`），不会被静默复用或删除；升级后请显式执行一次 `refresh_vid_embeddings_tool(confirm=True)`（或在 HugeGraph-AI 侧重建 VID 索引）。
+4. **VID 索引升级说明**：所有 GraphSpace（含 `DEFAULT`）均将本地与远程 VID 索引（`graph_vids_pt_<target_hash>`）绑定至物理图目标（归一化 `graph_url`、`graphspace`、`graph`），并强校验归属元数据（`graph`、`graphspace`、归一化 `graph_url`、`backend`、`index_generation >= 1`）。升级前无命名空间的旧 `graph_vids` 或未绑定物理目标的 `graph_vids_ns` 索引默认 fail-closed（返回 `coverage_status="missing"`），不会被静默复用、迁移或删除；升级后请显式执行一次 `refresh_vid_embeddings_tool(confirm=True)`（或在 HugeGraph-AI 侧重建 VID 索引）。
 
 ## License
 

@@ -225,7 +225,7 @@ The confirmation call never accepts the original payload. The persisted plan is 
 
 `APPLIED` means every operation is proven applied. `PARTIAL` means at least one operation was applied and the workflow did not completely apply. `UNKNOWN` means the service cannot prove whether an operation committed, so callers must query status and reconcile; they must not blindly repeat the write.
 
-The old `plan_hash`, `nonce`, and `expires_at` locator remains on legacy write entry points for the single compatibility release immediately following introduction of the plan-ID contract. All three fields are required together, cannot be mixed with `plan_id`, and produce a `LEGACY_CONFIRMATION_DEPRECATED` warning. New integrations must use `confirm_write_tool(plan_id)`.
+The old `plan_hash`, `nonce`, and `expires_at` locator remains on legacy write entry points for the single compatibility release immediately following introduction of the plan-ID contract. All three fields are required together, cannot be mixed with `plan_id`, and produce a `LEGACY_CONFIRMATION_DEPRECATED` warning; legacy compatibility confirmations resolve against the same `PlanStore` and execute through `WriteExecutor` (so cancelling or consuming a plan applies across both protocols). New integrations must use `confirm_write_tool(plan_id)`.
 
 The bundled SQLite plan store (`HUGEGRAPH_MCP_PLAN_STORE=sqlite`) is safe for a single write-capable MCP instance and fails closed when `HUGEGRAPH_MCP_WRITE_INSTANCE_COUNT` is greater than one. For multi-instance deployments, install the optional PostgreSQL drivers (`hugegraph-mcp[postgres]`), configure `HUGEGRAPH_MCP_PLAN_STORE=postgres` with `HUGEGRAPH_MCP_PLAN_STORE_DSN`, and mount a shared read-write volume at `HUGEGRAPH_MCP_STATE_DIR` across all instances so `LocalArtifactStore` (`artifact://`) manifests and parts remain readable by any instance.
 
@@ -274,7 +274,7 @@ Structured reads remain available. `generate_gremlin_tool(execute=false)` additi
 | `HUGEGRAPH_MCP_PLAN_STORE` | `sqlite` | Durable plan-store backend (`sqlite` or `postgres`) |
 | `HUGEGRAPH_MCP_PLAN_STORE_DSN` | unset | PostgreSQL connection DSN (required when `HUGEGRAPH_MCP_PLAN_STORE=postgres`) |
 | `HUGEGRAPH_MCP_WRITE_INSTANCE_COUNT` | `1` | Declared count of write-capable MCP instances; SQLite requires exactly one |
-| `HUGEGRAPH_MCP_STATE_DIR` | `$XDG_STATE_HOME/hugegraph-mcp` or `~/.local/state/hugegraph-mcp` | Directory for the SQLite plan store (`write_plans.sqlite3`), legacy confirmation cache (`confirmations.sqlite3`, single-instance/local), and `LocalArtifactStore` (`artifacts/`); mount a shared RWX volume for `artifacts/` in multi-instance PostgreSQL deployments |
+| `HUGEGRAPH_MCP_STATE_DIR` | `$XDG_STATE_HOME/hugegraph-mcp` or `~/.local/state/hugegraph-mcp` | Directory for the SQLite plan store (`write_plans.sqlite3`), optional read-only pre-v2 legacy migration source (`confirmations.sqlite3`, single-instance/local), and `LocalArtifactStore` (`artifacts/`); mount a shared RWX volume for `artifacts/` in multi-instance PostgreSQL deployments |
 | `HUGEGRAPH_MCP_TRANSPORT` | `stdio` | MCP transport (`stdio`, `http`, `streamable-http`, or `sse`) |
 | `HUGEGRAPH_MCP_HTTP_HOST` | `127.0.0.1` | Bind host for HTTP/SSE transports |
 | `HUGEGRAPH_MCP_HTTP_PORT` | `8000` | Bind port for HTTP/SSE transports; range `1..65535` |
@@ -303,7 +303,7 @@ To enable AI-backed tools (`search_vid_embeddings_tool`, `refresh_vid_embeddings
 1. Set `HUGEGRAPH_MCP_ALLOW_AI=true`, `HUGEGRAPH_AI_URL`, and `HUGEGRAPH_AI_TOKEN` (if bearer auth is enabled) on MCP.
 2. Configure `GRAPH_URL`, `GRAPH_NAME`, and `GRAPH_SPACE` directly on the HugeGraph-AI service so they point to the same target graph as MCP (an unset or blank `GRAPH_SPACE` maps to `DEFAULT`; `HUGEGRAPH_AI_GRAPH_URL` is ignored).
 3. For `refresh_vid_embeddings_tool` (`POST /v1/vid-embeddings/refresh`), enable `HUGEGRAPH_MCP_READONLY=false`, `HUGEGRAPH_MCP_ADMIN_MODE=true`, and pass `confirm=true` on MCP; on HugeGraph-AI, enable `ENABLE_LOGIN=true`, `HUGEGRAPH_LLM_ENABLE_THIN_WRITES=true`, and configure `USER_TOKEN` matching `HUGEGRAPH_AI_TOKEN`.
-4. **VID index upgrade note**: All GraphSpaces (including `DEFAULT`) use isolated namespaced VID indexes with strict ownership verification (`graph`, `graphspace`, normalized `graph_url`). Pre-upgrade un-namespaced legacy `graph_vids` indexes with unknown ownership fail closed (`coverage_status="missing"`) and are never silently reused or deleted; run `refresh_vid_embeddings_tool(confirm=True)` (or rebuild VID embeddings on HugeGraph-AI) once after upgrading.
+4. **VID index upgrade note**: All GraphSpaces (including `DEFAULT`) bind local and remote VID indexes (`graph_vids_pt_<target_hash>`) to the physical target (`normalized graph_url`, `graphspace`, `graph`) with fail-closed ownership metadata (`graph`, `graphspace`, normalized `graph_url`, `backend`, `index_generation >= 1`). Pre-upgrade un-namespaced legacy `graph_vids` or unbound `graph_vids_ns` indexes fail closed (`coverage_status="missing"`) and are never silently reused, migrated, or deleted; run `refresh_vid_embeddings_tool(confirm=True)` (or rebuild VID embeddings on HugeGraph-AI) once after upgrading.
 
 ## License
 

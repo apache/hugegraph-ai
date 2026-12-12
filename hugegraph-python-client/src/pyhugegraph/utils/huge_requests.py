@@ -18,6 +18,7 @@
 
 import logging
 import threading
+from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
 from typing import Any
@@ -77,6 +78,9 @@ class HGraphSession:
         # retarget cannot interleave with an operation that is building or
         # sending a request for the previous target.
         self._target_lock = threading.RLock()
+        # Multi-request jobs (OLAP submit + task polling) hold this lock so a
+        # switch cannot move the later requests to another target.
+        self._operation_lock = threading.RLock()
         self._closed = False
         self._retries = retries
         self._backoff_factor = backoff_factor
@@ -113,6 +117,11 @@ class HGraphSession:
     @property
     def target_lock(self) -> threading.RLock:
         return self._target_lock
+
+    @contextmanager
+    def operation(self):
+        with self._operation_lock:
+            yield
 
     @property
     def timeout(self) -> tuple[float, float]:
@@ -184,22 +193,25 @@ class HGraphSession:
         retries: bool = True,
         **kwargs: Any,
     ) -> Any:
+        # Snapshot the target into an absolute URL, then send outside the lock
+        # so unrelated requests on a shared client still run concurrently.
         with self._target_lock:
-            return self._request(path, method, validator, retries, **kwargs)
+            url = self.resolve(path)
+        return self.send_resolved(url, path, method, validator, retries, **kwargs)
 
-    def _request(
+    def send_resolved(
         self,
+        url: str,
         path: str,
-        method: str,
-        validator,
-        retries: bool,
+        method: str = "GET",
+        validator=None,
+        retries: bool = True,
         **kwargs: Any,
     ) -> Any:
         if validator is None:
             validator = ResponseValidation()
         if self._closed:
             raise RuntimeError("The HugeGraph client is closed")
-        url = self.resolve(path)
         headers = CaseInsensitiveDict(self._headers)
         request_headers = kwargs.pop("headers", None) or {}
         headers.update({key: value for key, value in request_headers.items() if value is not None})

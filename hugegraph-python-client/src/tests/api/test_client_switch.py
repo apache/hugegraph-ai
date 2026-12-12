@@ -105,6 +105,34 @@ def test_use_graphspace_rejects_legacy_server_and_keeps_target(monkeypatch):
         huge.close()
 
 
+def test_request_does_not_hold_the_target_lock_during_send():
+    huge = client()
+    session = huge.graph().session
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_get(*_args, **_kwargs):
+        started.set()
+        assert release.wait(5)
+        return object()
+
+    session._session.get = blocking_get  # pylint: disable=protected-access
+    sender = threading.Thread(target=lambda: session.request("graph/vertices", validator=lambda *_a, **_k: None))
+    try:
+        sender.start()
+        assert started.wait(5)
+        acquired = session.target_lock.acquire(blocking=False)
+        assert acquired
+        if acquired:
+            session.target_lock.release()
+        release.set()
+        sender.join(5)
+    finally:
+        release.set()
+        sender.join(5)
+        huge.close()
+
+
 def test_switch_waits_for_an_in_flight_target():
     huge = client()
     session = huge.graph().session

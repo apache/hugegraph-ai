@@ -85,11 +85,17 @@ class RestResource(HGraphContext):
         # Hold the target for the path build and the send, so a graphspace
         # switch cannot change the prefix between the two steps.
         with target_guard(self.session):
-            return self._request(
+            path, method, request_headers, request_kwargs = self._prepare(
                 operation, path_params=path_params, params=params, body=body, headers=headers, **kwargs
             )
+            resolve = getattr(self.session, "resolve", None)
+            send_resolved = getattr(self.session, "send_resolved", None)
+            url = resolve(path) if resolve is not None and send_resolved is not None else None
+        if url is not None:
+            return self.session.send_resolved(url, path, method, headers=request_headers, **request_kwargs)
+        return self.session.request(path, method, headers=request_headers, **request_kwargs)
 
-    def _request(
+    def _prepare(
         self,
         operation: str,
         *,
@@ -144,7 +150,7 @@ class RestResource(HGraphContext):
         if endpoint.get("json_when") and all(query.get(key) == value for key, value in endpoint["json_when"].items()):
             content_type = "json"
         kwargs.setdefault("validator", ResponseValidation(content_type=content_type))
-        return self.session.request("/" + path, endpoint["method"], headers=merged_headers, **kwargs)
+        return "/" + path, endpoint["method"], merged_headers, kwargs
 
 
 class HugeParamsBase(RestResource):

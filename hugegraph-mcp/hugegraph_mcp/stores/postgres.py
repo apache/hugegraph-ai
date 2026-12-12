@@ -532,16 +532,24 @@ class PostgresPlanStore:
                 **receipt.to_dict(),
                 "recorded_at": time.time(),
             }
-            await conn.execute(
+            updated_op = await conn.fetchone(
                 """
                 UPDATE plan_operations
                 SET apply_status = %s,
-                    receipt_json = COALESCE(receipt_json, %s::jsonb),
-                    recorded_at = COALESCE(recorded_at, NOW())
-                WHERE plan_id = %s AND operation_id = %s
+                    receipt_json = %s::jsonb,
+                    recorded_at = NOW(),
+                    updated_at = NOW()
+                WHERE plan_id = %s
+                  AND operation_id = %s
+                  AND receipt_json IS NULL
+                RETURNING operation_id
                 """,
                 (receipt.status.value, json.dumps(receipt_payload), lease.plan_id, operation_id),
             )
+            if updated_op is None:
+                raise LeaseConflictError(
+                    f"Operation {operation_id!r} not found or already has a recorded receipt in plan {lease.plan_id!r}"
+                )
             return await self._read_with_conn(conn, lease.plan_id, actor)
 
     async def finish(

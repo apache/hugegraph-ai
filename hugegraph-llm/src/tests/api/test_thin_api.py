@@ -1044,3 +1044,41 @@ def test_thin_api_remote_fresh_replica_isolates_canonical_from_legacy(monkeypatc
     _assert_envelope(tenant_body, expected_ok=True)
     assert tenant_body["data"]["coverage_status"] == "missing"
     assert tenant_body["data"]["evidence"] == []
+
+
+def test_retrieve_context_api_rejects_oversized_query_and_seed_ids_before_embedding(monkeypatch):
+    """Qodo #18: Direct /v1/retrieve-context bounds query length and seed_ids before embedding work."""
+    from hugegraph_llm.api import thin_api
+
+    monkeypatch.setattr(thin_api.huge_settings, "graph_name", "target")
+    monkeypatch.setattr(thin_api.huge_settings, "graph_space", "DEFAULT")
+
+    embed_spy = Mock(side_effect=AssertionError("embedding should not be invoked for invalid request"))
+    monkeypatch.setattr("hugegraph_llm.models.embeddings.init_embedding.Embeddings.get_embedding", embed_spy)
+    client_spy = Mock(side_effect=AssertionError("graph client should not be invoked for invalid request"))
+    monkeypatch.setattr("hugegraph_llm.utils.hugegraph_utils.get_hg_client", client_spy)
+
+    client = _client(monkeypatch, Mock())
+
+    cases = [
+        {"query": "q" * 501, "mode": "vector", "expected_graph": "target", "expected_graphspace": "DEFAULT"},
+        {
+            "mode": "graph",
+            "seed_ids": [f"1:v{i}" for i in range(101)],
+            "expected_graph": "target",
+            "expected_graphspace": "DEFAULT",
+        },
+        {"mode": "graph", "seed_ids": [True], "expected_graph": "target", "expected_graphspace": "DEFAULT"},
+        {"mode": "graph", "seed_ids": ["a" * 257], "expected_graph": "target", "expected_graphspace": "DEFAULT"},
+        {"mode": "graph", "seed_ids": [{"nested": 1}], "expected_graph": "target", "expected_graphspace": "DEFAULT"},
+        {"mode": "graph", "seed_ids": ["   "], "expected_graph": "target", "expected_graphspace": "DEFAULT"},
+    ]
+    for payload in cases:
+        resp = client.post("/v1/retrieve-context", json=payload)
+        assert resp.status_code == 200
+        body = resp.json()
+        _assert_envelope(body, expected_ok=False)
+        assert body["error"]["type"] == "VALIDATION_ERROR"
+
+    assert embed_spy.call_count == 0
+    assert client_spy.call_count == 0

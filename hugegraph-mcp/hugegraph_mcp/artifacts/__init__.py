@@ -17,6 +17,7 @@ from hugegraph_mcp.artifacts.base import (
     ArtifactAccessError,
     ArtifactIntegrityError,
     ArtifactNotFoundError,
+    ArtifactQuotaExceededError,
     ArtifactStore,
 )
 from hugegraph_mcp.artifacts.local import LocalArtifactStore, get_default_artifact_store
@@ -25,6 +26,7 @@ __all__ = [
     "ArtifactAccessError",
     "ArtifactIntegrityError",
     "ArtifactNotFoundError",
+    "ArtifactQuotaExceededError",
     "ArtifactStore",
     "LocalArtifactStore",
     "get_default_artifact_store",

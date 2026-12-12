@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import errno
 import hashlib
 import json
 import os
@@ -35,6 +36,7 @@ from hugegraph_mcp.artifacts.base import (
     ArtifactAccessError,
     ArtifactIntegrityError,
     ArtifactNotFoundError,
+    ArtifactQuotaExceededError,
     ArtifactStore,
 )
 from hugegraph_mcp.config import MCPConfig, get_effective_config
@@ -42,6 +44,10 @@ from hugegraph_mcp.config import MCPConfig, get_effective_config
 _ARTIFACT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _STAGING_DIR_PREFIX = ".tmp-"
 _STALE_STAGING_AGE_SECONDS = 60.0
+DEFAULT_MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
+DEFAULT_MAX_TOTAL_ARTIFACT_BYTES = 128 * 1024 * 1024
+_DIR_MODE = 0o700
+_FILE_MODE = 0o600
 _ROOT_LOCKS_GUARD = threading.Lock()
 _ROOT_LOCKS: dict[str, threading.RLock] = {}
 
@@ -72,6 +78,53 @@ def _split_utf8_chunks(text: str, max_bytes: int) -> list[bytes]:
     return chunks
 
 
+def _tighten_mode(path: Path, mode: int) -> None:
+    if os.name == "nt":
+        return
+    with contextlib.suppress(OSError):
+        os.chmod(path, mode)
+
+
+def _ensure_private_dir(path: Path, *, exist_ok: bool = True) -> None:
+    path.mkdir(mode=_DIR_MODE, parents=True, exist_ok=exist_ok)
+    _tighten_mode(path, _DIR_MODE)
+
+
+def _fsync_dir(path: Path) -> None:
+    """Fsync a directory descriptor where supported by the OS/filesystem."""
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(str(path), flags)
+    except OSError as exc:
+        if exc.errno in {errno.EINVAL, errno.EBADF, errno.EACCES, errno.EPERM, errno.ENOSYS}:
+            return
+        raise
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno not in {errno.EINVAL, errno.EBADF, errno.ENOSYS, errno.EROFS}:
+            raise
+    finally:
+        os.close(dir_fd)
+
+
+def _write_private_bytes_durable(path: Path, data: bytes) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(path), flags, _FILE_MODE)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _tighten_mode(path, _FILE_MODE)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
@@ -79,7 +132,9 @@ def _atomic_write_text(path: Path, text: str) -> None:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
+        _tighten_mode(Path(tmp_name), _FILE_MODE)
         os.replace(tmp_name, path)
+        _fsync_dir(path.parent)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
@@ -89,10 +144,37 @@ def _atomic_write_text(path: Path, text: str) -> None:
 class LocalArtifactStore(ArtifactStore):
     """Stores immutable artifact manifests and bounded part files under state_dir."""
 
-    def __init__(self, state_dir: Path) -> None:
+    def __init__(
+        self,
+        state_dir: Path,
+        *,
+        max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES,
+        max_total_bytes: int = DEFAULT_MAX_TOTAL_ARTIFACT_BYTES,
+    ) -> None:
         self.root = Path(state_dir) / "artifacts"
-        self.root.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(self.root, exist_ok=True)
+        self.max_artifact_bytes = max(1, int(max_artifact_bytes))
+        self.max_total_bytes = max(self.max_artifact_bytes, int(max_total_bytes))
         self._lock = _lock_for_root(self.root)
+
+    def _current_storage_bytes_locked(self) -> int:
+        total = 0
+        if self.root.is_symlink() or not self.root.is_dir():
+            return 0
+        with os.scandir(self.root) as entries:
+            for entry in entries:
+                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    continue
+                try:
+                    with os.scandir(entry.path) as files:
+                        for f in files:
+                            if f.is_symlink() or not f.is_file(follow_symlinks=False):
+                                continue
+                            with contextlib.suppress(OSError):
+                                total += f.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+        return total
 
     def _artifact_dir(self, artifact_id: str) -> Path:
         if not artifact_id or not _ARTIFACT_ID_RE.fullmatch(artifact_id):
@@ -119,11 +201,24 @@ class LocalArtifactStore(ArtifactStore):
         part_size_bytes: int = 65_536,
     ) -> ArtifactManifest:
         raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
+        if len(raw) > self.max_artifact_bytes:
+            raise ArtifactQuotaExceededError(
+                f"Artifact payload size ({len(raw)} bytes) exceeds max_artifact_bytes ({self.max_artifact_bytes})."
+            )
         chunk_size = max(256, int(part_size_bytes))
         artifact_id = f"art-{secrets.token_urlsafe(12)}"
         art_dir = self._artifact_dir(artifact_id)
+        with self._lock:
+            used_bytes = self._current_storage_bytes_locked()
+            if used_bytes + len(raw) > self.max_total_bytes:
+                self.cleanup_expired()
+                used_bytes = self._current_storage_bytes_locked()
+            if used_bytes + len(raw) > self.max_total_bytes:
+                raise ArtifactQuotaExceededError(
+                    f"Artifact storage quota exceeded ({used_bytes + len(raw)} > {self.max_total_bytes} bytes)."
+                )
         staging_dir = self.root / f"{_STAGING_DIR_PREFIX}{artifact_id}-{secrets.token_hex(4)}"
-        staging_dir.mkdir(parents=True, exist_ok=False)
+        _ensure_private_dir(staging_dir, exist_ok=False)
         try:
             if isinstance(payload, str):
                 parts = _split_utf8_chunks(payload, chunk_size)
@@ -131,7 +226,7 @@ class LocalArtifactStore(ArtifactStore):
                 parts = [raw[i : i + chunk_size] for i in range(0, len(raw), chunk_size)] or [b""]
             part_hashes: list[str] = []
             for idx, chunk in enumerate(parts):
-                (staging_dir / f"part-{idx}.bin").write_bytes(chunk)
+                _write_private_bytes_durable(staging_dir / f"part-{idx}.bin", chunk)
                 part_hashes.append(hashlib.sha256(chunk).hexdigest())
 
             now = time.time()
@@ -157,8 +252,18 @@ class LocalArtifactStore(ArtifactStore):
                 staging_dir / "manifest.json",
                 json.dumps(manifest.to_dict(), ensure_ascii=False, indent=2),
             )
+            _fsync_dir(staging_dir)
             with self._lock:
+                used_bytes = self._current_storage_bytes_locked()
+                if used_bytes > self.max_total_bytes:
+                    self.cleanup_expired()
+                    used_bytes = self._current_storage_bytes_locked()
+                if used_bytes > self.max_total_bytes:
+                    raise ArtifactQuotaExceededError(
+                        f"Artifact storage quota exceeded ({used_bytes} > {self.max_total_bytes} bytes)."
+                    )
                 os.rename(staging_dir, art_dir)
+                _fsync_dir(self.root)
             return manifest
         except BaseException:
             shutil.rmtree(staging_dir, ignore_errors=True)

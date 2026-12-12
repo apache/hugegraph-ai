@@ -103,6 +103,23 @@ class InMemoryEventBus:
                     )
             queue.put_nowait(event)
 
+    async def try_publish_no_drop(self, event: ResourceEvent) -> bool:
+        """Enqueue ``event`` to every subscriber without evicting any unread entry.
+
+        Returns ``False`` if any subscriber queue is full so callers (such as
+        ``OutboxEventRelay``) can apply backpressure instead of advancing past
+        dropped events.
+        """
+        if self._closed:
+            return True
+        queues = tuple(self._subscribers)
+        if any(queue.full() for queue in queues):
+            return False
+        self._history.append(event)
+        for queue in queues:
+            queue.put_nowait(event)
+        return True
+
     async def subscribe(self) -> AsyncIterator[ResourceEvent]:
         queue: asyncio.Queue[ResourceEvent | None] = asyncio.Queue(maxsize=256)
         self._subscribers.add(queue)
@@ -201,6 +218,7 @@ class OutboxEventRelay:
         self._consecutive_failures = 0
         self._last_error: str | None = None
         self._last_success_at: float | None = None
+        self._backpressured = False
 
     @property
     def last_seq(self) -> int:
@@ -281,8 +299,16 @@ class OutboxEventRelay:
                         logger.warning("OutboxEventRelay on_events callback failed", exc_info=True)
 
                 dispatched = 0
+                self._backpressured = False
+                try_publish = getattr(self._event_bus, "try_publish_no_drop", None)
                 for seq, event in new_rows:
-                    await self._event_bus.publish(event)
+                    if callable(try_publish):
+                        accepted = await try_publish(event)
+                        if not accepted:
+                            self._backpressured = True
+                            break
+                    else:
+                        await self._event_bus.publish(event)
                     self._last_seq = seq
                     dispatched += 1
 
@@ -335,6 +361,9 @@ class OutboxEventRelay:
                         exc_info=True,
                     )
                     break
+                if self._backpressured:
+                    await asyncio.sleep(0.01)
+                    break
                 if dispatched < self._batch_size:
                     break
                 await asyncio.sleep(0)
@@ -350,6 +379,9 @@ class OutboxEventRelay:
 
             if self._stop_event.is_set():
                 break
+            if self._backpressured:
+                await asyncio.sleep(0.01)
+                continue
             if self._wakeup_event.is_set():
                 await asyncio.sleep(0)
                 continue

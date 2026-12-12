@@ -23,7 +23,7 @@
 import json
 from typing import Any
 
-from hugegraph_mcp.artifacts import get_default_artifact_store
+from hugegraph_mcp.artifacts import ArtifactQuotaExceededError, get_default_artifact_store
 from hugegraph_mcp.config import MCPConfig, get_effective_config
 from hugegraph_mcp.envelope import ErrorType, envelope_err, envelope_ok
 from hugegraph_mcp.hugegraph_ai_client import post
@@ -170,6 +170,15 @@ def extract_graph_data(
                 schema_fingerprint=(
                     schema_ref.get("fingerprint") or schema_ref.get("sha256") if isinstance(schema_ref, dict) else None
                 ),
+            )
+        except ArtifactQuotaExceededError as exc:
+            return envelope_err(
+                ErrorType.VALIDATION_ERROR,
+                str(exc),
+                suggestion="Reduce extraction size or wait for expired artifacts to be reclaimed.",
+                retryable=False,
+                source="extract_graph_data_tool",
+                details={"reason_code": "ARTIFACT_QUOTA_EXCEEDED"},
             )
         except Exception as exc:
             return envelope_err(

@@ -123,17 +123,15 @@ class MilvusVectorIndex(VectorStoreBase):
         self.collection.flush()
 
     def _deserialize_property(self, prop) -> str:
-        """If input is a string, return as-is. If dict or list, convert to JSON string."""
-        if isinstance(prop, str):
-            return prop
-        return json.dumps(prop)
+        """Encode properties as type-preserving JSON so numeric-looking strings round-trip faithfully."""
+        return json.dumps(prop, ensure_ascii=False)
 
     def _serialize_property(self, prop: str):
-        """If input is a JSON string, parse it. Otherwise, return as-is."""
+        """Decode type-preserving JSON properties; fall back verbatim for legacy unquoted strings."""
         try:
             return json.loads(prop)
         except (json.JSONDecodeError, TypeError):
-            # a simple string
+            # Legacy unquoted plain string stored by earlier versions.
             return prop
 
     def add(self, vectors: List[List[float]], props: List[Any]):
@@ -164,11 +162,14 @@ class MilvusVectorIndex(VectorStoreBase):
             self.collection.load()
             remove_num = 0
             for prop in props:
-                serialized = self._deserialize_property(prop)
-                expr = f"property == {json.dumps(serialized, ensure_ascii=False)}"
-                res = self.collection.delete(expr)
-                if hasattr(res, "delete_count"):
-                    remove_num += res.delete_count
+                candidates = [self._deserialize_property(prop)]
+                if isinstance(prop, str) and prop not in candidates:
+                    candidates.append(prop)
+                for serialized in candidates:
+                    expr = f"property == {json.dumps(serialized, ensure_ascii=False)}"
+                    res = self.collection.delete(expr)
+                    if hasattr(res, "delete_count"):
+                        remove_num += res.delete_count
             if remove_num > 0:
                 self.collection.flush()
             return remove_num

@@ -33,6 +33,10 @@ class ArtifactIntegrityError(ValueError):
     """Raised when an artifact fails SHA-256 verification."""
 
 
+class ArtifactQuotaExceededError(ValueError):
+    """Raised when an artifact exceeds single-artifact or cumulative storage limits."""
+
+
 class ArtifactStore(ABC):
     @abstractmethod
     def put(

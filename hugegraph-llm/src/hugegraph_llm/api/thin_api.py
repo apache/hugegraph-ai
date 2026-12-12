@@ -320,6 +320,33 @@ def graph_index_info_api():
     return _wrap_flow_call(FlowName.GET_GRAPH_INDEX_INFO)
 
 
+_MAX_RETRIEVE_QUERY_LENGTH = 500
+_MAX_RETRIEVE_SEED_IDS = 100
+_MAX_RETRIEVE_SEED_ID_LENGTH = 256
+_JAVA_LONG_MIN = -(2**63)
+_JAVA_LONG_MAX = 2**63 - 1
+
+
+def _validate_retrieve_seed_ids(seed_ids: list[Any]) -> str | None:
+    if len(seed_ids) > _MAX_RETRIEVE_SEED_IDS:
+        return f"seed_ids exceeds maximum count of {_MAX_RETRIEVE_SEED_IDS}."
+    for idx, item in enumerate(seed_ids):
+        if isinstance(item, bool):
+            return f"seed_ids[{idx}] must be a string or integer vertex ID, not bool."
+        if isinstance(item, int):
+            if not (_JAVA_LONG_MIN <= item <= _JAVA_LONG_MAX):
+                return f"seed_ids[{idx}] integer is outside 64-bit signed range."
+            continue
+        if isinstance(item, str):
+            if not item.strip():
+                return f"seed_ids[{idx}] must not be empty."
+            if len(item) > _MAX_RETRIEVE_SEED_ID_LENGTH:
+                return f"seed_ids[{idx}] exceeds maximum length of {_MAX_RETRIEVE_SEED_ID_LENGTH} characters."
+            continue
+        return f"seed_ids[{idx}] must be a string or integer vertex ID, got {type(item).__name__}."
+    return None
+
+
 class RetrieveContextRequest(BaseModel):
     query: str = ""
     mode: str = "hybrid"
@@ -340,13 +367,28 @@ def retrieve_context_api(req: RetrieveContextRequest):
             f"Unsupported retrieval mode: {req.mode!r}; expected graph, vector, or hybrid.",
             request_id=request_id,
         )
+    query_text = req.query.strip() if isinstance(req.query, str) else ""
+    if len(query_text) > _MAX_RETRIEVE_QUERY_LENGTH:
+        return _envelope_err(
+            "VALIDATION_ERROR",
+            f"query exceeds maximum length of {_MAX_RETRIEVE_QUERY_LENGTH} characters.",
+            request_id=request_id,
+        )
+    if req.seed_ids is not None:
+        seed_err = _validate_retrieve_seed_ids(req.seed_ids)
+        if seed_err is not None:
+            return _envelope_err(
+                "VALIDATION_ERROR",
+                seed_err,
+                request_id=request_id,
+            )
     if req.mode == "graph" and not req.seed_ids:
         return _envelope_err(
             "VALIDATION_ERROR",
             "seed_ids is required for mode='graph'.",
             request_id=request_id,
         )
-    if req.mode in {"vector", "hybrid"} and not req.query.strip():
+    if req.mode in {"vector", "hybrid"} and not query_text:
         return _envelope_err(
             "VALIDATION_ERROR",
             "query must not be empty for vector or hybrid retrieval.",

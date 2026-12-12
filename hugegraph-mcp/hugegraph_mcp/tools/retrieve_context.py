@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from hugegraph_mcp.config import MCPConfig, get_effective_config
@@ -35,6 +36,103 @@ from hugegraph_mcp.tools.refresh_vid_embeddings import _unwrap_ai_payload
 VALID_MODES = frozenset({"graph", "vector", "hybrid"})
 _MAX_QUERY_LENGTH = 500
 _MAX_TOP_K = 50
+_MAX_SEED_IDS = 100
+_MAX_SEED_ID_LENGTH = 256
+_JAVA_LONG_MIN = -(2**63)
+_JAVA_LONG_MAX = 2**63 - 1
+
+
+def _validate_seed_ids(seed_ids: list[Any]) -> str | None:
+    if len(seed_ids) > _MAX_SEED_IDS:
+        return f"seed_ids exceeds maximum count of {_MAX_SEED_IDS}."
+    for idx, item in enumerate(seed_ids):
+        if isinstance(item, bool):
+            return f"seed_ids[{idx}] must be a string or integer vertex ID, not bool."
+        if isinstance(item, int):
+            if not (_JAVA_LONG_MIN <= item <= _JAVA_LONG_MAX):
+                return f"seed_ids[{idx}] integer is outside 64-bit signed range."
+            continue
+        if isinstance(item, str):
+            if not item.strip():
+                return f"seed_ids[{idx}] must not be empty."
+            if len(item) > _MAX_SEED_ID_LENGTH:
+                return f"seed_ids[{idx}] exceeds maximum length of {_MAX_SEED_ID_LENGTH} characters."
+            continue
+        return f"seed_ids[{idx}] must be a string or integer vertex ID, got {type(item).__name__}."
+    return None
+
+
+def _collect_warnings(
+    ai_result: dict[str, Any],
+    payload: dict[str, Any],
+    partial_errors: list[dict[str, Any]],
+) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+
+    def _add(values: Any) -> None:
+        if not isinstance(values, list):
+            return
+        for item in values:
+            text = str(item).strip()
+            if text and text not in seen:
+                seen.add(text)
+                merged.append(text)
+
+    _add(ai_result.get("warnings"))
+    raw_data = ai_result.get("data")
+    if isinstance(raw_data, dict):
+        _add(raw_data.get("warnings"))
+    _add(payload.get("warnings"))
+    if partial_errors and not merged:
+        for err in partial_errors:
+            if isinstance(err, dict):
+                text = f"{err.get('stage', 'unknown')}: {err.get('error_type', 'Error')} (count={err.get('count', 1)})"
+                if text not in seen:
+                    seen.add(text)
+                    merged.append(text)
+    return merged
+
+
+def _encode_snapshot_meta(
+    *,
+    index_generation: Any,
+    refreshed_at: Any,
+    coverage_status: Any,
+    partial_errors: list[Any],
+    warnings: list[str],
+) -> str:
+    return json.dumps(
+        {
+            "index_generation": index_generation,
+            "refreshed_at": refreshed_at,
+            "coverage_status": coverage_status,
+            "partial_errors": partial_errors,
+            "warnings": warnings,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def _decode_snapshot_meta(raw: str | None) -> tuple[Any, Any, Any, list[Any], list[str]]:
+    if raw is None:
+        return None, None, "snapshot", [], []
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return (
+                    parsed.get("index_generation"),
+                    parsed.get("refreshed_at"),
+                    parsed.get("coverage_status") or "snapshot",
+                    list(parsed.get("partial_errors") or []),
+                    list(parsed.get("warnings") or []),
+                )
+        except json.JSONDecodeError:
+            pass
+    index_generation: Any = int(raw) if raw.isdigit() else raw
+    return index_generation, None, "snapshot", [], []
 
 
 def retrieve_context(
@@ -67,12 +165,20 @@ def retrieve_context(
             ErrorType.VALIDATION_ERROR,
             f"query exceeds maximum length of {_MAX_QUERY_LENGTH} characters.",
         )
-    if seed_ids is not None and not isinstance(seed_ids, list):
-        return envelope_err(
-            ErrorType.VALIDATION_ERROR,
-            "seed_ids must be a list when provided.",
-            details={"seed_ids_type": type(seed_ids).__name__},
-        )
+    if seed_ids is not None:
+        if not isinstance(seed_ids, list):
+            return envelope_err(
+                ErrorType.VALIDATION_ERROR,
+                "seed_ids must be a list when provided.",
+                details={"seed_ids_type": type(seed_ids).__name__},
+            )
+        seed_err = _validate_seed_ids(seed_ids)
+        if seed_err is not None:
+            return envelope_err(
+                ErrorType.VALIDATION_ERROR,
+                seed_err,
+                details={"seed_ids_count": len(seed_ids)},
+            )
     if page_size is not None and (isinstance(page_size, bool) or not isinstance(page_size, int) or page_size < 1):
         return envelope_err(
             ErrorType.VALIDATION_ERROR,
@@ -117,10 +223,9 @@ def retrieve_context(
                 details={"reason_code": exc.reason_code},
             )
         evidence_items = list(record.buffered_items)
-        raw_gen = record.backend_next_page
-        index_generation = int(raw_gen) if raw_gen is not None and raw_gen.isdigit() else raw_gen
-        refreshed_at = None
-        coverage_status = "snapshot"
+        index_generation, refreshed_at, coverage_status, partial_errors, warnings = _decode_snapshot_meta(
+            record.backend_next_page
+        )
     else:
         ai_result = post(
             "/v1/retrieve-context",
@@ -162,6 +267,9 @@ def retrieve_context(
         index_generation = payload.get("index_generation")
         refreshed_at = payload.get("refreshed_at")
         coverage_status = payload.get("coverage_status")
+        raw_partial = payload.get("partial_errors")
+        partial_errors = list(raw_partial) if isinstance(raw_partial, list) else []
+        warnings = _collect_warnings(ai_result, payload, partial_errors)
 
     try:
         budget.ensure_available()
@@ -191,22 +299,29 @@ def retrieve_context(
             fields=None,
             continuation_scope="snapshot",
             buffered_items=overflow,
-            backend_next_page=str(index_generation) if index_generation is not None else None,
+            backend_next_page=_encode_snapshot_meta(
+                index_generation=index_generation,
+                refreshed_at=refreshed_at,
+                coverage_status=coverage_status,
+                partial_errors=partial_errors,
+                warnings=warnings,
+            ),
             exhausted_backend=True,
             route_version=resolved_target.route_version,
         )
 
-    return envelope_ok(
-        {
-            "mode": mode,
-            "evidence": packed,
-            "count": len(packed),
-            "next_cursor": next_cursor,
-            "has_more": next_cursor is not None,
-            "truncated": byte_truncated,
-            "index_generation": index_generation,
-            "refreshed_at": refreshed_at,
-            "coverage_status": coverage_status,
-            "continuation_scope": "snapshot",
-        }
-    )
+    response_data: dict[str, Any] = {
+        "mode": mode,
+        "evidence": packed,
+        "count": len(packed),
+        "next_cursor": next_cursor,
+        "has_more": next_cursor is not None,
+        "truncated": byte_truncated,
+        "index_generation": index_generation,
+        "refreshed_at": refreshed_at,
+        "coverage_status": coverage_status,
+        "continuation_scope": "snapshot",
+    }
+    if partial_errors:
+        response_data["partial_errors"] = partial_errors
+    return envelope_ok(response_data, warnings=warnings)

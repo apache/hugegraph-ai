@@ -83,20 +83,22 @@ class MultiLingualTextRank:
         pos_tags = self._get_valid_tokens(masked_text)
 
         # Word segmentation
+        cjk_pattern = re.compile(r"[\u4e00-\u9fff]")
         for word, flag in pos_tags:
             if word in placeholder_map:
                 words.append(placeholder_map[word])
                 continue
 
-            if len(word) >= 1 and flag in self.pos_filter['english'] and word.lower() not in en_stop_words:
+            if cjk_pattern.search(word):
+                for ch_word, ch_flag in pseg.cut(word):
+                    if not ch_word or ch_flag not in self.pos_filter["chinese"]:
+                        continue
+                    if ch_flag == "eng" and ch_word.lower() in en_stop_words:
+                        continue
+                    if ch_word not in ch_stop_words:
+                        words.append(ch_word)
+            elif word and flag in self.pos_filter["english"] and word.lower() not in en_stop_words:
                 words.append(word)
-                if re.compile('[\u4e00-\u9fff]').search(word):
-                    jieba_tokens = pseg.cut(word)
-                    for ch_word, ch_flag in jieba_tokens:
-                        if len(ch_word) >= 1 and ch_flag in self.pos_filter['chinese'] and ch_word not in ch_stop_words:
-                            words.append(ch_word)
-                elif len(word) >= 1 and flag in self.pos_filter['english'] and word.lower() not in en_stop_words:
-                    words.append(word)
         return words
 
     def _build_graph(self, words):

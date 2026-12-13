@@ -82,7 +82,8 @@ class HGraphSession:
         # share the counter instead of serializing each other.
         self._operation_condition = threading.Condition()
         self._active_operations = 0
-        self._switching = False
+        self._pending_switches = 0
+        self._operation_local = threading.local()
         self._closed = False
         self._retries = retries
         self._backoff_factor = backoff_factor
@@ -122,13 +123,25 @@ class HGraphSession:
 
     @contextmanager
     def operation(self):
+        depth = getattr(self._operation_local, "depth", 0)
+        if depth:
+            # A nested call (for example OLAP run -> task wait) already owns
+            # the hold and must not wait for a pending switch.
+            self._operation_local.depth = depth + 1
+            try:
+                yield
+            finally:
+                self._operation_local.depth = depth
+            return
         with self._operation_condition:
-            while self._switching:
+            while self._pending_switches:
                 self._operation_condition.wait()
             self._active_operations += 1
+        self._operation_local.depth = 1
         try:
             yield
         finally:
+            self._operation_local.depth = 0
             with self._operation_condition:
                 self._active_operations -= 1
                 self._operation_condition.notify_all()
@@ -138,7 +151,9 @@ class HGraphSession:
         """Wait for in-flight jobs, then hold the target for a retarget."""
 
         with self._operation_condition:
-            self._switching = True
+            # Count overlapping switches so the first one's completion does
+            # not let new operations start while another switch is pending.
+            self._pending_switches += 1
             while self._active_operations:
                 self._operation_condition.wait()
         try:
@@ -146,7 +161,7 @@ class HGraphSession:
                 yield
         finally:
             with self._operation_condition:
-                self._switching = False
+                self._pending_switches -= 1
                 self._operation_condition.notify_all()
 
     @property

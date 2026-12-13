@@ -194,6 +194,70 @@ def test_switch_waits_for_an_active_operation():
         huge.close()
 
 
+def test_nested_operation_ignores_a_pending_switch():
+    huge = client()
+    session = huge.graph().session
+    entered = threading.Event()
+    nested = threading.Event()
+    release = threading.Event()
+
+    def job():
+        with session.operation():
+            entered.set()
+            assert release.wait(5)
+            with session.operation():
+                nested.set()
+
+    def switch():
+        huge.use_graphspace("S2")
+
+    worker = threading.Thread(target=job)
+    switcher = threading.Thread(target=switch)
+    try:
+        worker.start()
+        assert entered.wait(5)
+        switcher.start()
+        assert not nested.wait(0.2)
+        release.set()
+        # The nested entry must not wait for the pending switch.
+        assert nested.wait(5)
+        switcher.join(5)
+        assert huge.cfg.graphspace == "S2"
+    finally:
+        release.set()
+        worker.join(5)
+        switcher.join(5)
+        huge.close()
+
+
+def test_overlapping_switches_do_not_deadlock():
+    huge = client()
+    session = huge.graph().session
+    release = threading.Event()
+    started = threading.Event()
+
+    def operation():
+        with session.operation():
+            started.set()
+            assert release.wait(5)
+
+    switches = [threading.Thread(target=huge.use_graphspace, args=(name,)) for name in ("S1", "S2")]
+    worker = threading.Thread(target=operation)
+    try:
+        worker.start()
+        assert started.wait(5)
+        for switcher in switches:
+            switcher.start()
+        release.set()
+        for switcher in switches:
+            switcher.join(5)
+        assert huge.cfg.graphspace in ("S1", "S2")
+    finally:
+        release.set()
+        worker.join(5)
+        huge.close()
+
+
 def test_switch_waits_for_an_in_flight_target():
     huge = client()
     session = huge.graph().session

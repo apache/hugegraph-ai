@@ -26,7 +26,7 @@ from hugegraph_mcp.cursor_store import (
 )
 from hugegraph_mcp.envelope import ErrorType, envelope_err, envelope_ok
 from hugegraph_mcp.hugegraph_ai_client import post
-from hugegraph_mcp.pagination import ItemTooLargeError, pack_paginated_items
+from hugegraph_mcp.pagination import ItemTooLargeError, pack_page
 from hugegraph_mcp.read_budget import ReadBudgetExceededError, read_budget_from_config
 from hugegraph_mcp.runtime import get_current_actor
 from hugegraph_mcp.stores.base import default_stdio_actor
@@ -99,6 +99,7 @@ def _encode_snapshot_meta(
     index_generation: Any,
     refreshed_at: Any,
     coverage_status: Any,
+    coverage_reason: Any,
     partial_errors: list[Any],
     warnings: list[str],
 ) -> str:
@@ -107,6 +108,7 @@ def _encode_snapshot_meta(
             "index_generation": index_generation,
             "refreshed_at": refreshed_at,
             "coverage_status": coverage_status,
+            "coverage_reason": coverage_reason,
             "partial_errors": partial_errors,
             "warnings": warnings,
         },
@@ -115,9 +117,9 @@ def _encode_snapshot_meta(
     )
 
 
-def _decode_snapshot_meta(raw: str | None) -> tuple[Any, Any, Any, list[Any], list[str]]:
+def _decode_snapshot_meta(raw: str | None) -> tuple[Any, Any, Any, Any, list[Any], list[str]]:
     if raw is None:
-        return None, None, "snapshot", [], []
+        return None, None, "snapshot", None, [], []
     if raw.startswith("{"):
         try:
             parsed = json.loads(raw)
@@ -126,13 +128,14 @@ def _decode_snapshot_meta(raw: str | None) -> tuple[Any, Any, Any, list[Any], li
                     parsed.get("index_generation"),
                     parsed.get("refreshed_at"),
                     parsed.get("coverage_status") or "snapshot",
+                    parsed.get("coverage_reason"),
                     list(parsed.get("partial_errors") or []),
                     list(parsed.get("warnings") or []),
                 )
         except json.JSONDecodeError:
             pass
     index_generation: Any = int(raw) if raw.isdigit() else raw
-    return index_generation, None, "snapshot", [], []
+    return index_generation, None, "snapshot", None, [], []
 
 
 def retrieve_context(
@@ -202,13 +205,13 @@ def retrieve_context(
     resolved_target = resolve_target_from_config(effective_cfg)
     query_hash = compute_query_hash({"query": query_text, "mode": mode, "top_k": top_k, "seed_ids": seed_ids or []})
     store = get_default_cursor_store()
-    max_items_cap = min(effective_cfg.max_result_items, top_k * 3) if mode == "hybrid" else top_k
+    max_items_cap = min(effective_cfg.max_result_items, top_k * 3 if mode == "hybrid" else top_k)
     eff_page_size = min(page_size or max_items_cap, max_items_cap)
     budget = read_budget_from_config(effective_cfg, max_items=eff_page_size)
 
     if cursor is not None:
         try:
-            record = store.consume(
+            record = store.acquire(
                 cursor,
                 actor_key=actor.principal_key,
                 target=resolved_target.as_tuple(),
@@ -223,8 +226,8 @@ def retrieve_context(
                 details={"reason_code": exc.reason_code},
             )
         evidence_items = list(record.buffered_items)
-        index_generation, refreshed_at, coverage_status, partial_errors, warnings = _decode_snapshot_meta(
-            record.backend_next_page
+        index_generation, refreshed_at, coverage_status, coverage_reason, partial_errors, warnings = (
+            _decode_snapshot_meta(record.backend_next_page)
         )
     else:
         ai_result = post(
@@ -267,6 +270,7 @@ def retrieve_context(
         index_generation = payload.get("index_generation")
         refreshed_at = payload.get("refreshed_at")
         coverage_status = payload.get("coverage_status")
+        coverage_reason = payload.get("coverage_reason")
         raw_partial = payload.get("partial_errors")
         partial_errors = list(raw_partial) if isinstance(raw_partial, list) else []
         warnings = _collect_warnings(ai_result, payload, partial_errors)
@@ -274,6 +278,8 @@ def retrieve_context(
     try:
         budget.ensure_available()
     except ReadBudgetExceededError as exc:
+        if cursor is not None:
+            store.release(cursor)
         return envelope_err(
             ErrorType.TIMEOUT,
             str(exc),
@@ -281,47 +287,55 @@ def retrieve_context(
             details={"reason_code": exc.reason_code},
         )
 
-    try:
-        packed, overflow, byte_truncated = pack_paginated_items(
-            evidence_items,
-            max_items=eff_page_size,
-            max_bytes=effective_cfg.max_result_bytes,
-        )
-    except ItemTooLargeError as exc:
-        return envelope_err(ErrorType.VALIDATION_ERROR, str(exc), details={"reason_code": "SINGLE_ITEM_TOO_LARGE"})
-
-    next_cursor: str | None = None
-    if overflow:
-        next_cursor = store.issue(
-            actor_key=actor.principal_key,
-            target=resolved_target.as_tuple(),
-            query_hash=query_hash,
-            fields=None,
-            continuation_scope="snapshot",
-            buffered_items=overflow,
-            backend_next_page=_encode_snapshot_meta(
-                index_generation=index_generation,
-                refreshed_at=refreshed_at,
-                coverage_status=coverage_status,
-                partial_errors=partial_errors,
-                warnings=warnings,
-            ),
-            exhausted_backend=True,
-            route_version=resolved_target.route_version,
-        )
-
     response_data: dict[str, Any] = {
         "mode": mode,
-        "evidence": packed,
-        "count": len(packed),
-        "next_cursor": next_cursor,
-        "has_more": next_cursor is not None,
-        "truncated": byte_truncated,
         "index_generation": index_generation,
         "refreshed_at": refreshed_at,
         "coverage_status": coverage_status,
         "continuation_scope": "snapshot",
     }
+    if coverage_reason is not None:
+        response_data["coverage_reason"] = coverage_reason
     if partial_errors:
         response_data["partial_errors"] = partial_errors
-    return envelope_ok(response_data, warnings=warnings)
+    response = envelope_ok(response_data, warnings=warnings)
+    try:
+        overflow = pack_page(
+            response,
+            evidence_items,
+            item_key="evidence",
+            max_items=eff_page_size,
+            max_bytes=effective_cfg.max_result_bytes,
+        )
+        if overflow:
+            response["data"]["next_cursor"] = store.complete(
+                cursor,
+                actor_key=actor.principal_key,
+                target=resolved_target.as_tuple(),
+                query_hash=query_hash,
+                fields=None,
+                continuation_scope="snapshot",
+                buffered_items=overflow,
+                backend_next_page=_encode_snapshot_meta(
+                    index_generation=index_generation,
+                    refreshed_at=refreshed_at,
+                    coverage_status=coverage_status,
+                    coverage_reason=coverage_reason,
+                    partial_errors=partial_errors,
+                    warnings=warnings,
+                ),
+                exhausted_backend=True,
+                route_version=resolved_target.route_version,
+            )
+        elif cursor is not None:
+            store.commit(cursor)
+        return response
+    except (ItemTooLargeError, CursorError) as exc:
+        return envelope_err(
+            ErrorType.VALIDATION_ERROR,
+            str(exc),
+            details={"reason_code": getattr(exc, "reason_code", "SINGLE_ITEM_TOO_LARGE")},
+        )
+    finally:
+        if cursor is not None:
+            store.release(cursor)

@@ -439,3 +439,21 @@ def test_sync_plan_store_from_config_returns_postgres_bridge_and_fails_closed_wi
     )
     with pytest.raises(PlanStoreUnavailableError):
         plan_store_from_config(unsafe_cfg)
+
+
+def test_lean_ingest_prompt_follows_extraction_tool():
+    import asyncio
+
+    from hugegraph_mcp.config import MCPConfig
+    from hugegraph_mcp.server import create_server
+
+    async def check(allow_ai):
+        app = create_server(MCPConfig(core_profile="lean", allow_ai=allow_ai), toolset="core")
+        tools = {tool.name for tool in await app.list_tools()}
+        prompts = {prompt.name for prompt in await app.list_prompts()}
+        assert ("extract_graph_data_tool" in tools) == allow_ai
+        assert ("ingest_text_to_graph" in prompts) == allow_ai
+        assert "explore_graph" in prompts
+
+    asyncio.run(check(False))
+    asyncio.run(check(True))

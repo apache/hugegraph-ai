@@ -125,6 +125,7 @@ async def read_schema_resource(
         if cached is not None:
             return json.dumps(cached, ensure_ascii=False, indent=2)
 
+    generation = rt.resource_cache.generation(deployment, graphspace, graph) if rt is not None else None
     envelope = await _read_with_config(cfg, inspect_schema, include_raw_schema=True)
     if not envelope.get("ok"):
         raise RuntimeError(envelope.get("error", {}).get("message", "Failed to inspect schema"))
@@ -153,7 +154,7 @@ async def read_schema_resource(
         "schema": data,
     }
     if rt is not None:
-        rt.resource_cache.set(cache_key, payload, now=now, fingerprint=fingerprint)
+        rt.resource_cache.set(cache_key, payload, now=now, fingerprint=fingerprint, generation=generation)
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
@@ -177,6 +178,7 @@ async def read_summary_resource(
         if cached is not None:
             return json.dumps(cached, ensure_ascii=False, indent=2)
 
+    generation = rt.resource_cache.generation(deployment, graphspace, graph) if rt is not None else None
     envelope = await _read_with_config(cfg, inspect_graph, include_raw_schema=False)
     data = dict(envelope.get("data") or {})
     server_status = data.get("hugegraph_server_status")
@@ -207,7 +209,7 @@ async def read_summary_resource(
             "summary": data,
         }
         if rt is not None:
-            rt.resource_cache.set(cache_key, payload, now=now)
+            rt.resource_cache.set(cache_key, payload, now=now, generation=generation)
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 

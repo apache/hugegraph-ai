@@ -18,6 +18,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from hugegraph_mcp.cursor_store import CURSOR_ID_LENGTH
+
 
 class ItemTooLargeError(ValueError):
     """Raised when a single item cannot fit within the response byte budget."""
@@ -27,38 +29,52 @@ def serialized_utf8_bytes(payload: Any) -> int:
     return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
-def pack_paginated_items(
+def pack_page(
+    response: dict[str, Any],
     items: list[Any],
     *,
+    item_key: str,
     max_items: int,
     max_bytes: int,
-    overhead_bytes: int = 512,
-) -> tuple[list[Any], list[Any], bool]:
-    """Pack up to ``max_items`` within ``max_bytes`` UTF-8 JSON budget.
+    backend_more: bool = False,
+) -> list[Any]:
+    """Fill the response before committing a cursor and return the remaining items."""
+    data = response["data"]
+    # The public tool wrapper adds a float duration after the cursor has been committed.
+    meta = {**response["meta"], "duration_ms": 1.7976931348623157e308}
+    measured = {**response, "meta": meta}
+    limit = min(len(items), max_items)
+    exhausted = data.get("capture_exhausted")
 
-    Returns ``(packed_items, overflow_items, byte_truncated)``.
-    """
+    def set_metadata(count: int) -> None:
+        more = backend_more or count < len(items)
+        truncated = count < limit
+        data.update(
+            count=count, has_more=more, next_cursor="x" * CURSOR_ID_LENGTH if more else None, truncated=truncated
+        )
+        if "truncation_reason" in data:
+            data["truncation_reason"] = "max_bytes_exceeded" if truncated else None
+        if exhausted is not None:
+            data["capture_exhausted"] = exhausted and not more
 
-    if not items:
-        return [], [], False
+    # First try the requested page, including the cheaper no-cursor final page.
+    data[item_key] = items[:limit]
+    set_metadata(limit)
+    if serialized_utf8_bytes(measured) <= max_bytes:
+        return items[limit:]
 
-    budget = max(1, max_bytes - overhead_bytes)
-    packed: list[Any] = []
-    running_bytes = 2  # JSON array brackets "[]"
-    byte_truncated = False
-
-    for index, item in enumerate(items):
-        if len(packed) >= max_items:
-            return packed, items[index:], byte_truncated
-        item_bytes = serialized_utf8_bytes(item) + (1 if packed else 0)
-        if running_bytes + item_bytes > budget:
-            if not packed:
-                raise ItemTooLargeError(
-                    f"Single result item ({item_bytes} bytes) exceeds response budget ({budget} bytes)."
-                )
-            byte_truncated = True
-            return packed, items[index:], byte_truncated
+    # Any smaller page will have a continuation and a truncation marker.
+    data[item_key] = []
+    set_metadata(max(0, limit - 1))
+    remaining = max_bytes - serialized_utf8_bytes(measured)
+    packed = data[item_key]
+    for item in items[: max(0, limit - 1)]:
+        cost = serialized_utf8_bytes(item) + int(bool(packed))
+        if cost > remaining:
+            break
         packed.append(item)
-        running_bytes += item_bytes
-
-    return packed, [], False
+        remaining -= cost
+    if not packed:
+        raise ItemTooLargeError(f"Result and page metadata exceed response budget ({max_bytes} bytes).")
+    set_metadata(len(packed))
+    return items[len(packed) :]

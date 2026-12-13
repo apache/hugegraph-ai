@@ -28,7 +28,7 @@ from hugegraph_mcp.cursor_store import (
 from hugegraph_mcp.envelope import ErrorType, envelope_err, envelope_ok
 from hugegraph_mcp.error_mapping import classify_hugegraph_exception
 from hugegraph_mcp.hugegraph_client import build_hugegraph_client
-from hugegraph_mcp.pagination import ItemTooLargeError, pack_paginated_items
+from hugegraph_mcp.pagination import ItemTooLargeError, pack_page
 from hugegraph_mcp.read_budget import read_budget_from_config
 from hugegraph_mcp.runtime import get_current_actor
 from hugegraph_mcp.target_context import resolve_target_from_config
@@ -509,52 +509,11 @@ def _traverse_with_snapshot_cursor(
         all_items = list(normalized.get(item_key) or [])
         exhausted_backend = len(all_items) < effective_limit and len(all_items) < capacity
 
-    try:
-        packed, overflow, byte_truncated = pack_paginated_items(
-            all_items,
-            max_items=page_size,
-            max_bytes=min(MAX_TRAVERSE_BYTES, cfg.max_result_bytes),
-        )
-    except ItemTooLargeError as exc:
-        if leased_cursor is not None:
-            store.release(leased_cursor)
-        return envelope_err(
-            ErrorType.VALIDATION_ERROR,
-            str(exc),
-            details={"reason_code": "SINGLE_ITEM_TOO_LARGE", "operation": operation},
-        )
-    except Exception:
-        if leased_cursor is not None:
-            store.release(leased_cursor)
-        raise
-
-    next_cursor: str | None = None
-    if overflow:
-        next_cursor = store.complete(
-            leased_cursor,
-            actor_key=actor_key,
-            target=resolved_target.as_tuple(),
-            query_hash=query_hash,
-            fields=None,
-            continuation_scope="snapshot",
-            buffered_items=overflow,
-            backend_next_page=None,
-            exhausted_backend=exhausted_backend,
-            route_version=resolved_target.route_version,
-        )
-    elif leased_cursor is not None:
-        store.commit(leased_cursor)
-
-    return envelope_ok(
+    response = envelope_ok(
         {
-            item_key: packed,
-            "count": len(packed),
-            "next_cursor": next_cursor,
-            "has_more": next_cursor is not None,
-            "truncated": byte_truncated,
-            "truncation_reason": "max_bytes_exceeded" if byte_truncated else None,
+            "truncation_reason": None,
             "continuation_scope": "snapshot",
-            "capture_exhausted": exhausted_backend and next_cursor is None,
+            "capture_exhausted": exhausted_backend,
             "operation": operation,
             "source_id": source_id,
             "target_id": target_id,
@@ -574,3 +533,31 @@ def _traverse_with_snapshot_cursor(
             },
         }
     )
+    try:
+        overflow = pack_page(response, all_items, item_key=item_key, max_items=page_size, max_bytes=byte_budget)
+        if overflow:
+            response["data"]["next_cursor"] = store.complete(
+                leased_cursor,
+                actor_key=actor_key,
+                target=resolved_target.as_tuple(),
+                query_hash=query_hash,
+                fields=None,
+                continuation_scope="snapshot",
+                buffered_items=overflow,
+                backend_next_page=None,
+                exhausted_backend=exhausted_backend,
+                route_version=resolved_target.route_version,
+            )
+        elif leased_cursor is not None:
+            store.commit(leased_cursor)
+
+        return response
+    except (ItemTooLargeError, CursorError) as exc:
+        return envelope_err(
+            ErrorType.VALIDATION_ERROR,
+            str(exc),
+            details={"reason_code": getattr(exc, "reason_code", "SINGLE_ITEM_TOO_LARGE"), "operation": operation},
+        )
+    finally:
+        if leased_cursor is not None:
+            store.release(leased_cursor)

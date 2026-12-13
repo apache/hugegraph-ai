@@ -25,6 +25,9 @@ from dataclasses import dataclass
 from typing import Any
 
 CURSOR_VERSION = 1
+_CURSOR_PREFIX = f"cur-v{CURSOR_VERSION}-"
+_CURSOR_TOKEN_BYTES = 16
+CURSOR_ID_LENGTH = len(_CURSOR_PREFIX) + (_CURSOR_TOKEN_BYTES * 8 + 5) // 6
 DEFAULT_CURSOR_TTL_SECONDS = 300.0
 DEFAULT_CURSOR_CAPACITY = 512
 DEFAULT_CURSOR_PER_ACTOR_CAPACITY = 64
@@ -126,11 +129,18 @@ class InMemoryCursorStore:
         backend_next_page: str | None = None,
         exhausted_backend: bool = False,
         route_version: int = 1,
+        previous_cursor: str | None = None,
     ) -> str:
         now = time.monotonic()
-        cursor_id = f"cur-v{CURSOR_VERSION}-{secrets.token_urlsafe(16)}"
+        cursor_id = _CURSOR_PREFIX + secrets.token_urlsafe(_CURSOR_TOKEN_BYTES)
         item_tuple = tuple(buffered_items)
         item_bytes = _estimate_items_bytes(item_tuple)
+        if item_bytes > self.max_total_bytes:
+            if previous_cursor is not None:
+                self._in_flight.discard(previous_cursor)
+            raise CursorError("Buffered page exceeds cursor storage capacity.", reason_code="CURSOR_TOO_LARGE")
+        if previous_cursor is not None:
+            self._remove_record_locked(previous_cursor)
         record = CursorRecord(
             cursor_id=cursor_id,
             actor_key=actor_key,
@@ -297,9 +307,8 @@ class InMemoryCursorStore:
     ) -> str:
         """Atomically consume the previous cursor (if any) and issue the next cursor."""
         with self._lock:
-            if cursor_id is not None:
-                self._remove_record_locked(cursor_id)
             return self._issue_locked(
+                previous_cursor=cursor_id,
                 actor_key=actor_key,
                 target=target,
                 query_hash=query_hash,

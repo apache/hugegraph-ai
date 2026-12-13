@@ -24,7 +24,7 @@ from qdrant_client import QdrantClient  # pylint: disable=import-error
 from qdrant_client.http import models  # pylint: disable=import-error
 
 from hugegraph_llm.config import index_settings
-from hugegraph_llm.indices.vector_index.base import VectorStoreBase
+from hugegraph_llm.indices.vector_index.base import VectorDimensionMismatch, VectorStoreBase
 from hugegraph_llm.utils.log import log
 
 COLLECTION_NAME_PREFIX = "hugegraph_llm_"
@@ -73,7 +73,7 @@ class QdrantVectorIndex(VectorStoreBase):
             existing_dim = collection_info.config.params.vectors.size  # type: ignore
             if existing_dim != self.embed_dim:
                 if read_only:
-                    raise ValueError(
+                    raise VectorDimensionMismatch(
                         f"Qdrant collection '{self.name}' dimension mismatch: {existing_dim} != {self.embed_dim}"
                     )
                 log.debug(

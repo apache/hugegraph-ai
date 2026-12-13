@@ -47,4 +47,8 @@ class UpdateVidEmbeddingsFlow(BaseFlow):
         res = pipeline.getGParamWithNoEmpty("wkflow_state").to_json()
         removed_num = res.get("removed_vid_vector_num", 0)
         added_num = res.get("added_vid_vector_num", 0)
-        return f"Removed {removed_num} vectors, added {added_num} vectors."
+        summary = f"Removed {removed_num} vectors, added {added_num} vectors."
+        if res.get("vid_scan_complete") is False:
+            reason = res.get("vid_scan_incomplete_reason") or "incomplete_scan"
+            summary += f" Partial VID scan ({reason}). Retry the refresh for full coverage."
+        return summary

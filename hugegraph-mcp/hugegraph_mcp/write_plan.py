@@ -81,7 +81,9 @@ ALLOWED_PLAN_TRANSITIONS: Mapping[PlanStatus, frozenset[PlanStatus]] = MappingPr
             }
         ),
         PlanStatus.RETRYABLE_NOT_APPLIED: frozenset({PlanStatus.EXECUTING}),
-        PlanStatus.PARTIAL: frozenset({PlanStatus.PARTIAL, PlanStatus.APPLIED, PlanStatus.UNKNOWN}),
+        PlanStatus.PARTIAL: frozenset(
+            {PlanStatus.PARTIAL, PlanStatus.APPLIED, PlanStatus.ALREADY_APPLIED, PlanStatus.UNKNOWN}
+        ),
         PlanStatus.APPLIED: frozenset(),
         PlanStatus.ALREADY_APPLIED: frozenset(),
         PlanStatus.REJECTED: frozenset(),

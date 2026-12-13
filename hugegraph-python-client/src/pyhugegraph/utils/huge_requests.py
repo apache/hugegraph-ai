@@ -382,6 +382,25 @@ class _RetryAdapter(HTTPAdapter):
         return HTTPAdapter.send(adapter, request, *args, **kwargs)
 
 
+def _status_retry_body_position(kwargs: dict[str, Any]) -> tuple[bool, int | None]:
+    """A status retry prepares a new request, so its input must be replayable."""
+    if kwargs.get("files"):
+        # Multipart preparation can consume several streams at once.
+        return False, None
+    data = kwargs.get("data")
+    if data is None or isinstance(data, (bytes, bytearray, str)):
+        return True, None
+    if callable(getattr(data, "seek", None)) and callable(getattr(data, "tell", None)):
+        try:
+            position = data.tell()
+        except (OSError, ValueError):
+            return False, None
+        if isinstance(position, int) and position >= 0:
+            return True, position
+    # One-shot iterables can also be nested inside form fields.
+    return False, None
+
+
 class HGraphSession:
     def __init__(
         self,
@@ -613,6 +632,9 @@ class HGraphSession:
         guarded_token = _REQUEST_GUARDED.set(guarded)
         try:
             method_retryable = self._is_method_retryable(url, method) if (guarded and effective_retries) else False
+            body_position = None
+            if method_retryable:
+                method_retryable, body_position = _status_retry_body_position(kwargs)
             max_status_attempts = (max(0, int(self._retries)) + 1) if method_retryable else 1
             retry_statuses = set(self._status_forcelist or ())
             response: requests.Response
@@ -668,6 +690,12 @@ class HGraphSession:
                     and status_attempt + 1 < max_status_attempts
                     and response.status_code in retry_statuses
                 ):
+                    if body_position is not None:
+                        try:
+                            kwargs["data"].seek(body_position)
+                        except (OSError, ValueError):
+                            # Preserve the original response instead of replaying a consumed stream.
+                            break
                     _close_response_without_draining(response)
                     backoff = float(self._backoff_factor) * (2**status_attempt) if self._backoff_factor else 0.0
                     if effective_deadline is not None:

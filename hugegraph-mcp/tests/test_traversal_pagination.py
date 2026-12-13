@@ -59,3 +59,32 @@ def test_traverse_snapshot_pagination_does_not_reinvoke_backend(monkeypatch):
     assert page3["data"]["has_more"] is False
     assert page3["data"]["capture_exhausted"] is True
     assert len(calls) == 1
+
+
+def test_traversal_budget_accounts_for_cursor_metadata_and_public_wrapper(monkeypatch):
+    from types import SimpleNamespace
+
+    from hugegraph_mcp.config import MCPConfig
+    from hugegraph_mcp.pagination import serialized_utf8_bytes
+    from hugegraph_mcp.server import _align_public_tool_envelope
+
+    cfg = MCPConfig(core_profile="lean", max_result_bytes=1024)
+    ids = ["v" * 390, "b"]
+    traverser = SimpleNamespace(k_neighbor=lambda *args, **kwargs: {"vertices": ids})
+    monkeypatch.setattr(traverse_graph, "_build_client", lambda cfg: SimpleNamespace(traverser=lambda: traverser))
+    monkeypatch.setattr(traverse_graph, "get_effective_config", lambda: cfg)
+    args = {"operation": "neighbors", "source_id": "1:marko", "max_depth": 1, "limit": 2, "page_size": 1}
+    result = traverse_graph.traverse_graph(**args)
+    assert not result["ok"]
+    assert result["error"]["details"]["reason_code"] == "SINGLE_ITEM_TOO_LARGE"
+
+    ids[:] = ["界" * 90, "z" * 200]
+    args["page_size"] = 2
+    page = traverse_graph.traverse_graph(**args)
+    assert page["ok"] and page["data"]["truncated"]
+    assert page["data"]["vertices"] == ids[:1]
+    public = _align_public_tool_envelope(page, tool_name="traverse_graph_tool", duration_ms=0.123456789)
+    assert serialized_utf8_bytes(public) <= 1024
+    tail = traverse_graph.traverse_graph(**args, cursor=page["data"]["next_cursor"])
+    assert tail["data"]["vertices"] == ids[1:]
+    assert not tail["data"]["has_more"]

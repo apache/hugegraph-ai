@@ -389,6 +389,7 @@ class PostgresPlanStore:
             """
             SELECT plan_id, tool_name, owner_tenant, owner_subject, graphspace, graph,
                    status, version, EXTRACT(EPOCH FROM expires_at) AS expires_at,
+                   EXTRACT(EPOCH FROM lease_expires_at) AS lease_expires_at,
                    summary_json
             FROM write_plans
             WHERE plan_id = %s AND owner_issuer = %s AND owner_tenant = %s AND owner_subject = %s
@@ -419,6 +420,7 @@ class PostgresPlanStore:
             plan_id=row["plan_id"],
             tool_name=row["tool_name"],
             status=PlanStatus(row["status"]),
+            lease_expires_at=float(row["lease_expires_at"]) if row.get("lease_expires_at") is not None else None,
             owner_tenant=row["owner_tenant"],
             owner_subject=row["owner_subject"],
             graphspace=row["graphspace"],

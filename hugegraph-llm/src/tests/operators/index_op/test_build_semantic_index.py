@@ -353,6 +353,8 @@ class TestBuildSemanticIndex(unittest.TestCase):
         self.assertEqual(meta["index_generation"], 1)
         self.assertEqual(meta["added_vid_vector_num"], 2)
         self.assertEqual(meta["total_vids"], 2)
+        self.assertEqual(meta["coverage_status"], "partial")
+        self.assertEqual(meta["coverage_reason"], "index_update_failed")
         self.assertEqual(meta["graph_url"], "http://127.0.0.1:8080")
         self.assertEqual(meta["backend"], "FaissVectorIndex")
         self.assertEqual(meta["embed_dim"], 1)
@@ -688,6 +690,7 @@ class TestBuildSemanticIndex(unittest.TestCase):
         )
         from hugegraph_llm.utils import graph_index_utils
 
+        self.mock_embedding.get_embedding_dim.return_value = 2
         self.mock_settings.graph_name = "remote_graph"
         self.mock_settings.graph_url = "http://server-a:8080"
         legacy = legacy_vid_index_name_parts("remote_graph")
@@ -1009,6 +1012,51 @@ class TestBuildSemanticIndex(unittest.TestCase):
         with self.assertRaises(ValueError):
             vid_index_name_parts("../g", "DEFAULT")
 
+    def test_partial_index_coverage_until_complete_retry(self):
+        from hugegraph_llm.flows.update_vid_embeddings import UpdateVidEmbeddingsFlow
+        from hugegraph_llm.operators.index_op.build_semantic_index import read_vid_index_meta
+
+        builder = BuildSemanticIndex(self.mock_embedding, self.mock_vector_store_class)
+        result = builder.run(
+            {"vertices": ["new"], "vid_scan_complete": False, "vid_scan_incomplete_reason": "duplicate_page_token"}
+        )
+        meta = read_vid_index_meta("test_graph")
+        self.assertEqual(meta["coverage_status"], "partial")
+        self.assertEqual(meta["coverage_reason"], "duplicate_page_token")
+        pipeline = MagicMock()
+        pipeline.getGParamWithNoEmpty.return_value.to_json.return_value = result
+        self.assertIn("duplicate_page_token", UpdateVidEmbeddingsFlow().post_deal(pipeline))
+        builder.run({"vertices": ["vertex1", "vertex2"], "vid_scan_complete": True})
+        meta = read_vid_index_meta("test_graph")
+        self.assertEqual(meta["coverage_status"], "ready")
+        self.assertIsNone(meta["coverage_reason"])
+
+    def test_remote_dimension_change_defers_rebuild(self):
+        from hugegraph_llm.indices.vector_index.base import VectorDimensionMismatch
+
+        class Remote(VectorStoreBase):
+            exist = MagicMock(return_value=True)
+            clean = MagicMock()
+            from_name = MagicMock(side_effect=[VectorDimensionMismatch("dimension changed"), self.mock_vector_store])
+
+        self.mock_embedding.get_embedding_dim.return_value = 3
+        builder = BuildSemanticIndex(self.mock_embedding, Remote)
+        self.assertTrue(Remote.from_name.call_args.kwargs["read_only"])
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
+            builder.run({"vertices": ["partial"], "vid_scan_complete": False})
+        self.mock_embedding.get_texts_embeddings.side_effect = RuntimeError("provider down")
+        with self.assertRaisesRegex(RuntimeError, "provider down"):
+            builder.run({"vertices": ["a", "b"], "vid_scan_complete": True})
+        for invalid in ([[0.1, 0.2, 0.3]], [[0.1], [0.2]]):
+            self.mock_embedding.get_texts_embeddings.side_effect = [invalid]
+            with self.assertRaisesRegex(ValueError, "invalid embedding batch"):
+                builder.run({"vertices": ["a", "b"], "vid_scan_complete": True})
+        Remote.clean.assert_not_called()
+        self.mock_embedding.get_texts_embeddings.side_effect = None
+        builder.run({"vertices": ["a", "b"], "vid_scan_complete": True})
+        Remote.clean.assert_called_once()
+        self.mock_vector_store.add.assert_called_once()
+
     def test_remote_corrupt_metadata_rebuild_is_non_destructive_until_scan_and_embeddings_succeed(self):
         """T18: Corrupt/mismatched remote metadata must not erase a working collection on failed/partial refresh."""
         from hugegraph_llm.indices.vector_index.base import VectorStoreBase
@@ -1017,6 +1065,7 @@ class TestBuildSemanticIndex(unittest.TestCase):
             vid_index_name_parts,
         )
 
+        self.mock_embedding.get_embedding_dim.return_value = 2
         self.mock_settings.graph_name = "safe_remote_graph"
         self.mock_settings.graph_space = "DEFAULT"
         self.mock_settings.graph_url = "http://server-a:8080"
@@ -1115,6 +1164,7 @@ class TestBuildSemanticIndex(unittest.TestCase):
             vid_index_name_parts,
         )
 
+        self.mock_embedding.get_embedding_dim.return_value = 2
         self.mock_settings.graph_name = "partial_remote_graph"
         self.mock_settings.graph_space = "DEFAULT"
         self.mock_settings.graph_url = "http://server-a:8080"

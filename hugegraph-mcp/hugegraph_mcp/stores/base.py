@@ -92,12 +92,24 @@ class PlanView:
     operations: tuple[dict[str, Any], ...]
     receipts: tuple[dict[str, Any], ...]
     summary: dict[str, Any]
+    lease_expires_at: float | None = None
 
     def to_public_dict(self) -> dict[str, Any]:
+        # Keep the persisted state for claim/renew. A stale executor can no longer
+        # report an authoritative outcome to resource readers.
+        status = self.status
+        if status is PlanStatus.LEGACY_UNKNOWN or (
+            status is PlanStatus.EXECUTING and (self.lease_expires_at is None or self.lease_expires_at <= time.time())
+        ):
+            status = PlanStatus.UNKNOWN
+        summary = dict(self.summary)
+        if "status" in summary:
+            summary["status"] = status.value
         return {
             "plan_id": self.plan_id,
             "tool_name": self.tool_name,
-            "status": self.status.value,
+            "status": status.value,
+            **({"reconciliation_required": True} if status is PlanStatus.UNKNOWN else {}),
             "target": {
                 "graphspace": self.graphspace or "DEFAULT",
                 "graph": self.graph,
@@ -106,7 +118,7 @@ class PlanView:
             "version": self.version,
             "operations": list(self.operations),
             "receipts": list(self.receipts),
-            "summary": dict(self.summary),
+            "summary": summary,
         }
 
 
@@ -228,10 +240,13 @@ class SyncToAsyncPlanStoreAdapter:
             }
             for op in plan.operations
         )
+        # Pair the lease and status from one snapshot, even if a claim raced get_plan().
+        status = PlanStatus(record["status"])
         return PlanView(
             plan_id=plan.plan_id,
             tool_name=plan.tool_name,
-            status=plan.status,
+            status=status,
+            lease_expires_at=record.get("lease_expires_at"),
             owner_tenant=actor.tenant,
             owner_subject=actor.subject,
             graphspace=plan.graph_target.graphspace,
@@ -240,7 +255,7 @@ class SyncToAsyncPlanStoreAdapter:
             version=version,
             operations=operations,
             receipts=receipts,
-            summary={"operation_count": len(operations), "status": plan.status.value},
+            summary={"operation_count": len(operations), "status": status.value},
         )
 
     async def claim(

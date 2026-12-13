@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import contextvars
 import logging
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -60,6 +61,13 @@ class ResourceCache:
     _entries: dict[tuple[str, str, str, str, str], tuple[float, str | None, dict[str, Any]]] = field(
         default_factory=dict
     )
+    _generations: dict[tuple[str, str, str], object] = field(default_factory=dict, init=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+
+    def generation(self, deployment: str, graphspace: str, graph: str) -> object:
+        """Capture a token before an asynchronous cache fill, even on a cold miss."""
+        with self._lock:
+            return self._generations.setdefault((deployment, graphspace, graph), object())
 
     def get(
         self,
@@ -69,17 +77,15 @@ class ResourceCache:
         ttl_s: float,
         expected_fingerprint: str | None = None,
     ) -> dict[str, Any] | None:
-        item = self._entries.get(key)
-        if item is None:
-            return None
-        stored_at, fingerprint, payload = item
-        if now - stored_at > ttl_s:
-            self._entries.pop(key, None)
-            return None
-        if expected_fingerprint is not None and fingerprint != expected_fingerprint:
-            self._entries.pop(key, None)
-            return None
-        return payload
+        with self._lock:
+            item = self._entries.get(key)
+            if item is None:
+                return None
+            stored_at, fingerprint, payload = item
+            if now - stored_at > ttl_s or (expected_fingerprint is not None and fingerprint != expected_fingerprint):
+                self._entries.pop(key, None)
+                return None
+            return payload
 
     def set(
         self,
@@ -88,17 +94,26 @@ class ResourceCache:
         *,
         now: float,
         fingerprint: str | None = None,
+        generation: object | None = None,
     ) -> None:
-        self._entries[key] = (now, fingerprint, payload)
+        with self._lock:
+            if generation is not None and self._generations.get(key[:3]) is not generation:
+                return
+            self._entries[key] = (now, fingerprint, payload)
 
     def invalidate_graph(self, deployment: str, graphspace: str, graph: str) -> int:
-        to_delete = [key for key in self._entries if key[0] == deployment and key[1] == graphspace and key[2] == graph]
-        for key in to_delete:
-            self._entries.pop(key, None)
-        return len(to_delete)
+        target = (deployment, graphspace, graph)
+        with self._lock:
+            self._generations.pop(target, None)
+            to_delete = [key for key in self._entries if key[:3] == target]
+            for key in to_delete:
+                self._entries.pop(key, None)
+            return len(to_delete)
 
     def clear(self) -> None:
-        self._entries.clear()
+        with self._lock:
+            self._generations.clear()
+            self._entries.clear()
 
 
 @dataclass

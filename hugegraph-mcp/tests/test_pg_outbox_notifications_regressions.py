@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import json
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -34,15 +35,16 @@ from hugegraph_mcp import server
 from hugegraph_mcp.config import MCPConfig
 from hugegraph_mcp.events import InMemoryEventBus, OutboxEventRelay, OutboxPublisher, ResourceEvent
 from hugegraph_mcp.notifications import SubscriptionManager, _send_resource_updated
+from hugegraph_mcp.plan_store import SQLitePlanStore
 from hugegraph_mcp.resource_uri import build_graph_resource_uri
-from hugegraph_mcp.resources import register_resources
+from hugegraph_mcp.resources import read_plan_resource, register_resources
 from hugegraph_mcp.runtime import (
     ResourceCache,
     create_runtime_lifespan,
     reset_current_runtime,
     set_current_runtime,
 )
-from hugegraph_mcp.stores.base import Actor
+from hugegraph_mcp.stores.base import Actor, default_stdio_actor
 from hugegraph_mcp.stores.postgres import PostgresPlanStore
 from hugegraph_mcp.write_plan import (
     ApplyReceipt,
@@ -658,6 +660,68 @@ def test_reconcile_write_tool_does_not_poison_pg_outbox_version_scale(
                 await asyncio.sleep(0.01)
             assert delivered == [schema_uri]
             assert rt.subscription_manager._sessions["sess-rec"].seen_versions[schema_uri] == 1
+
+    asyncio.run(scenario())
+
+
+def test_already_applied_receipts_finish_partial_plan() -> None:
+    state = _InMemoryPgState()
+    store = PostgresPlanStore("postgresql://mock", pool=_InMemoryPgPool(state))
+    actor = default_stdio_actor()
+    plan = _make_plan()
+    first = plan.operations[0]
+    plan = replace(plan, operations=(first, replace(first, operation_id="op_2", target={"name": "size"})))
+    _seed_plan(state, plan, actor, lease_active=True, op_status="ISSUED")
+
+    async def scenario() -> None:
+        for op, expected in zip(state.ops, ("PARTIAL", "ALREADY_APPLIED"), strict=True):
+            op["status"] = "EXECUTING"
+            await store.record_operation_receipt(
+                ApplyReceipt(
+                    plan_id=plan.plan_id,
+                    operation_id=op["operation_id"],
+                    status=ApplyStatus.ALREADY_APPLIED,
+                    attempt=1,
+                    attempt_token="att-1",
+                ),
+                actor,
+                owner_token="own-1",
+            )
+            assert state.plans[plan.plan_id]["status"] == expected
+        assert [row["kind"] for row in state.outbox] == ["invalidated", "invalidated", "updated", "updated"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", ["postgres", "sqlite"])
+def test_plan_resource_projects_expired_lease_without_changing_ledger(backend: str, tmp_path: Path) -> None:
+    cfg = MCPConfig(state_dir=tmp_path)
+    rt = runtime_mod.build_runtime(cfg)
+    plan = _make_plan()
+    actor = default_stdio_actor()
+    if backend == "postgres":
+        state = _InMemoryPgState()
+        _seed_plan(state, plan, actor)
+        state.plans[plan.plan_id]["lease_expires_at"] = time.time() + 60
+        rt.plan_store = PostgresPlanStore("postgresql://mock", pool=_InMemoryPgPool(state))
+    else:
+        store = SQLitePlanStore.from_config(cfg)
+        store.save_plan(plan, owner_principal=actor.principal_key)
+        store.claim_plan(plan.plan_id, owner_token="own-1", lease_seconds=60)
+
+    async def scenario() -> None:
+        active = json.loads(await read_plan_resource(plan.plan_id, runtime=rt, actor=actor))
+        assert active["status"] == "EXECUTING"
+        view = await rt.plan_store.read(plan.plan_id, actor)
+        assert view.lease_expires_at is not None
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(time, "time", lambda: view.lease_expires_at + 1)
+            expired = json.loads(await read_plan_resource(plan.plan_id, runtime=rt, actor=actor))
+        assert expired["status"] == "UNKNOWN"
+        assert expired["reconciliation_required"] is True
+        if backend == "sqlite":
+            assert expired["summary"]["status"] == "UNKNOWN"
+        assert (await rt.plan_store.read(plan.plan_id, actor)).status is PlanStatus.EXECUTING
 
     asyncio.run(scenario())
 

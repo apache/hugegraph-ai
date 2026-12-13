@@ -69,3 +69,20 @@ def test_cursor_rejects_query_mismatch_and_target_change(monkeypatch):
     )
     assert mismatch["ok"] is False
     assert mismatch["error"]["details"]["reason_code"] == "CURSOR_QUERY_MISMATCH"
+
+
+def test_oversize_cursor_does_not_evict_or_consume_previous_page():
+    import pytest
+
+    from hugegraph_mcp.cursor_store import CursorError, InMemoryCursorStore
+
+    store = InMemoryCursorStore(max_total_bytes=1024, max_entries=1)
+    key = {"actor_key": "actor", "target": ("d", "s", "g", "v"), "query_hash": "hash", "fields": None}
+    cursor = store.issue(**key, continuation_scope="snapshot", buffered_items=["keep"])
+    oversized = dict(**key, continuation_scope="snapshot", buffered_items=["x" * 1500])
+    with pytest.raises(CursorError, match="capacity"):
+        store.issue(**oversized)
+    store.acquire(cursor, **key)
+    with pytest.raises(CursorError, match="capacity"):
+        store.complete(cursor, **oversized)
+    assert store.acquire(cursor, **key).buffered_items == ("keep",)

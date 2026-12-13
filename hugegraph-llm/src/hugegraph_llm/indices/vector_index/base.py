@@ -20,6 +20,10 @@ from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Set, Union
 
 
+class VectorDimensionMismatch(ValueError):
+    """An existing collection cannot accept vectors of the requested dimension."""
+
+
 class VectorStoreBase(ABC):
     """
     Abstract base class defining the interface for a vector store.

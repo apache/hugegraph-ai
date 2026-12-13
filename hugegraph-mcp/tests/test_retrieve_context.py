@@ -11,6 +11,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pytest
+
 from hugegraph_mcp.config import MCPConfig
 from hugegraph_mcp.envelope import envelope_err, envelope_ok
 from hugegraph_mcp.tools import retrieve_context
@@ -24,6 +26,26 @@ def test_retrieve_context_validates_inputs():
     graph_without_seeds = retrieve_context.retrieve_context(mode="graph")
     assert graph_without_seeds["ok"] is False
     assert graph_without_seeds["error"]["type"] == "VALIDATION_ERROR"
+
+
+@pytest.mark.parametrize("mode", ["graph", "vector", "hybrid"])
+def test_retrieve_context_caps_each_page_without_losing_evidence(monkeypatch, mode):
+    rows = [{"vid": i} for i in range(3)]
+    payload = {"evidence": rows}
+    if mode != "graph":
+        payload.update(coverage_status="partial", coverage_reason="incomplete_scan")
+    monkeypatch.setattr(retrieve_context, "post", lambda *a, **kw: envelope_ok(payload))
+    cfg = MCPConfig(allow_ai=True, max_result_items=2)
+    args = {"query": "marko", "mode": mode, "top_k": 3, "seed_ids": [1], "cfg": cfg}
+    first = retrieve_context.retrieve_context(**args)["data"]
+    assert first["evidence"] == rows[:2]
+    assert first["has_more"]
+    second = retrieve_context.retrieve_context(**args, cursor=first["next_cursor"], page_size=3)["data"]
+    assert second["evidence"] == rows[2:]
+    assert not second["has_more"]
+    if mode != "graph":
+        assert first["coverage_status"] == second["coverage_status"] == "partial"
+        assert first["coverage_reason"] == second["coverage_reason"] == "incomplete_scan"
 
 
 def test_retrieve_context_404_maps_to_feature_disabled(monkeypatch):

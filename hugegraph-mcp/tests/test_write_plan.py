@@ -191,6 +191,7 @@ def test_plan_transition_matrix_is_complete_and_fail_closed():
         PlanStatus.PARTIAL: {
             PlanStatus.PARTIAL,
             PlanStatus.APPLIED,
+            PlanStatus.ALREADY_APPLIED,
             PlanStatus.UNKNOWN,
         },
         PlanStatus.APPLIED: set(),

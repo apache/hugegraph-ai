@@ -21,6 +21,7 @@ import contextlib
 import threading
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO, UnsupportedOperation
 
 import pytest
 import requests
@@ -238,6 +239,53 @@ def test_deadline_only_request_advertises_supported_accept_encoding():
             assert seen_accept[-1] == "identity"
         finally:
             sess.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("seekable", [True, False])
+def test_guarded_put_replays_from_original_offset_or_returns_first_error(seekable):
+    bodies = []
+
+    class _Body(BytesIO):
+        def __len__(self):
+            # Send a known Content-Length even when the stream cannot seek.
+            return len(self.getvalue())
+
+        def seek(self, offset, whence=0):
+            if not seekable:
+                raise UnsupportedOperation("not seekable")
+            return super().seek(offset, whence)
+
+    class _PutHandler(BaseHTTPRequestHandler):
+        def do_PUT(self):
+            bodies.append(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            self.send_response(502 if len(bodies) == 1 else 200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, format, *args):
+            return
+
+    server, _thread = _start_server(_PutHandler)
+    try:
+        host, port = server.server_address
+        cfg = HGraphConfig(
+            url=f"http://{host}:{port}",
+            username="",
+            password="",
+            graph_name="hugegraph",
+            graphspace="DEFAULT",
+            timeout=(2, 5),
+        )
+        with contextlib.closing(HGraphSession(cfg, retries=1, backoff_factor=0)) as sess:
+            body = _Body(b"skip-payload")
+            body.read(5)
+            resp = sess.request("sample", method="PUT", data=body, max_response_bytes=1024, validator=lambda r, **kw: r)
+            assert resp.status_code == (200 if seekable else 502)
+            assert bodies == ([b"payload", b"payload"] if seekable else [b"payload"])
     finally:
         server.shutdown()
         server.server_close()

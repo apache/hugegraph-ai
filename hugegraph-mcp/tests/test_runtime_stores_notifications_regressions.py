@@ -167,6 +167,48 @@ def test_plan_uri_subscription_rejected() -> None:
         )
 
 
+@pytest.mark.parametrize("kind", ["schema", "summary"])
+@pytest.mark.parametrize("clear_all", [False, True])
+def test_late_read_cannot_overwrite_cache_after_invalidation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str, clear_all: bool
+) -> None:
+    import hugegraph_mcp.resources as resources_mod
+
+    rt = build_runtime(MCPConfig(state_dir=tmp_path))
+    target = ("default", "DEFAULT", "hugegraph")
+    read = read_schema_resource if kind == "schema" else resources_mod.read_summary_resource
+
+    async def scenario() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = 0
+
+        async def backend(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            version = calls
+            if version == 1:
+                started.set()
+                await release.wait()
+            return {"ok": True, "data": {"version": version}}
+
+        monkeypatch.setattr(resources_mod, "_read_with_config", backend)
+        pending = asyncio.create_task(read(*target, runtime=rt))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        if clear_all:
+            rt.resource_cache.clear()
+        else:
+            rt.resource_cache.invalidate_graph(*target)
+        fresh = await read(*target, runtime=rt)
+        release.set()
+        assert json.loads(await pending)[kind]["version"] == 1
+        assert json.loads(fresh)[kind]["version"] == 2
+        assert await read(*target, runtime=rt) == fresh
+        assert calls == 2
+
+    asyncio.run(scenario())
+
+
 def test_read_schema_resource_skips_duplicate_truncation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import hugegraph_mcp.resources as resources_mod
 

@@ -29,7 +29,7 @@ from hugegraph_mcp.envelope import ErrorType, envelope_err, envelope_ok
 from hugegraph_mcp.error_mapping import classify_hugegraph_exception
 from hugegraph_mcp.gremlin_tools import _gremlin_output_guard_error
 from hugegraph_mcp.hugegraph_client import build_hugegraph_client
-from hugegraph_mcp.pagination import ItemTooLargeError, pack_paginated_items
+from hugegraph_mcp.pagination import ItemTooLargeError, pack_page
 from hugegraph_mcp.projection import project_items, validate_fields
 from hugegraph_mcp.read_budget import read_budget_from_config
 from hugegraph_mcp.runtime import get_current_actor
@@ -263,56 +263,54 @@ def _query_with_cursor_contract(
             backend_next_page = fetched_next_page if not _is_blank(fetched_next_page) else None
 
         projected = project_items(buffered, normalized_fields)
+        response = envelope_ok(
+            {
+                "target": target,
+                "operation": operation,
+                "truncation_reason": None,
+                "continuation_scope": "backend",
+                "limit": bounded_limit,
+            },
+            warnings=warnings,
+        )
+        has_backend_next = not _is_blank(backend_next_page)
         try:
-            packed, overflow, byte_truncated = pack_paginated_items(
+            overflow = pack_page(
+                response,
                 projected,
+                item_key="items",
                 max_items=bounded_limit,
                 max_bytes=cfg.max_result_bytes,
+                backend_more=has_backend_next,
             )
-        except ItemTooLargeError as exc:
+            if overflow or has_backend_next:
+                response["data"]["next_cursor"] = store.complete(
+                    cursor,
+                    actor_key=actor_key,
+                    target=resolved_target.as_tuple(),
+                    query_hash=query_hash,
+                    fields=normalized_fields,
+                    continuation_scope="backend",
+                    buffered_items=overflow,
+                    backend_next_page=backend_next_page if has_backend_next else None,
+                    exhausted_backend=not has_backend_next,
+                    route_version=resolved_target.route_version,
+                )
+            elif cursor is not None:
+                store.commit(cursor)
+        except (ItemTooLargeError, CursorError) as exc:
             return envelope_err(
                 ErrorType.VALIDATION_ERROR,
                 str(exc),
                 suggestion="Narrow projected fields using the `fields` parameter.",
                 source="query_graph_data_tool",
-                details={"reason_code": "SINGLE_ITEM_TOO_LARGE"},
+                details={"reason_code": getattr(exc, "reason_code", "SINGLE_ITEM_TOO_LARGE")},
             )
-
-        next_cursor: str | None = None
-        has_backend_next = not _is_blank(backend_next_page)
-        if overflow or has_backend_next:
-            next_cursor = store.complete(
-                cursor,
-                actor_key=actor_key,
-                target=resolved_target.as_tuple(),
-                query_hash=query_hash,
-                fields=normalized_fields,
-                continuation_scope="backend",
-                buffered_items=overflow,
-                backend_next_page=backend_next_page if has_backend_next else None,
-                exhausted_backend=not has_backend_next,
-                route_version=resolved_target.route_version,
-            )
-        elif cursor is not None:
-            store.commit(cursor)
         committed = True
+        return response
     finally:
         if cursor is not None and not committed:
             store.release(cursor)
-
-    data = {
-        "target": target,
-        "operation": operation,
-        "items": packed,
-        "count": len(packed),
-        "next_cursor": next_cursor,
-        "has_more": next_cursor is not None,
-        "truncated": byte_truncated,
-        "truncation_reason": "max_bytes_exceeded" if byte_truncated else None,
-        "continuation_scope": "backend",
-        "limit": bounded_limit,
-    }
-    return envelope_ok(data, warnings=warnings)
 
 
 def _validate_inputs(

@@ -254,6 +254,7 @@ def vid_embeddings_search_api(req: VidEmbeddingsSearchRequest):
             envelope = _envelope_ok(
                 {
                     "vids": [],
+                    "coverage_status": "missing",
                     "count": 0,
                     "query": query_text,
                     "top_k": req.top_k,
@@ -287,6 +288,8 @@ def vid_embeddings_search_api(req: VidEmbeddingsSearchRequest):
         envelope = _envelope_ok(
             {
                 "vids": ranked_vids,
+                "coverage_status": meta.get("coverage_status", "ready"),
+                "coverage_reason": meta.get("coverage_reason"),
                 "count": len(ranked_vids),
                 "query": query_text,
                 "top_k": req.top_k,
@@ -497,6 +500,9 @@ def retrieve_context_api(req: RetrieveContextRequest):
             for err in result.get("partial_errors", [])
         ]
         next_actions: list[str] = []
+        if result.get("coverage_status") == "partial":
+            warnings.append(f"Partial VID index ({result.get('coverage_reason')}).")
+            next_actions.append("Retry the VID embedding refresh for full coverage.")
         if result.get("coverage_status") == "missing":
             next_actions.append(
                 "Refresh or rebuild VID embeddings for the configured graph and graphspace "

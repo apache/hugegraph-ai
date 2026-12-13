@@ -233,7 +233,6 @@ def _make_interactive_confirm_write_tool(cfg: MCPConfig | None = None):
 
 _attach_runtime_middleware(mcp)
 register_resources(mcp)
-register_prompts(mcp)
 _register_health_routes(mcp)
 
 
@@ -1498,6 +1497,21 @@ def search_vid_embeddings_tool(query: str, top_k: int = 10) -> dict:
     )
 
 
+register_prompts(
+    mcp,
+    tool_names={
+        spec.name
+        for spec, _ in TOOL_REGISTRY.select(
+            ACTIVE_TOOLSET,
+            core_profile=ACTIVE_CORE_PROFILE,
+            readonly=_INITIAL_CONFIG.readonly,
+            allow_ai=_INITIAL_CONFIG.allow_ai,
+            admin_mode=_INITIAL_CONFIG.admin_mode,
+        )
+    },
+)
+
+
 def create_server(config: MCPConfig | None = None, *, toolset: str | None = None) -> FastMCP:
     """Create an isolated FastMCP server instance bound to the given MCPConfig."""
     cfg = config or MCPConfig.from_env()
@@ -1511,15 +1525,16 @@ def create_server(config: MCPConfig | None = None, *, toolset: str | None = None
     )
     _attach_runtime_middleware(server)
     register_resources(server)
-    register_prompts(server)
     _register_health_routes(server)
-    for _spec, tool_func in TOOL_REGISTRY.select(
+    selected = TOOL_REGISTRY.select(
         active_toolset,
         core_profile=cfg.core_profile,
         readonly=cfg.readonly,
         allow_ai=cfg.allow_ai,
         admin_mode=cfg.admin_mode,
-    ):
+    )
+    register_prompts(server, tool_names={spec.name for spec, _ in selected})
+    for _spec, tool_func in selected:
         if tool_func is confirm_write_tool and requires_interactive_confirmation(cfg, side_effect="write"):
             server.tool()(_make_interactive_confirm_write_tool(cfg))
         else:

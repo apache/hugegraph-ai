@@ -60,6 +60,7 @@ def search_vid_embeddings(
         )
 
     cfg = cfg or get_effective_config()
+    top_k = min(top_k, cfg.max_result_items)
     ai_result = post(
         "/v1/vid-embeddings/search",
         cfg=cfg,
@@ -118,6 +119,7 @@ def search_vid_embeddings(
             "count": len(vids),
             "query": query_text,
             "top_k": top_k,
+            **{key: payload[key] for key in ("coverage_status", "coverage_reason") if key in payload},
             "index_generation": payload.get("index_generation", 0),
             "refreshed_at": payload.get("refreshed_at"),
             "graph_target": {

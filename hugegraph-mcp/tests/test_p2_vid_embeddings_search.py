@@ -55,6 +55,18 @@ def test_search_vid_embeddings_requires_allow_ai():
     assert res["error"]["type"] == "FEATURE_DISABLED"
 
 
+def test_search_vid_embeddings_caps_request_and_result(monkeypatch):
+    payload = {"vids": ["a", "b", "c"], "coverage_status": "partial", "coverage_reason": "incomplete_scan"}
+    post = Mock(return_value={"ok": True, "data": payload})
+    monkeypatch.setattr("hugegraph_mcp.tools.search_vid_embeddings.post", post)
+    res = search_vid_embeddings("alice", top_k=3, cfg=MCPConfig(allow_ai=True, max_result_items=2))
+    assert post.call_args.kwargs["json"]["top_k"] == 2
+    assert res["data"]["top_k"] == res["data"]["count"] == 2
+    assert res["data"]["vids"] == ["a", "b"]
+    assert res["data"]["coverage_status"] == "partial"
+    assert res["data"]["coverage_reason"] == "incomplete_scan"
+
+
 def test_search_vid_embeddings_maps_404_and_target_mismatch(monkeypatch):
     monkeypatch.setattr(
         "hugegraph_mcp.tools.search_vid_embeddings.post",

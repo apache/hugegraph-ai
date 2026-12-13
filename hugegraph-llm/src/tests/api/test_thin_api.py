@@ -894,6 +894,7 @@ def test_thin_api_fails_closed_when_graph_url_changes(monkeypatch, tmp_path):
         added_count=1,
         removed_count=0,
         graph_url="http://server-a:8080/",
+        incomplete_reason="duplicate_page_token",
         backend="FaissVectorIndex",
         embed_dim=2,
     )
@@ -918,6 +919,16 @@ def test_thin_api_fails_closed_when_graph_url_changes(monkeypatch, tmp_path):
     )
     assert ok_search.json()["data"]["vids"] == ["1:server_a_only"]
     assert ok_search.json()["data"]["index_generation"] == 1
+
+    assert ok_search.json()["data"]["coverage_status"] == "partial"
+    partial = client.post(
+        "/v1/retrieve-context",
+        json={"query": "alice", "mode": "vector", "expected_graph": "target", "expected_graphspace": "DEFAULT"},
+    ).json()
+    assert partial["data"]["coverage_status"] == "partial"
+    assert partial["data"]["coverage_reason"] == "duplicate_page_token"
+    assert partial["data"]["evidence"][0]["coverage_status"] == "partial"
+    assert partial["warnings"]
 
     # Different graph_url fails closed everywhere.
     monkeypatch.setattr(thin_api.huge_settings, "graph_url", "http://server-b:8080")

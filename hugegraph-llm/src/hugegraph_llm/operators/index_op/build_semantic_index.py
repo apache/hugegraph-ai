@@ -28,7 +28,7 @@ from uuid import uuid4
 from tqdm import tqdm
 
 from hugegraph_llm.config import huge_settings, resource_path, runtime_config_lock
-from hugegraph_llm.indices.vector_index.base import VectorStoreBase
+from hugegraph_llm.indices.vector_index.base import VectorDimensionMismatch, VectorStoreBase
 from hugegraph_llm.indices.vector_index.faiss_vector_store import FaissVectorIndex
 from hugegraph_llm.models.embeddings.base import BaseEmbedding
 from hugegraph_llm.operators.hugegraph_op.schema_manager import SchemaManager
@@ -381,6 +381,7 @@ def _write_vid_index_meta(
     graph_url: Any = _UNSET_GRAPH_URL,
     backend: Optional[str] = None,
     embed_dim: Optional[int] = None,
+    incomplete_reason: Optional[str] = None,
 ) -> Dict[str, Any]:
     space = effective_graphspace(graph_space)
     effective_url = _resolve_expected_graph_url(graph_url)
@@ -395,6 +396,8 @@ def _write_vid_index_meta(
         "embed_dim": embed_dim,
         "index_generation": generation,
         "refreshed_at": datetime.now(timezone.utc).isoformat(),
+        "coverage_status": "partial" if incomplete_reason else "ready",
+        "coverage_reason": incomplete_reason,
         "total_vids": total_vids,
         "added_vid_vector_num": added_count,
         "removed_vid_vector_num": removed_count,
@@ -483,17 +486,23 @@ class BuildSemanticIndex:
                     self._graph_space,
                     graph_url=self._graph_url,
                 )
-                if verified_parts is None:
+                if verified_parts is not None:
+                    try:
+                        # Remote stores use read_only to prevent recreation during open.
+                        # A matching collection still supports incremental updates.
+                        self.vid_index = vector_index.from_name(raw_dim, *self._index_parts, read_only=True)
+                    except VectorDimensionMismatch:
+                        self._pending_remote_rebuild = True
+                else:
+                    self._pending_remote_rebuild = True
+                if self._pending_remote_rebuild:
                     log.warning(
-                        "Deferring destructive rebuild of remote VID index %s with corrupt or mismatched "
-                        "ownership metadata until a complete scan and embedding pass succeeds.",
+                        "Deferring remote VID index rebuild for %s due to incompatible dimension or metadata "
+                        "until a complete scan and embedding pass succeeds.",
                         "/".join(self._index_parts),
                     )
-                    self._pending_remote_rebuild = True
                     self._rebuilt_from_fresh = True
                     self.vid_index = None  # type: ignore[assignment]
-                else:
-                    self.vid_index = vector_index.from_name(raw_dim, *self._index_parts)
             else:
                 self._rebuilt_from_fresh = True
                 self.vid_index = vector_index.from_name(raw_dim, *self._index_parts)
@@ -542,10 +551,7 @@ class BuildSemanticIndex:
 
         if self._pending_remote_rebuild:
             if not scan_complete:
-                raise RuntimeError(
-                    "Refusing to replace remote VID index with corrupt or mismatched ownership metadata "
-                    "from an incomplete vertex scan."
-                )
+                raise RuntimeError("Refusing to replace remote VID index from an incomplete vertex scan.")
             added_vids = list(dict.fromkeys(present_vids))
             precomputed_chunks: list[tuple[list[Any], list[Any]]] = []
             if added_vids:
@@ -556,6 +562,10 @@ class BuildSemanticIndex:
                     chunk_vids = added_vids[start : start + _EMBED_WINDOW_SIZE]
                     vids_to_process = self._extract_names(chunk_vids) if all_pk_flag else [str(v) for v in chunk_vids]
                     chunk_embeddings = asyncio.run(self._get_embeddings_parallel(vids_to_process))
+                    if len(chunk_embeddings) != len(chunk_vids) or (
+                        self._embed_dim is not None and any(len(row) != self._embed_dim for row in chunk_embeddings)
+                    ):
+                        raise ValueError("Refusing to replace remote VID index with an invalid embedding batch.")
                     precomputed_chunks.append((chunk_embeddings, chunk_vids))
             # All scan & embedding steps succeeded; persist a fail-closed rebuilding sidecar before
             # touching the remote collection and clean any partially uploaded collection on failure
@@ -647,6 +657,11 @@ class BuildSemanticIndex:
                 self._rebuilt_from_fresh = False
 
             if should_save or (succeeded and scan_complete):
+                incomplete_reason = None
+                if not succeeded:
+                    incomplete_reason = "index_update_failed"
+                elif not scan_complete:
+                    incomplete_reason = context.get("vid_scan_incomplete_reason") or "incomplete_scan"
                 meta = _write_vid_index_meta(
                     self._graph_name,
                     self._graph_space,
@@ -656,6 +671,7 @@ class BuildSemanticIndex:
                     graph_url=self._graph_url,
                     backend=self._backend_name,
                     embed_dim=self._embed_dim,
+                    incomplete_reason=incomplete_reason,
                 )
                 context.update(
                     {

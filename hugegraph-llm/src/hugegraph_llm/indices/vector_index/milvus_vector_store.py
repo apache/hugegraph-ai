@@ -30,7 +30,7 @@ from pymilvus import (  # pylint: disable=import-error
 )
 
 from hugegraph_llm.config import index_settings
-from hugegraph_llm.indices.vector_index.base import VectorStoreBase
+from hugegraph_llm.indices.vector_index.base import VectorDimensionMismatch, VectorStoreBase
 from hugegraph_llm.utils.log import log
 
 COLLECTION_NAME_PREFIX = "hugegraph_llm_"
@@ -84,7 +84,7 @@ class MilvusVectorIndex(VectorStoreBase):
                     existing_dim = int(field.params["dim"])
                     if existing_dim != self.embed_dim:
                         if read_only:
-                            raise ValueError(
+                            raise VectorDimensionMismatch(
                                 f"Milvus collection '{self.name}' dimension mismatch: {existing_dim} != {self.embed_dim}"
                             )
                         log.debug(

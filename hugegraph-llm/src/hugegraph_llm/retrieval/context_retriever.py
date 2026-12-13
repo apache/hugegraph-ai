@@ -233,6 +233,8 @@ def retrieve_evidence_context(
         "refreshed_at": refreshed_at,
         "coverage_status": coverage_status,
     }
+    if coverage_status == "partial":
+        result["coverage_reason"] = meta.get("coverage_reason")
     if missing_hint is not None:
         result["hint"] = missing_hint
     if partial_errors:

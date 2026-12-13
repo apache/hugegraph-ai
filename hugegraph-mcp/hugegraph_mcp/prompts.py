@@ -167,7 +167,7 @@ def render_optimize_gremlin_query_prompt(query: str, symptom: str | None = None)
     )
 
 
-def register_prompts(mcp_app: Any) -> None:
+def register_prompts(mcp_app: Any, *, tool_names: set[str]) -> None:
     """Register HugeGraph MCP Prompt templates on a FastMCP instance."""
 
     @mcp_app.prompt(
@@ -198,12 +198,16 @@ def register_prompts(mcp_app: Any) -> None:
     def investigate_write_status(plan_id: str) -> str:
         return render_investigate_write_status_prompt(plan_id=plan_id)
 
-    @mcp_app.prompt(
-        name="ingest_text_to_graph",
-        description="Guide text extraction, schema alignment, and dry-run graph import without auto-confirming.",
-    )
-    def ingest_text_to_graph(text_source: str, graph_goal: str | None = None) -> str:
-        return render_ingest_text_to_graph_prompt(text_source=text_source, graph_goal=graph_goal)
+    if "extract_graph_data_tool" in tool_names and tool_names.intersection(
+        {"prepare_write_tool", "import_graph_data_tool"}
+    ):
+
+        @mcp_app.prompt(
+            name="ingest_text_to_graph",
+            description="Guide text extraction, schema alignment, and dry-run graph import without auto-confirming.",
+        )
+        def ingest_text_to_graph(text_source: str, graph_goal: str | None = None) -> str:
+            return render_ingest_text_to_graph_prompt(text_source=text_source, graph_goal=graph_goal)
 
     @mcp_app.prompt(
         name="optimize_gremlin_query",

@@ -16,6 +16,7 @@
 # under the License.
 
 from importlib.metadata import distribution
+from importlib.resources import files
 
 import pytest
 from pyhugegraph.client import PyHugeClient
@@ -28,3 +29,4 @@ def test_distribution_preserves_import_contract():
     assert installed.metadata["Name"] == "hugegraph-python"
     assert installed.metadata["Requires-Python"] == ">=3.12"
     assert PyHugeClient.__module__ == "pyhugegraph.client"
+    assert files("pyhugegraph").joinpath("py.typed").is_file()

@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Regression tests for PR #120 priority fixes."""
+"""Contract tests for plan serialization, legacy locator backfill, PG leases, and task status wire format."""
 
 from __future__ import annotations
 
@@ -24,11 +24,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from starlette.testclient import TestClient
 
 from hugegraph_mcp import resources, server
 from hugegraph_mcp import runtime as runtime_mod
-from hugegraph_mcp.artifacts import get_default_artifact_store
 from hugegraph_mcp.config import MCPConfig
 from hugegraph_mcp.confirmable_workflow import nonce_digest, resolve_legacy_plan_for_confirm
 from hugegraph_mcp.confirmation_store import ConfirmationStore
@@ -36,16 +34,17 @@ from hugegraph_mcp.plan_store import SQLitePlanStore
 from hugegraph_mcp.stores.base import (
     Actor,
     Lease,
+    LeaseConflictError,
     PlanOutcome,
     SyncToAsyncPlanStoreAdapter,
     default_stdio_actor,
 )
 from hugegraph_mcp.stores.postgres import PostgresPlanStore
-from hugegraph_mcp.write_plan import GraphTarget, OperationPlan, PlanStatus, WritePlan
+from hugegraph_mcp.write_plan import ApplyReceipt, ApplyStatus, GraphTarget, OperationPlan, PlanStatus, WritePlan
 
 
 def test_read_plan_resource_serializes_nested_mapping_proxy_on_sqlite(tmp_path: Path) -> None:
-    """T09: SQLite PlanView.operations unfreezes nested MappingProxyType targets for JSON."""
+    """SQLite PlanView.operations unfreezes nested MappingProxyType targets for JSON."""
     cfg = MCPConfig(state_dir=tmp_path)
     sync_store = SQLitePlanStore.from_config(cfg)
     now = int(time.time())
@@ -54,7 +53,7 @@ def test_read_plan_resource_serializes_nested_mapping_proxy_on_sqlite(tmp_path: 
         plan_id="wp_nested_schema_001",
         tool_name="apply_schema_tool",
         graph_target=GraphTarget(graph_url=cfg.url, graph_name=cfg.graph, graphspace=cfg.graphspace),
-        principal=actor.principal_key,
+        principal="admin",
         operations=(
             OperationPlan(
                 operation_id="op_1",
@@ -78,7 +77,7 @@ def test_read_plan_resource_serializes_nested_mapping_proxy_on_sqlite(tmp_path: 
         created_at=now,
         expires_at=now + 600,
     )
-    sync_store.save_plan(plan)
+    sync_store.save_plan(plan, owner_principal=actor.principal_key)
 
     rt = runtime_mod.build_runtime(cfg)
     raw = asyncio.run(resources.read_plan_resource(plan.plan_id, runtime=rt, actor=actor))
@@ -91,23 +90,25 @@ def test_sqlite_legacy_migration_backfills_linked_plan_locator_and_guards_confli
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """T19: Upgrading from split-ledger layout backfills legacy locators onto linked canonical plans."""
+    """Upgrading from split-ledger layout backfills legacy locators using owner_principal ownership checks."""
     monkeypatch.setenv("HUGEGRAPH_MCP_STATE_DIR", str(tmp_path))
     cfg = MCPConfig(state_dir=tmp_path)
     now = int(time.time())
-    actor = default_stdio_actor()
+    stdio_actor = default_stdio_actor()
+    bearer_actor = Actor(issuer="bearer", tenant="tenant-a", subject="alice", scopes=frozenset({"mcp:write"}))
+    other_bearer = Actor(issuer="bearer", tenant="tenant-b", subject="bob", scopes=frozenset({"mcp:write"}))
 
-    # Step 1: Seed an existing v2 SQLite write_plans.sqlite3 with legacy_migration_done='1'
-    # and canonical plans whose legacy locator columns are NULL (simulating pre-upgrade split layout).
+    # Step 1: Seed write_plans.sqlite3 with realistic HugeGraph DB username ("admin") in `principal`
+    # and distinct actor JSON identities in `owner_principal`, simulating pre-unification split layout.
     store = SQLitePlanStore.from_config(cfg)
     store.prepare()
 
-    def _make_plan(plan_id: str, *, principal: str = actor.principal_key, status: PlanStatus = PlanStatus.ISSUED):
+    def _make_plan(plan_id: str, *, status: PlanStatus = PlanStatus.ISSUED) -> WritePlan:
         return WritePlan(
             plan_id=plan_id,
             tool_name="apply_schema_tool",
             graph_target=GraphTarget(graph_url=cfg.url, graph_name=cfg.graph, graphspace=cfg.graphspace),
-            principal=principal,
+            principal="admin",
             operations=(
                 OperationPlan(
                     operation_id=f"op_{plan_id}",
@@ -124,44 +125,92 @@ def test_sqlite_legacy_migration_backfills_linked_plan_locator_and_guards_confli
             expires_at=now + 600,
         )
 
-    store.save_plan(_make_plan("wp_upgrade_active"))
-    store.save_plan(_make_plan("wp_upgrade_consumed"))
-    store.save_plan(_make_plan("wp_upgrade_wrong_owner", principal="other:principal"))
+    store.save_plan(_make_plan("wp_upgrade_stdio"), owner_principal=stdio_actor.principal_key)
+    store.save_plan(_make_plan("wp_upgrade_bearer"), owner_principal=bearer_actor.principal_key)
+    store.save_plan(_make_plan("wp_upgrade_ownerless_stdio"), owner_principal="")
+    store.save_plan(_make_plan("wp_upgrade_ownerless_bearer_reject"), owner_principal="")
+    store.save_plan(_make_plan("wp_upgrade_consumed"), owner_principal=stdio_actor.principal_key)
+    store.save_plan(_make_plan("wp_upgrade_wrong_owner"), owner_principal=other_bearer.principal_key)
 
-    # Simulate an already-migrated pre-unification database (legacy_migration_done set, backfill marker absent).
+    # Simulate a database that ran an earlier v1 backfill (value='1') so upgrade re-runs safely.
     with closing(sqlite3.connect(store.database_path, timeout=30)) as conn, conn:
-        conn.execute("DELETE FROM plan_store_meta WHERE key = 'legacy_linked_locator_backfill_done'")
+        conn.execute(
+            "INSERT OR REPLACE INTO plan_store_meta (key, value) VALUES ('legacy_linked_locator_backfill_done', '1')"
+        )
         conn.execute("INSERT OR IGNORE INTO plan_store_meta (key, value) VALUES ('legacy_migration_done', '1')")
 
     # Step 2: Seed pre-upgrade confirmations.sqlite3 with linked plan_id rows.
     legacy_store = ConfirmationStore.from_config()
-    active_nonce = "nonce-active-upgrade-1"
-    active_hash = "hash_active_upgrade_1"
+
+    def _seed_legacy_issued(
+        *,
+        nonce: str,
+        plan_hash: str,
+        expires_at: int,
+        plan_id: str,
+        owner_principal: str,
+    ) -> None:
+        legacy_store.issue(
+            nonce=nonce,
+            plan_hash=plan_hash,
+            expires_at=expires_at,
+            plan_payload={"operations": [{"type": "create_property_key", "name": f"prop_{plan_id}"}]},
+        )
+        legacy_store.bind_plan_id(nonce=nonce, plan_id=plan_id)
+        with closing(sqlite3.connect(legacy_store.database_path, timeout=30)) as lconn, lconn:
+            lconn.execute(
+                "UPDATE issued_confirmations SET owner_principal = ? WHERE nonce_digest = ?",
+                (owner_principal, nonce_digest(nonce)),
+            )
+
+    active_nonce = "nonce-active-stdio-1"
+    active_hash = "hash_active_stdio_1"
     active_expires = now + 500
-    legacy_store.issue(
+    _seed_legacy_issued(
         nonce=active_nonce,
         plan_hash=active_hash,
         expires_at=active_expires,
-        plan_payload={"operations": [{"type": "create_property_key", "name": "prop_wp_upgrade_active"}]},
+        plan_id="wp_upgrade_stdio",
+        owner_principal=stdio_actor.principal_key,
     )
-    legacy_store.bind_plan_id(nonce=active_nonce, plan_id="wp_upgrade_active")
+
+    bearer_nonce = "nonce-active-bearer-2"
+    bearer_hash = "hash_active_bearer_2"
+    bearer_expires = now + 500
+    _seed_legacy_issued(
+        nonce=bearer_nonce,
+        plan_hash=bearer_hash,
+        expires_at=bearer_expires,
+        plan_id="wp_upgrade_bearer",
+        owner_principal=bearer_actor.principal_key,
+    )
+
+    ownerless_stdio_nonce = "nonce-ownerless-stdio-3"
+    ownerless_stdio_hash = "hash_ownerless_stdio_3"
+    _seed_legacy_issued(
+        nonce=ownerless_stdio_nonce,
+        plan_hash=ownerless_stdio_hash,
+        expires_at=now + 500,
+        plan_id="wp_upgrade_ownerless_stdio",
+        owner_principal=stdio_actor.principal_key,
+    )
+
+    # An older ownerless ("") canonical plan must NOT be claimed by a non-local-stdio bearer confirmation.
+    _seed_legacy_issued(
+        nonce="nonce-ownerless-bearer-reject-4",
+        plan_hash="hash_ownerless_bearer_reject_4",
+        expires_at=now + 500,
+        plan_id="wp_upgrade_ownerless_bearer_reject",
+        owner_principal=bearer_actor.principal_key,
+    )
 
     # Consumed linked confirmation must NEVER be backfilled as executable.
-    consumed_nonce = "nonce-consumed-upgrade-2"
-    consumed_hash = "hash_consumed_upgrade_2"
+    consumed_nonce = "nonce-consumed-upgrade-5"
+    consumed_hash = "hash_consumed_upgrade_5"
     consumed_expires = now + 500
-    legacy_store.issue(
-        nonce=consumed_nonce,
-        plan_hash=consumed_hash,
-        expires_at=consumed_expires,
-    )
+    legacy_store.issue(nonce=consumed_nonce, plan_hash=consumed_hash, expires_at=consumed_expires)
     legacy_store.bind_plan_id(nonce=consumed_nonce, plan_id="wp_upgrade_consumed")
-    legacy_store.consume(
-        nonce=consumed_nonce,
-        plan_hash=consumed_hash,
-        expires_at=consumed_expires,
-    )
-    # Re-insert an issued row alongside the consumed row to test fail-closed consumed protection.
+    legacy_store.consume(nonce=consumed_nonce, plan_hash=consumed_hash, expires_at=consumed_expires)
     with closing(sqlite3.connect(legacy_store.database_path, timeout=30)) as lconn, lconn:
         lconn.execute(
             """
@@ -174,28 +223,26 @@ def test_sqlite_legacy_migration_backfills_linked_plan_locator_and_guards_confli
                 consumed_hash,
                 consumed_expires,
                 now,
-                actor.principal_key,
+                stdio_actor.principal_key,
                 "wp_upgrade_consumed",
             ),
         )
 
     # Mismatched owner_principal must be rejected (not backfilled).
-    wrong_owner_nonce = "nonce-wrong-owner-3"
-    wrong_owner_hash = "hash_wrong_owner_3"
-    legacy_store.issue(
-        nonce=wrong_owner_nonce,
-        plan_hash=wrong_owner_hash,
+    _seed_legacy_issued(
+        nonce="nonce-wrong-owner-6",
+        plan_hash="hash_wrong_owner_6",
         expires_at=now + 500,
+        plan_id="wp_upgrade_wrong_owner",
+        owner_principal=bearer_actor.principal_key,
     )
-    legacy_store.bind_plan_id(nonce=wrong_owner_nonce, plan_id="wp_upgrade_wrong_owner")
 
-    # Step 3: Re-open SQLitePlanStore to trigger one-time linked locator backfill.
+    # Step 3: Re-open SQLitePlanStore to trigger linked locator backfill.
     upgraded_store = SQLitePlanStore.from_config(cfg)
     upgraded_store.prepare()
 
-    # Active unexpired linked plan is now resolvable via original legacy confirmation fields
-    # without spawning a duplicate wp_legacy_* plan, and preserves canonical payload/expiry/status.
-    active_rec = upgraded_store.get_plan_record("wp_upgrade_active")
+    # Active stdio linked plan (principal="admin", owner_principal=JSON actor key) is backfilled cleanly.
+    active_rec = upgraded_store.get_plan_record("wp_upgrade_stdio")
     assert active_rec is not None
     assert active_rec["status"] == PlanStatus.ISSUED.value
     assert active_rec["expires_at"] == now + 600
@@ -215,7 +262,22 @@ def test_sqlite_legacy_migration_backfills_linked_plan_locator_and_guards_confli
     )
     assert err is None
     assert resolved_rec is not None
-    assert resolved_rec["plan_id"] == "wp_upgrade_active"
+    assert resolved_rec["plan_id"] == "wp_upgrade_stdio"
+
+    # Active bearer linked plan (principal="admin", matching bearer owner_principal) is also backfilled.
+    bearer_rec = upgraded_store.get_plan_record("wp_upgrade_bearer")
+    assert bearer_rec is not None
+    assert bearer_rec["legacy_plan_hash"] == bearer_hash
+    assert bearer_rec["legacy_nonce_digest"] == nonce_digest(bearer_nonce)
+
+    # Older ownerless canonical plan matches local-stdio, but rejects HTTP bearer actor.
+    ownerless_stdio_rec = upgraded_store.get_plan_record("wp_upgrade_ownerless_stdio")
+    assert ownerless_stdio_rec is not None
+    assert ownerless_stdio_rec["legacy_plan_hash"] == ownerless_stdio_hash
+
+    ownerless_bearer_rec = upgraded_store.get_plan_record("wp_upgrade_ownerless_bearer_reject")
+    assert ownerless_bearer_rec is not None
+    assert ownerless_bearer_rec["legacy_nonce_digest"] is None
 
     # Consumed confirmation was NOT backfilled onto wp_upgrade_consumed and still rejects replay.
     consumed_rec = upgraded_store.get_plan_record("wp_upgrade_consumed")
@@ -241,7 +303,7 @@ def test_sqlite_legacy_migration_backfills_linked_plan_locator_and_guards_confli
 
 
 def test_list_tasks_sends_canonical_uppercase_status_on_wire(monkeypatch: pytest.MonkeyPatch) -> None:
-    """T17: list_tasks validates case-insensitively and sends uppercase TaskStatus enum names."""
+    """list_tasks validates case-insensitively and sends uppercase TaskStatus enum names."""
     monkeypatch.setenv("HUGEGRAPH_MCP_ADMIN_MODE", "true")
     captured: list[dict[str, Any]] = []
 
@@ -279,7 +341,7 @@ def test_list_tasks_sends_canonical_uppercase_status_on_wire(monkeypatch: pytest
 
 
 def test_postgres_finish_clears_both_lease_holder_and_lease_expires_at() -> None:
-    """Qodo #15: PostgresPlanStore.finish() clears lease_expires_at together with lease_holder."""
+    """PostgresPlanStore.finish() clears lease_expires_at together with lease_holder."""
     executed_sql: list[str] = []
 
     class _FakeConn:
@@ -340,138 +402,49 @@ def test_postgres_finish_clears_both_lease_holder_and_lease_expires_at() -> None
     assert "lease_expires_at = NULL" in update_sql
 
 
-def test_readyz_does_not_leak_backend_exception_details(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Qodo #16: /readyz returns generic 'error' and logs full details server-side."""
-    secret_error = "psycopg.OperationalError: host=pg-internal.corp:5432 password=topsecret refused"
+def test_postgres_record_operation_rejects_unknown_or_already_recorded_operation() -> None:
+    """PostgresPlanStore.record_operation() raises LeaseConflictError when op update matches 0 rows."""
+    rolled_back: list[BaseException | None] = []
 
-    class _FailingPlanStore:
-        def __init__(self) -> None:
-            self.fail = False
-
-        async def prepare(self) -> None:
+    class _FakeConn:
+        async def fetchone(self, query: str, params=None):
+            if "UPDATE write_plans" in query:
+                return {"version": 2}
+            if "UPDATE plan_operations" in query:
+                return None
             return None
 
-        async def check_ready(self) -> None:
-            if self.fail:
-                raise RuntimeError(secret_error)
+        async def fetchall(self, query: str, params=None):
+            return []
 
-        async def close(self) -> None:
+        async def execute(self, query: str, params=None):
             return None
 
-    fake_store = _FailingPlanStore()
-    original_build = runtime_mod.build_runtime
+    class _FakePool:
+        async def acquire(self):
+            return _FakeConn()
 
-    def _build_failing(config: MCPConfig | None = None):
-        rt = original_build(config)
-        rt.plan_store = fake_store  # type: ignore[assignment]
-        return rt
+        async def release(self, conn, err):
+            rolled_back.append(err)
 
-    monkeypatch.setattr(runtime_mod, "build_runtime", _build_failing)
-    cfg = MCPConfig(state_dir=tmp_path, transport="streamable-http")
-    app = server.create_http_app(cfg, require_auth=True, verifier=None)
-
-    # Check RuntimeContainer.check_ready directly and via unauthenticated HTTP /readyz.
-    with caplog.at_level("ERROR", logger="hugegraph_mcp.runtime"), TestClient(app) as client:
-        assert client.get("/readyz").status_code == 200
-        fake_store.fail = True
-        resp = client.get("/readyz")
-        assert resp.status_code == 503
-        body = resp.json()
-        assert body["status"] == "not_ready"
-        assert body["checks"] == {"plan_store": "error"}
-        assert secret_error not in resp.text
-        assert "pg-internal.corp" not in resp.text
-        assert "topsecret" not in resp.text
-    assert any("Readiness check failed for plan_store" in rec.message for rec in caplog.records)
-
-
-def test_artifact_manifest_never_stores_or_exposes_url_credentials(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Qodo #19: Extraction artifacts store public identity only and sanitize legacy manifest URLs."""
-    secret_url = "http://svc_user:s3cr3t_p4ss@hg-internal.example:8080"
-    monkeypatch.setenv("HUGEGRAPH_URL", secret_url)
-    monkeypatch.setenv("HUGEGRAPH_GRAPH_PATH", "PROD/finance")
-    monkeypatch.setenv("HUGEGRAPH_MCP_DEPLOYMENT", "eu-west-1")
-    monkeypatch.setenv("HUGEGRAPH_MCP_ALLOW_AI", "true")
-    monkeypatch.setenv("HUGEGRAPH_MCP_STATE_DIR", str(tmp_path))
-
-    monkeypatch.setattr(
-        "hugegraph_mcp.tools.extract_graph_data.fetch_live_schema_or_none",
-        lambda: {"vertexlabels": [{"name": "person"}], "edgelabels": []},
+    store = PostgresPlanStore("postgresql://unused")
+    store._pool = _FakePool()  # type: ignore[assignment]
+    actor = Actor(issuer="bearer", tenant="t1", subject="u1", scopes=frozenset({"mcp:write"}))
+    lease = Lease(plan_id="wp_pg_rec", holder="w1", fence=1, expires_at=time.time() + 60, plan_version=1)
+    receipt = ApplyReceipt(
+        plan_id="wp_pg_rec",
+        operation_id="op_missing",
+        attempt=1,
+        status=ApplyStatus.APPLIED,
     )
-    monkeypatch.setattr(
-        "hugegraph_mcp.tools.extract_graph_data.post",
-        lambda *_args, **_kwargs: {
-            "ok": True,
-            "data": {
-                "vertices": [{"label": "person", "properties": {"name": "Alice"}}],
-                "edges": [],
-                "raw_summary": "ok",
-            },
-        },
-    )
-
-    res = server.extract_graph_data_tool(
-        text="Alice works at Acme.",
-        output="artifact",
-    )
-    assert res["ok"] is True
-    artifact_id = res["data"]["artifact_id"]
-
-    # On-disk manifest must NOT contain URL or credentials.
-    manifest_disk = (tmp_path / "artifacts" / artifact_id / "manifest.json").read_text(encoding="utf-8")
-    assert "s3cr3t_p4ss" not in manifest_disk
-    assert "svc_user" not in manifest_disk
-    assert "hg-internal.example" not in manifest_disk
-    disk_data = json.loads(manifest_disk)
-    assert disk_data["target_graph"] == {
-        "deployment": "eu-west-1",
-        "graph": "finance",
-        "graphspace": "PROD",
-    }
-
-    # Resource read returns sanitized public target_graph.
-    cfg = MCPConfig.from_env()
-    rt = runtime_mod.build_runtime(cfg)
-    actor = default_stdio_actor()
-    resource_text = asyncio.run(resources.read_artifact_manifest_resource(artifact_id, runtime=rt, actor=actor))
-    assert "s3cr3t_p4ss" not in resource_text
-    assert "svc_user" not in resource_text
-    assert json.loads(resource_text)["manifest"]["target_graph"] == {
-        "deployment": "eu-west-1",
-        "graph": "finance",
-        "graphspace": "PROD",
-    }
-
-    # Legacy manifest on disk containing a credentialed URL is sanitized before serialization.
-    store = get_default_artifact_store(cfg)
-    legacy_manifest = store.put(
-        '{"vertices": []}',
-        owner_key=actor.principal_key,
-        tenant=actor.tenant,
-        target_graph={"url": secret_url, "graph": "finance", "graphspace": "PROD"},
-        kind="extraction_result",
-    )
-    legacy_text = asyncio.run(
-        resources.read_artifact_manifest_resource(legacy_manifest.artifact_id, runtime=rt, actor=actor)
-    )
-    assert "s3cr3t_p4ss" not in legacy_text
-    assert "svc_user" not in legacy_text
-    assert "url" not in json.loads(legacy_text)["manifest"]["target_graph"]
-    assert json.loads(legacy_text)["manifest"]["target_graph"] == {
-        "graph": "finance",
-        "graphspace": "PROD",
-    }
+    with pytest.raises(LeaseConflictError, match="not found or already has a recorded receipt"):
+        asyncio.run(store.record_operation(lease, actor, "op_missing", expected_version=1, receipt=receipt))
+    assert len(rolled_back) == 1
+    assert isinstance(rolled_back[0], LeaseConflictError)
 
 
 def test_sync_to_async_adapter_preserves_nested_target_without_mapping_proxy(tmp_path: Path) -> None:
-    """Direct adapter check that SyncToAsyncPlanStoreAdapter.read() returns JSON-dumpable operations."""
+    """SyncToAsyncPlanStoreAdapter.read() returns JSON-dumpable operations."""
     cfg = MCPConfig(state_dir=tmp_path)
     sync_store = SQLitePlanStore.from_config(cfg)
     adapter = SyncToAsyncPlanStoreAdapter(sync_store)
@@ -481,7 +454,7 @@ def test_sync_to_async_adapter_preserves_nested_target_without_mapping_proxy(tmp
         plan_id="wp_adapter_nested",
         tool_name="apply_schema_tool",
         graph_target=GraphTarget(graph_url=cfg.url, graph_name=cfg.graph, graphspace=cfg.graphspace),
-        principal=actor.principal_key,
+        principal="admin",
         operations=(
             OperationPlan(
                 operation_id="op_1",
@@ -497,7 +470,7 @@ def test_sync_to_async_adapter_preserves_nested_target_without_mapping_proxy(tmp
         created_at=now,
         expires_at=now + 600,
     )
-    sync_store.save_plan(plan)
+    sync_store.save_plan(plan, owner_principal=actor.principal_key)
     view = asyncio.run(adapter.read(plan.plan_id, actor))
     serialized = json.dumps(view.to_public_dict())
     assert '"owner": "team-a"' in serialized

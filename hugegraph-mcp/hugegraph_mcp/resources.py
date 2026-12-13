@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import time
 from typing import Any
@@ -55,6 +56,8 @@ def _authorize_resource_actor(cfg: MCPConfig, actor: Actor, *, write: bool = Fal
 
 
 def _artifact_matches_target(manifest: Any, cfg: MCPConfig) -> bool:
+    from hugegraph_mcp.target_context import artifact_target_fingerprint
+
     target = getattr(manifest, "target_graph", None)
     if not isinstance(target, dict) or not target:
         return True
@@ -65,15 +68,19 @@ def _artifact_matches_target(manifest: Any, cfg: MCPConfig) -> bool:
         return False
     if "graphspace" in target and target["graphspace"] is not None and target["graphspace"] != expected_gs:
         return False
+    if "target_fingerprint" in target and target["target_fingerprint"] is not None:
+        current_fp = artifact_target_fingerprint(cfg.url)
+        if current_fp is None or not hmac.compare_digest(str(target["target_fingerprint"]), current_fp):
+            return False
     return not ("url" in target and target["url"] is not None and target["url"] != cfg.url)
 
 
 def _sanitize_artifact_manifest_dict(manifest_dict: dict[str, Any]) -> dict[str, Any]:
-    """Strip connection URLs (which may contain credentials) before exposing an artifact manifest."""
+    """Strip internal backend bindings and connection URLs before exposing an artifact manifest."""
     sanitized = dict(manifest_dict)
     raw_target = sanitized.get("target_graph")
-    if isinstance(raw_target, dict) and "url" in raw_target:
-        sanitized["target_graph"] = {k: v for k, v in raw_target.items() if k != "url"}
+    if isinstance(raw_target, dict) and ("url" in raw_target or "target_fingerprint" in raw_target):
+        sanitized["target_graph"] = {k: v for k, v in raw_target.items() if k not in {"url", "target_fingerprint"}}
     return sanitized
 
 

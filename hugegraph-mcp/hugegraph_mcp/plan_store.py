@@ -1059,7 +1059,7 @@ class SQLitePlanStore:
     def _migrate_legacy(self, connection: sqlite3.Connection) -> None:
         done = connection.execute("SELECT 1 FROM plan_store_meta WHERE key = 'legacy_migration_done'").fetchone()
         backfill_done = connection.execute(
-            "SELECT 1 FROM plan_store_meta WHERE key = 'legacy_linked_locator_backfill_done'"
+            "SELECT 1 FROM plan_store_meta WHERE key = 'legacy_linked_locator_backfill_done' AND value = '2'"
         ).fetchone()
         if done is not None and backfill_done is not None:
             return
@@ -1068,7 +1068,8 @@ class SQLitePlanStore:
                 "INSERT OR IGNORE INTO plan_store_meta (key, value) VALUES ('legacy_migration_done', '1')"
             )
             connection.execute(
-                "INSERT OR IGNORE INTO plan_store_meta (key, value) VALUES ('legacy_linked_locator_backfill_done', '1')"
+                "INSERT OR REPLACE INTO plan_store_meta (key, value) "
+                "VALUES ('legacy_linked_locator_backfill_done', '2')"
             )
             return
         with closing(sqlite3.connect(self.legacy_database_path, timeout=30)) as legacy, legacy:
@@ -1126,7 +1127,7 @@ class SQLitePlanStore:
             )
         connection.execute("INSERT OR IGNORE INTO plan_store_meta (key, value) VALUES ('legacy_migration_done', '1')")
         connection.execute(
-            "INSERT OR IGNORE INTO plan_store_meta (key, value) VALUES ('legacy_linked_locator_backfill_done', '1')"
+            "INSERT OR REPLACE INTO plan_store_meta (key, value) VALUES ('legacy_linked_locator_backfill_done', '2')"
         )
 
     def _backfill_linked_legacy_locator(
@@ -1165,7 +1166,7 @@ class SQLitePlanStore:
 
         canonical = connection.execute(
             """
-            SELECT plan_id, principal, status, legacy_nonce_digest, legacy_plan_hash, legacy_expires_at
+            SELECT plan_id, owner_principal, status, legacy_nonce_digest, legacy_plan_hash, legacy_expires_at
             FROM write_plans
             WHERE plan_id = ?
             """,
@@ -1183,10 +1184,16 @@ class SQLitePlanStore:
         ):
             return
 
-        # Verify principal ownership consistency when both records carry an owner.
+        # Verify actor ownership consistency against write_plans.owner_principal, preserving
+        # the existing rule that older ownerless ("") rows belong exclusively to local-stdio.
+        from hugegraph_mcp.stores.base import default_stdio_actor
+
         issued_owner = str(self._row_value(issued, "owner_principal") or "").strip()
         canonical_owner = str(canonical[1] or "").strip()
-        if issued_owner and canonical_owner and issued_owner != canonical_owner:
+        stdio_owner = default_stdio_actor().principal_key
+        if issued_owner != canonical_owner and not (
+            issued_owner in {"", stdio_owner} and canonical_owner in {"", stdio_owner}
+        ):
             return
 
         # Reject conflicts if the canonical row already has any legacy locator columns set.

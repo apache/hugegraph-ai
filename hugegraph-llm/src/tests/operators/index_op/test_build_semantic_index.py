@@ -1106,6 +1106,117 @@ class TestBuildSemanticIndex(unittest.TestCase):
         self.assertEqual(result["added_vid_vector_num"], 2)
         self.assertEqual(result["index_generation"], 1)
 
+    def test_remote_rebuild_mid_upload_failure_cleans_partial_collection_and_fails_closed_on_fresh_replica(self):
+        """Mid-upload failure during remote rebuild must not expose a partial collection as ready."""
+        from hugegraph_llm.indices.vector_index.base import VectorStoreBase
+        from hugegraph_llm.operators.index_op.build_semantic_index import (
+            _VID_META_FILE,
+            resolve_existing_vid_index_parts,
+            vid_index_name_parts,
+        )
+
+        self.mock_settings.graph_name = "partial_remote_graph"
+        self.mock_settings.graph_space = "DEFAULT"
+        self.mock_settings.graph_url = "http://server-a:8080"
+        canonical = vid_index_name_parts("partial_remote_graph", "DEFAULT", graph_url="http://server-a:8080")
+        collections: dict[tuple[str, ...], list[str]] = {canonical: ["1:old_v1"]}
+        state = {"add_calls": 0, "fail_rollback_clean": False}
+
+        class _FlakyUploadRemoteStore(VectorStoreBase):
+            def __init__(self, key: tuple[str, ...]):
+                self._key = key
+
+            @staticmethod
+            def exist(*name: str) -> bool:
+                return tuple(name) in collections
+
+            @staticmethod
+            def from_name(embed_dim: int, *name: str, read_only: bool = False):
+                key = tuple(name)
+                if key not in collections:
+                    collections[key] = []
+                return _FlakyUploadRemoteStore(key)
+
+            def add(self, vectors, props):
+                state["add_calls"] += 1
+                if state["add_calls"] == 2:
+                    raise RuntimeError("remote batch 2 upload failed")
+                collections[self._key].extend(props)
+
+            def remove(self, props):
+                return 0
+
+            def search(self, query_vector, top_k, dis_threshold=0.9):
+                return list(collections[self._key][:top_k])
+
+            def get_all_properties(self):
+                return list(collections[self._key])
+
+            def save_index_by_name(self, *name: str):
+                return None
+
+            def get_vector_index_info(self):
+                return {"vector_info": {"graph_vid_vector_num": len(collections[self._key])}}
+
+            @staticmethod
+            def clean(*name: str):
+                if state["fail_rollback_clean"] and state["add_calls"] >= 2:
+                    raise RuntimeError("rollback clean unreachable")
+                collections.pop(tuple(name), None)
+
+        meta_dir = os.path.join(self.temp_dir, *canonical)
+        os.makedirs(meta_dir, exist_ok=True)
+        meta_file = os.path.join(meta_dir, _VID_META_FILE)
+        with open(meta_file, "w", encoding="utf-8") as fh:
+            fh.write("{corrupt")
+
+        self.mock_embedding.get_texts_embeddings.side_effect = lambda batch: [[1.0, 0.0] for _ in batch]
+        builder = BuildSemanticIndex(self.mock_embedding, _FlakyUploadRemoteStore)
+
+        # Case 1: Upload fails on batch 2 -> rollback removes partial remote collection so a fresh
+        # replica (with NO local sidecar) never resolves the half-uploaded collection as ready.
+        with (
+            patch("hugegraph_llm.operators.index_op.build_semantic_index._EMBED_WINDOW_SIZE", 1),
+            self.assertRaisesRegex(RuntimeError, "remote batch 2 upload failed"),
+        ):
+            builder.run({"vertices": ["1:v1", "1:v2"], "vid_scan_complete": True})
+
+        self.assertNotIn(canonical, collections)
+        # Local instance fails closed.
+        self.assertIsNone(
+            resolve_existing_vid_index_parts(
+                _FlakyUploadRemoteStore, "partial_remote_graph", "DEFAULT", graph_url="http://server-a:8080"
+            )
+        )
+        # Fresh replica with no local sidecar ALSO fails closed because partial collection was cleaned.
+        fresh_replica_dir = tempfile.mkdtemp()
+        try:
+            with patch("hugegraph_llm.operators.index_op.build_semantic_index.resource_path", fresh_replica_dir):
+                self.assertIsNone(
+                    resolve_existing_vid_index_parts(
+                        _FlakyUploadRemoteStore, "partial_remote_graph", "DEFAULT", graph_url="http://server-a:8080"
+                    )
+                )
+        finally:
+            shutil.rmtree(fresh_replica_dir, ignore_errors=True)
+
+        # Case 2: Even if rollback clean itself fails, local rebuilding sidecar still fails closed.
+        collections[canonical] = ["1:old_v1"]
+        state["add_calls"] = 0
+        state["fail_rollback_clean"] = True
+        with (
+            patch("hugegraph_llm.operators.index_op.build_semantic_index._EMBED_WINDOW_SIZE", 1),
+            self.assertRaisesRegex(RuntimeError, "remote batch 2 upload failed"),
+        ):
+            builder.run({"vertices": ["1:v1", "1:v2"], "vid_scan_complete": True})
+
+        self.assertIn(canonical, collections)
+        self.assertIsNone(
+            resolve_existing_vid_index_parts(
+                _FlakyUploadRemoteStore, "partial_remote_graph", "DEFAULT", graph_url="http://server-a:8080"
+            )
+        )
+
     def test_update_vid_embeddings_flow_uses_single_connection_snapshot_across_config_switch(self):
         """T22: Switching huge_settings between fetch and build must not corrupt the new target's index."""
         from types import SimpleNamespace

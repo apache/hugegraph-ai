@@ -35,6 +35,7 @@ from hugegraph_llm.utils.log import log
 
 COLLECTION_NAME_PREFIX = "hugegraph_llm_"
 _VALID_MILVUS_CHARS = re.compile(r"^[A-Za-z0-9_]+$")
+_TYPED_PROPERTY_PREFIX = "__hg_typed_v1__:"
 
 
 def _sanitize_collection_name(*name: str) -> str:
@@ -123,16 +124,35 @@ class MilvusVectorIndex(VectorStoreBase):
         self.collection.flush()
 
     def _deserialize_property(self, prop) -> str:
-        """Encode properties as type-preserving JSON so numeric-looking strings round-trip faithfully."""
-        return json.dumps(prop, ensure_ascii=False)
+        """Encode properties with an explicit typed prefix so numeric and string IDs never collide."""
+        return _TYPED_PROPERTY_PREFIX + json.dumps(prop, ensure_ascii=False)
 
     def _serialize_property(self, prop: str):
-        """Decode type-preserving JSON properties; fall back verbatim for legacy unquoted strings."""
+        """Decode typed JSON properties; fall back cleanly for legacy unprefixed rows."""
+        if isinstance(prop, str) and prop.startswith(_TYPED_PROPERTY_PREFIX):
+            return json.loads(prop[len(_TYPED_PROPERTY_PREFIX) :])
         try:
             return json.loads(prop)
         except (json.JSONDecodeError, TypeError):
             # Legacy unquoted plain string stored by earlier versions.
             return prop
+
+    def _legacy_delete_candidate(self, prop: Any) -> str | None:
+        """Return a legacy unprefixed storage key only when unambiguous and disjoint from typed rows."""
+        if isinstance(prop, str):
+            raw = prop
+        elif isinstance(prop, (dict, list)):
+            raw = json.dumps(prop, ensure_ascii=False)
+        else:
+            raw = str(prop)
+        if raw.startswith(_TYPED_PROPERTY_PREFIX):
+            return None
+        # Only delete a legacy unprefixed row if legacy decoding maps that exact raw string
+        # back to the same value AND Python type (e.g., never delete legacy '123' when removing str "123").
+        decoded = self._serialize_property(raw)
+        if type(decoded) is type(prop) and decoded == prop:
+            return raw
+        return None
 
     def add(self, vectors: List[List[float]], props: List[Any]):
         if len(vectors) == 0:
@@ -163,8 +183,9 @@ class MilvusVectorIndex(VectorStoreBase):
             remove_num = 0
             for prop in props:
                 candidates = [self._deserialize_property(prop)]
-                if isinstance(prop, str) and prop not in candidates:
-                    candidates.append(prop)
+                legacy_candidate = self._legacy_delete_candidate(prop)
+                if legacy_candidate is not None and legacy_candidate not in candidates:
+                    candidates.append(legacy_candidate)
                 for serialized in candidates:
                     expr = f"property == {json.dumps(serialized, ensure_ascii=False)}"
                     res = self.collection.delete(expr)

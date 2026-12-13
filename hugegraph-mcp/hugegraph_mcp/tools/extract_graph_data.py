@@ -156,16 +156,22 @@ def extract_graph_data(
         actor = get_current_actor() or default_stdio_actor()
         owner_key = actor.principal_key
         tenant = actor.tenant
+        from hugegraph_mcp.target_context import artifact_target_fingerprint
+
+        target_graph: dict[str, Any] = {
+            "deployment": cfg.deployment_id,
+            "graph": cfg.graph,
+            "graphspace": cfg.graphspace or "DEFAULT",
+        }
+        target_fingerprint = artifact_target_fingerprint(cfg.url)
+        if target_fingerprint is not None:
+            target_graph["target_fingerprint"] = target_fingerprint
         try:
             manifest = get_default_artifact_store(cfg).put(
                 encoded_response,
                 owner_key=owner_key,
                 tenant=tenant,
-                target_graph={
-                    "deployment": cfg.deployment_id,
-                    "graph": cfg.graph,
-                    "graphspace": cfg.graphspace or "DEFAULT",
-                },
+                target_graph=target_graph,
                 kind="extraction_result",
                 schema_fingerprint=(
                     schema_ref.get("fingerprint") or schema_ref.get("sha256") if isinstance(schema_ref, dict) else None

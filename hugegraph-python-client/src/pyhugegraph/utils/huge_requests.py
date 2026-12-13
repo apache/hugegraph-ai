@@ -529,6 +529,23 @@ class HGraphSession:
             for var, token in reversed(tokens):
                 var.reset(token)
 
+    def _is_method_retryable(self, url: str, method: str) -> bool:
+        """Return whether the configured retry policy permits status retries for ``method``."""
+        upper_method = method.upper()
+        allowed: Any = Retry.DEFAULT_ALLOWED_METHODS
+        get_adapter = getattr(self._session, "get_adapter", None)
+        if callable(get_adapter):
+            try:
+                adapter = get_adapter(url)
+                max_retries = getattr(adapter, "max_retries", None)
+                if isinstance(max_retries, Retry):
+                    allowed = max_retries.allowed_methods
+            except Exception:
+                pass
+        if allowed is None or allowed is False:
+            return True
+        return upper_method in {str(item).upper() for item in allowed}
+
     def request(
         self,
         path: str,
@@ -595,7 +612,8 @@ class HGraphSession:
         deadline_token = _REQUEST_DEADLINE.set(effective_deadline) if effective_deadline is not None else None
         guarded_token = _REQUEST_GUARDED.set(guarded)
         try:
-            max_status_attempts = (max(0, int(self._retries)) + 1) if (guarded and effective_retries) else 1
+            method_retryable = self._is_method_retryable(url, method) if (guarded and effective_retries) else False
+            max_status_attempts = (max(0, int(self._retries)) + 1) if method_retryable else 1
             retry_statuses = set(self._status_forcelist or ())
             response: requests.Response
             for status_attempt in range(max_status_attempts):
@@ -646,8 +664,7 @@ class HGraphSession:
                     )
 
                 if (
-                    guarded
-                    and effective_retries
+                    method_retryable
                     and status_attempt + 1 < max_status_attempts
                     and response.status_code in retry_statuses
                 ):

@@ -15,12 +15,48 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from hugegraph_mcp.config import MCPConfig, get_effective_config
 from hugegraph_mcp.write_plan import GraphTarget, WritePlan
+
+
+def normalize_physical_graph_url(raw_url: str | None) -> str | None:
+    """Return a canonical, credential-free physical backend URL or None if unusable."""
+    if not isinstance(raw_url, str):
+        return None
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return None
+    candidate = cleaned if "://" in cleaned else f"http://{cleaned}"
+    try:
+        parsed = urlsplit(candidate)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if not scheme or not hostname:
+        return None
+    host = hostname.lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    netloc = host if (port is None or default_port) else f"{host}:{port}"
+    path = parsed.path.rstrip("/")
+    return f"{scheme}://{netloc}{path}"
+
+
+def artifact_target_fingerprint(raw_url: str | None) -> str | None:
+    """Return a credential-free SHA-256 fingerprint of the physical backend URL."""
+    normalized = normalize_physical_graph_url(raw_url)
+    if normalized is None:
+        return None
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)

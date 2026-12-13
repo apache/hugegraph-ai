@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Tests for MilvusVectorIndex type-preserving VID property serialization (Qodo #11)."""
+"""Tests for MilvusVectorIndex type-preserving VID property serialization and deletion."""
 
 from __future__ import annotations
 
@@ -84,6 +84,7 @@ def test_milvus_property_roundtrip_preserves_numeric_and_json_like_string_ids(mi
         "true",
         "null",
         "1:alice",
+        "__hg_typed_v1__:123",
         {"label": "person", "id": "123"},
     ]
     for sample in samples:
@@ -96,11 +97,18 @@ def test_milvus_property_roundtrip_preserves_numeric_and_json_like_string_ids(mi
     assert idx._serialize_property("1:legacy_plain_vid") == "1:legacy_plain_vid"
 
 
-def test_milvus_remove_deletes_both_typed_and_legacy_unquoted_string_rows(milvus_vector_index_cls):
+def test_milvus_remove_string_id_preserves_distinct_numeric_id_and_handles_legacy_rows(milvus_vector_index_cls):
     idx = object.__new__(milvus_vector_index_cls)
-    deleted_exprs: list[str] = []
+    rows: list[dict[str, object]] = []
 
     class _FakeCollection:
+        @property
+        def num_entities(self) -> int:
+            return len(rows)
+
+        def insert(self, entities: list[dict[str, object]]):
+            rows.extend(entities)
+
         def load(self):
             return None
 
@@ -110,15 +118,45 @@ def test_milvus_remove_deletes_both_typed_and_legacy_unquoted_string_rows(milvus
         def flush(self):
             return None
 
+        def query(self, expr: str, output_fields: list[str]):
+            assert expr == 'property != ""'
+            assert output_fields == ["property"]
+            return [{"property": r["property"]} for r in rows]
+
         def delete(self, expr: str):
-            deleted_exprs.append(expr)
+            prefix = "property == "
+            assert expr.startswith(prefix)
+            target = json.loads(expr[len(prefix) :])
+            before = len(rows)
+            rows[:] = [r for r in rows if r["property"] != target]
             res = MagicMock()
-            res.delete_count = 1
+            res.delete_count = before - len(rows)
             return res
 
     idx.collection = _FakeCollection()
-    removed = idx.remove(["123", 456])
-    assert removed == 3  # "123" checks typed '"123"' and legacy '123'; int 456 checks '456'
-    assert f"property == {json.dumps(json.dumps('123'))}" in deleted_exprs
-    assert f"property == {json.dumps('123')}" in deleted_exprs
-    assert f"property == {json.dumps('456')}" in deleted_exprs
+    # Store typed string "123", typed int 123, and prefix-like string "__hg_typed_v1__:123".
+    idx.add(
+        [[1.0, 0.0], [0.0, 1.0], [0.5, 0.5]],
+        ["123", 123, "__hg_typed_v1__:123"],
+    )
+    # Also seed a legacy unprefixed plain string row.
+    rows.append({"embedding": [0.2, 0.8], "property": "1:legacy_plain_vid", "original_id": 99})
+
+    # Deleting string "123" MUST remove only string "123" and leave numeric 123 untouched.
+    assert idx.remove(["123"]) == 1
+    remaining = idx.get_all_properties()
+    assert any(type(v) is int and v == 123 for v in remaining)
+    assert not any(type(v) is str and v == "123" for v in remaining)
+    assert any(type(v) is str and v == "__hg_typed_v1__:123" for v in remaining)
+    assert any(type(v) is str and v == "1:legacy_plain_vid" for v in remaining)
+
+    # Deleting prefix-shaped string MUST NOT touch numeric 123 either.
+    assert idx.remove(["__hg_typed_v1__:123"]) == 1
+    remaining_after_prefix = idx.get_all_properties()
+    assert any(type(v) is int and v == 123 for v in remaining_after_prefix)
+    assert not any(type(v) is str and v == "__hg_typed_v1__:123" for v in remaining_after_prefix)
+
+    # Deleting an unambiguous legacy plain string removes the legacy row cleanly.
+    assert idx.remove(["1:legacy_plain_vid"]) == 1
+    assert idx.get_all_properties() == [123]
+    assert type(idx.get_all_properties()[0]) is int

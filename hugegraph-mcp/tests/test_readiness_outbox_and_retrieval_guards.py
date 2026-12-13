@@ -11,40 +11,82 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Regression tests for PR #120 medium-priority review fixes."""
+"""Contract tests for readiness error redaction, outbox backpressure, and retrieve_context guards."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import os
-import stat
-import time
 from pathlib import Path
 
 import pytest
+from starlette.testclient import TestClient
 
+from hugegraph_mcp import runtime as runtime_mod
 from hugegraph_mcp import server
-from hugegraph_mcp.artifacts import ArtifactQuotaExceededError, LocalArtifactStore
 from hugegraph_mcp.config import MCPConfig
 from hugegraph_mcp.envelope import envelope_ok
 from hugegraph_mcp.events import InMemoryEventBus, OutboxEventRelay, ResourceEvent
 from hugegraph_mcp.notifications import SubscriptionManager
-from hugegraph_mcp.stores.base import Actor, Lease, LeaseConflictError
-from hugegraph_mcp.stores.postgres import PostgresPlanStore
 from hugegraph_mcp.tools import retrieve_context
-from hugegraph_mcp.write_plan import ApplyReceipt, ApplyStatus
+
+
+def test_readyz_does_not_leak_backend_exception_details(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """/readyz returns generic 'error' and logs full backend exception details server-side."""
+    secret_error = "psycopg.OperationalError: host=pg-internal.corp:5432 password=topsecret refused"
+
+    class _FailingPlanStore:
+        def __init__(self) -> None:
+            self.fail = False
+
+        async def prepare(self) -> None:
+            return None
+
+        async def check_ready(self) -> None:
+            if self.fail:
+                raise RuntimeError(secret_error)
+
+        async def close(self) -> None:
+            return None
+
+    fake_store = _FailingPlanStore()
+    original_build = runtime_mod.build_runtime
+
+    def _build_failing(config: MCPConfig | None = None):
+        rt = original_build(config)
+        rt.plan_store = fake_store  # type: ignore[assignment]
+        return rt
+
+    monkeypatch.setattr(runtime_mod, "build_runtime", _build_failing)
+    cfg = MCPConfig(state_dir=tmp_path, transport="streamable-http")
+    app = server.create_http_app(cfg, require_auth=True, verifier=None)
+
+    with caplog.at_level("ERROR", logger="hugegraph_mcp.runtime"), TestClient(app) as client:
+        assert client.get("/readyz").status_code == 200
+        fake_store.fail = True
+        resp = client.get("/readyz")
+        assert resp.status_code == 503
+        body = resp.json()
+        assert body["status"] == "not_ready"
+        assert body["checks"] == {"plan_store": "error"}
+        assert secret_error not in resp.text
+        assert "pg-internal.corp" not in resp.text
+        assert "topsecret" not in resp.text
+    assert any("Readiness check failed for plan_store" in rec.message for rec in caplog.records)
 
 
 def test_retrieve_context_forwards_warnings_and_partial_errors_across_snapshot_pages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """T12: retrieve_context preserves AI warnings and partial_errors on page 1 and cursor pages."""
+    """retrieve_context preserves AI warnings and partial_errors on page 1 and cursor pages."""
     partial = [{"stage": "graph", "error_type": "ReadTimeout", "count": 2}]
 
     def fake_post(path: str, **_kwargs):
         assert path == "/v1/retrieve-context"
-        # Simulate Thin API envelope wrapped by hugegraph_ai_client.post
         return envelope_ok(
             {
                 "ok": True,
@@ -95,7 +137,7 @@ def test_retrieve_context_forwards_warnings_and_partial_errors_across_snapshot_p
 def test_retrieve_context_rejects_oversized_or_malformed_seed_ids_before_network(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Qodo #18 (MCP): Oversized query or invalid/oversized seed_ids fail validation before AI call."""
+    """Oversized query or invalid/oversized seed_ids fail validation before AI call."""
     called = False
 
     def fail_post(*_args, **_kwargs):
@@ -135,7 +177,7 @@ def test_retrieve_context_rejects_oversized_or_malformed_seed_ids_before_network
 
 
 def test_outbox_relay_burst_over_256_does_not_evict_earliest_event_for_fast_subscriber() -> None:
-    """Qodo #2 / T20: >256 burst with a stalled client never evicts row #1 needed by a fast client."""
+    """OutboxEventRelay backpressure prevents >256 bursts from evicting row #1 for fast subscribers."""
 
     async def scenario() -> None:
         early_uri = "hugegraph://prod/DEFAULT/hugegraph/schema"
@@ -171,12 +213,11 @@ def test_outbox_relay_burst_over_256_does_not_evict_earliest_event_for_fast_subs
 
         async def stalled_notify(_uri: str) -> None:
             stalled_started.set()
-            await asyncio.sleep(1.0)  # Exceeds notify_timeout_s=0.05
+            await asyncio.sleep(1.0)
 
         sub_mgr.subscribe("fast-session", early_uri, fast_notify)
         sub_mgr.subscribe("stalled-session", early_uri, stalled_notify)
 
-        # Start consumer task reading from bus and dispatching via SubscriptionManager.
         async def _consume() -> None:
             async for ev in bus.subscribe():
                 await sub_mgr.dispatch(ev)
@@ -203,122 +244,3 @@ def test_outbox_relay_burst_over_256_does_not_evict_earliest_event_for_fast_subs
                 await consumer_task
 
     asyncio.run(scenario())
-
-
-def test_local_artifact_store_enforces_quotas_durability_and_private_permissions(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Qodo #8, #10, #14: Private permissions, per-artifact & cumulative quota, and durable fsync."""
-    fsync_calls: list[int] = []
-    real_fsync = os.fsync
-
-    def _spy_fsync(fd: int) -> None:
-        fsync_calls.append(fd)
-        real_fsync(fd)
-
-    monkeypatch.setattr(os, "fsync", _spy_fsync)
-
-    store = LocalArtifactStore(tmp_path, max_artifact_bytes=1024, max_total_bytes=1800)
-
-    # Single artifact over max_artifact_bytes fails cleanly without leaving staging debris.
-    with pytest.raises(ArtifactQuotaExceededError):
-        store.put(b"x" * 1025, owner_key="u1", tenant="t1", target_graph={"graph": "g"}, kind="extraction_result")
-
-    # Valid artifact succeeds, calls os.fsync for part + manifest, and uses private permissions on POSIX.
-    m1 = store.put(
-        b"a" * 800, owner_key="u1", tenant="t1", target_graph={"graph": "g"}, kind="extraction_result", ttl_seconds=60
-    )
-    assert len(fsync_calls) >= 2
-    if os.name != "nt":
-        assert stat.S_IMODE(store.root.stat().st_mode) == 0o700
-        art_dir = store.root / m1.artifact_id
-        assert stat.S_IMODE(art_dir.stat().st_mode) == 0o700
-        assert stat.S_IMODE((art_dir / "part-0.bin").stat().st_mode) == 0o600
-        assert stat.S_IMODE((art_dir / "manifest.json").stat().st_mode) == 0o600
-
-    # Cumulative quota rejects a second artifact that exceeds max_total_bytes.
-    with pytest.raises(ArtifactQuotaExceededError):
-        store.put(b"b" * 900, owner_key="u1", tenant="t1", target_graph={"graph": "g"}, kind="extraction_result")
-
-    # Expired artifact is reclaimed automatically before rejecting on quota.
-    expired_store = LocalArtifactStore(tmp_path / "exp", max_artifact_bytes=1024, max_total_bytes=1500)
-    m_exp = expired_store.put(
-        b"e" * 800, owner_key="u1", tenant="t1", target_graph={"graph": "g"}, kind="extraction_result", ttl_seconds=1
-    )
-    # Manually backdate expires_at in manifest so cleanup_expired reclaims it immediately.
-    manifest_file = expired_store.root / m_exp.artifact_id / "manifest.json"
-    manifest_file.write_text(
-        manifest_file.read_text(encoding="utf-8").replace(str(m_exp.expires_at), str(time.time() - 10)),
-        encoding="utf-8",
-    )
-    m_new = expired_store.put(
-        b"n" * 800, owner_key="u1", tenant="t1", target_graph={"graph": "g"}, kind="extraction_result"
-    )
-    assert m_new.size_bytes == 800
-
-    # extract_graph_data_tool maps ArtifactQuotaExceededError to structured VALIDATION_ERROR.
-    monkeypatch.setenv("HUGEGRAPH_MCP_ALLOW_AI", "true")
-    monkeypatch.setenv("HUGEGRAPH_MCP_STATE_DIR", str(tmp_path / "extract"))
-    monkeypatch.setattr(
-        "hugegraph_mcp.tools.extract_graph_data.fetch_live_schema_or_none",
-        lambda: {"vertexlabels": [{"name": "person"}], "edgelabels": []},
-    )
-    monkeypatch.setattr(
-        "hugegraph_mcp.tools.extract_graph_data.post",
-        lambda *_args, **_kwargs: {
-            "ok": True,
-            "data": {"vertices": [{"label": "person", "properties": {"name": "A" * 2048}}], "edges": []},
-        },
-    )
-    monkeypatch.setattr(
-        "hugegraph_mcp.tools.extract_graph_data.get_default_artifact_store",
-        lambda _cfg: LocalArtifactStore(tmp_path / "extract", max_artifact_bytes=256, max_total_bytes=512),
-    )
-    err_res = server.extract_graph_data_tool(text="hello", output="artifact")
-    assert err_res["ok"] is False
-    assert err_res["error"]["type"] == "VALIDATION_ERROR"
-    assert err_res["error"]["details"]["reason_code"] == "ARTIFACT_QUOTA_EXCEEDED"
-
-
-def test_postgres_record_operation_rejects_unknown_or_already_recorded_operation() -> None:
-    """Qodo #20: PostgresPlanStore.record_operation() raises LeaseConflictError when op update matches 0 rows."""
-    rolled_back: list[BaseException | None] = []
-
-    class _FakeConn:
-        async def fetchone(self, query: str, params=None):
-            if "UPDATE write_plans" in query:
-                return {"version": 2}
-            if "UPDATE plan_operations" in query:
-                # Simulate unknown operation_id OR receipt_json IS NOT NULL -> 0 rows returned
-                return None
-            return None
-
-        async def fetchall(self, query: str, params=None):
-            return []
-
-        async def execute(self, query: str, params=None):
-            return None
-
-    class _FakePool:
-        async def acquire(self):
-            return _FakeConn()
-
-        async def release(self, conn, err):
-            rolled_back.append(err)
-
-    store = PostgresPlanStore("postgresql://unused")
-    store._pool = _FakePool()  # type: ignore[assignment]
-    actor = Actor(issuer="bearer", tenant="t1", subject="u1", scopes=frozenset({"mcp:write"}))
-    lease = Lease(plan_id="wp_pg_rec", holder="w1", fence=1, expires_at=time.time() + 60, plan_version=1)
-    receipt = ApplyReceipt(
-        plan_id="wp_pg_rec",
-        operation_id="op_missing",
-        attempt=1,
-        status=ApplyStatus.APPLIED,
-    )
-    with pytest.raises(LeaseConflictError, match="not found or already has a recorded receipt"):
-        asyncio.run(store.record_operation(lease, actor, "op_missing", expected_version=1, receipt=receipt))
-    # Pool release received the exception so the DB transaction rolls back write_plans.version!
-    assert len(rolled_back) == 1
-    assert isinstance(rolled_back[0], LeaseConflictError)

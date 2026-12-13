@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Regression tests for HGraphSession bounded HTTP guard edge cases (PR #120)."""
+"""Regression tests for HGraphSession bounded HTTP guard edge cases."""
 
 from __future__ import annotations
 
@@ -236,6 +236,55 @@ def test_deadline_only_request_advertises_supported_accept_encoding():
                 )
             assert res2 == {"ok": True}
             assert seen_accept[-1] == "identity"
+        finally:
+            sess.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_guarded_post_does_not_retry_on_retryable_status():
+    """Guarded status retries must respect retry policy allowed_methods and never replay POST writes."""
+    post_attempts = {"count": 0}
+
+    class _Post502Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            post_attempts["count"] += 1
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 0:
+                self.rfile.read(length)
+            body = b'{"message":"bad gateway"}'
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server, _thread = _start_server(_Post502Handler)
+    try:
+        host, port = server.server_address
+        cfg = HGraphConfig(
+            url=f"http://{host}:{port}",
+            username="",
+            password="",
+            graph_name="hugegraph",
+            graphspace="DEFAULT",
+            timeout=(2, 5),
+        )
+        sess = HGraphSession(cfg, retries=2, backoff_factor=0.01)
+        try:
+            with sess.request_guard(max_response_bytes=4096, deadline_seconds=5.0):
+                resp = sess.request(
+                    "graphs/hugegraph/graph/vertices",
+                    method="POST",
+                    json={"label": "person", "properties": {"name": "Alice"}},
+                    validator=lambda r, **_kw: r,
+                )
+            assert resp.status_code == 502
+            assert post_attempts["count"] == 1
         finally:
             sess.close()
     finally:

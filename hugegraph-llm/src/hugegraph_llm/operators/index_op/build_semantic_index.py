@@ -332,6 +332,45 @@ def read_vid_index_meta(
     return data
 
 
+def _write_rebuilding_vid_index_meta(
+    graph_name: str,
+    graph_space: Optional[str],
+    *,
+    graph_url: Any = _UNSET_GRAPH_URL,
+    backend: Optional[str] = None,
+    embed_dim: Optional[int] = None,
+) -> None:
+    """Persist a fail-closed rebuilding marker (index_generation=0) before replacing a remote index."""
+    space = effective_graphspace(graph_space)
+    effective_url = _resolve_expected_graph_url(graph_url)
+    parts = vid_index_name_parts(graph_name, space, graph_url=effective_url)
+    meta = {
+        "graph": graph_name,
+        "graphspace": space,
+        "graph_url": effective_url,
+        "backend": backend,
+        "embed_dim": embed_dim,
+        "index_generation": 0,
+        "status": "rebuilding",
+        "refreshed_at": None,
+    }
+    meta_dir = os.path.join(resource_path, *parts)
+    os.makedirs(meta_dir, exist_ok=True)
+    meta_file = os.path.join(meta_dir, _VID_META_FILE)
+    tmp_file = os.path.join(meta_dir, f".{_VID_META_FILE}.{os.getpid()}.{uuid4().hex}.tmp")
+    try:
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_file, meta_file)
+    except Exception:
+        if os.path.exists(tmp_file):
+            try:
+                os.remove(tmp_file)
+            except OSError:
+                pass
+        raise
+
+
 def _write_vid_index_meta(
     graph_name: str,
     graph_space: Optional[str],
@@ -518,15 +557,39 @@ class BuildSemanticIndex:
                     vids_to_process = self._extract_names(chunk_vids) if all_pk_flag else [str(v) for v in chunk_vids]
                     chunk_embeddings = asyncio.run(self._get_embeddings_parallel(vids_to_process))
                     precomputed_chunks.append((chunk_embeddings, chunk_vids))
-            # All scan & embedding steps succeeded; now safely replace the remote collection.
-            self._vector_index_class.clean(*self._index_parts)
-            _remove_vid_index_meta(self._graph_name, self._graph_space, graph_url=self._graph_url)
-            self.vid_index = self._vector_index_class.from_name(self._raw_dim, *self._index_parts)
-            added_count = 0
-            for chunk_embeddings, chunk_vids in precomputed_chunks:
-                self.vid_index.add(chunk_embeddings, chunk_vids)
-                added_count += len(chunk_vids)
-            self.vid_index.save_index_by_name(*self._index_parts)
+            # All scan & embedding steps succeeded; persist a fail-closed rebuilding sidecar before
+            # touching the remote collection and clean any partially uploaded collection on failure
+            # so neither local readers nor fresh replicas without a sidecar treat it as ready.
+            _write_rebuilding_vid_index_meta(
+                self._graph_name,
+                self._graph_space,
+                graph_url=self._graph_url,
+                backend=self._backend_name,
+                embed_dim=self._embed_dim,
+            )
+            try:
+                self._vector_index_class.clean(*self._index_parts)
+                self.vid_index = self._vector_index_class.from_name(self._raw_dim, *self._index_parts)
+                added_count = 0
+                for chunk_embeddings, chunk_vids in precomputed_chunks:
+                    self.vid_index.add(chunk_embeddings, chunk_vids)
+                    added_count += len(chunk_vids)
+                self.vid_index.save_index_by_name(*self._index_parts)
+            except Exception:
+                log.exception(
+                    "Remote VID index rebuild failed while publishing %s; cleaning partially populated collection.",
+                    "/".join(self._index_parts),
+                )
+                try:
+                    self._vector_index_class.clean(*self._index_parts)
+                except Exception:
+                    log.exception(
+                        "Failed to clean partially uploaded remote VID index %s; local rebuilding marker remains.",
+                        "/".join(self._index_parts),
+                    )
+                self.vid_index = None  # type: ignore[assignment]
+                self._pending_remote_rebuild = True
+                raise
             self._pending_remote_rebuild = False
             self._rebuilt_from_fresh = False
             meta = _write_vid_index_meta(

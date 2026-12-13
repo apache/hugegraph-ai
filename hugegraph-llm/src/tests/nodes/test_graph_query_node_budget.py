@@ -68,9 +68,9 @@ def test_subgraph_query_bounds_vids_and_paths():
     node, captured = make_node(client, 3, 3)
     result = node._subgraph_query({"match_vids": [f"v{i}" for i in range(10)]})
 
-    # Three paths total, one for each of the first three sorted vids.
-    assert len(client.gremlin_api.queries) == 4  # one vertex query + three neighbors
-    assert captured["paths"] == ["path-0", "path-0", "path-0"]
+    # The first neighbor returns all three budgeted paths.
+    assert len(client.gremlin_api.queries) == 2  # one vertex query + one neighbor
+    assert captured["paths"] == ["path-0", "path-1", "path-2"]
     assert result["graph_result"] == []
 
 
@@ -82,4 +82,4 @@ def test_unused_budget_goes_to_the_remaining_vids():
     # First vid yields 2, then each remaining vid gets up to 30: 92 total.
     assert len(captured["paths"]) == 92
     limits = [int(re.findall(r"\.limit\((\d+)\)", q)[-1]) for q in client.gremlin_api.queries[1:]]
-    assert limits == [25, 30, 30, 30]
+    assert limits == [30, 30, 30, 30]

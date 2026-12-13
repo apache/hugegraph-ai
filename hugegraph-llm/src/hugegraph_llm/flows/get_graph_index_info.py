@@ -17,13 +17,21 @@ import json
 
 from pycgraph import GPipeline
 
-from hugegraph_llm.config import huge_settings, index_settings
+from hugegraph_llm.config import huge_settings, index_settings, runtime_config_lock
 from hugegraph_llm.flows.common import BaseFlow
 from hugegraph_llm.models.embeddings.init_embedding import Embeddings
 from hugegraph_llm.nodes.hugegraph_node.fetch_graph_data import FetchGraphDataNode
 from hugegraph_llm.state.ai_state import WkFlowInput, WkFlowState
-from hugegraph_llm.utils.graph_index_migration import copy_legacy_faiss_index
-from hugegraph_llm.utils.graph_index_naming import graph_index_provenance, graph_vids_index_names
+from hugegraph_llm.utils.graph_index_migration import (
+    copy_legacy_faiss_index,
+    migrate_scoped_index_name,
+    verify_index_provenance,
+)
+from hugegraph_llm.utils.graph_index_naming import (
+    graph_index_provenance,
+    graph_vids_index_name_legacy,
+    graph_vids_index_names,
+)
 
 
 # pylint: disable=arguments-differ,keyword-arg-before-vararg
@@ -55,23 +63,28 @@ class GetGraphIndexInfoFlow(BaseFlow):
         try:
             vector_index_class = get_vector_index_class(index_settings.cur_vector_index)
             embedding = Embeddings().get_embedding()
-            index_names = graph_vids_index_names(
-                huge_settings.graph_name,
-                huge_settings.graph_space,
-                huge_settings.graph_url,
+            with runtime_config_lock:
+                graph_name = huge_settings.graph_name
+                graphspace = huge_settings.graph_space
+                graph_url = huge_settings.graph_url
+                verified_target = huge_settings.graph_index_legacy_adoption_target
+            index_names = graph_vids_index_names(graph_name, graphspace, graph_url)
+            provenance = graph_index_provenance(graph_name, graphspace, graph_url)
+            migrate_scoped_index_name(
+                graph_vids_index_name_legacy(graph_name, graphspace, graph_url),
+                index_names[0],
+                provenance,
             )
             copy_legacy_faiss_index(
                 vector_index_class,
                 index_names[0],
                 index_names[-1],
-                graph_index_provenance(
-                    huge_settings.graph_name,
-                    huge_settings.graph_space,
-                    huge_settings.graph_url,
-                ),
-                verified_target=huge_settings.graph_index_legacy_adoption_target,
+                provenance,
+                verified_target=verified_target,
             )
             index_name = index_names[0]
+            if not verify_index_provenance(index_name, provenance):
+                raise RuntimeError(f"Index {index_name} belongs to a different target")
             vector_index = vector_index_class.from_name(embedding.get_embedding_dim(), index_name, "graph_vids")
             graph_summary_info["vid_index"] = vector_index.get_vector_index_info()
         except Exception:  # pylint: disable=broad-except

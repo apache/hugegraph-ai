@@ -17,6 +17,7 @@
 
 from hugegraph_llm.utils.graph_index_naming import (
     graph_vids_index_name,
+    graph_vids_index_name_legacy,
     graph_vids_index_names,
 )
 
@@ -41,6 +42,14 @@ def test_index_name_is_scoped_by_graphspace_and_server():
     assert proxy_a != default_name
     assert other_loopback != default_name
     assert default_name.startswith("hugegraph_")
+    # The old eight-hex digest collided for these two hosts; the wider digest
+    # must keep them apart.
+    first = graph_vids_index_name("hugegraph", "DEFAULT", "http://server33340:8080")
+    second = graph_vids_index_name("hugegraph", "DEFAULT", "http://server82074:8080")
+    assert first != second
+    assert graph_vids_index_name_legacy(
+        "hugegraph", "DEFAULT", "http://server33340:8080"
+    ) == graph_vids_index_name_legacy("hugegraph", "DEFAULT", "http://server82074:8080")
 
 
 def test_index_names_include_legacy_name_for_cleanup():

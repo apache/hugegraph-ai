@@ -24,8 +24,17 @@ from hugegraph_llm.config import huge_settings
 from hugegraph_llm.indices.vector_index.base import VectorStoreBase
 from hugegraph_llm.models.embeddings.base import BaseEmbedding
 from hugegraph_llm.operators.hugegraph_op.schema_manager import SchemaManager
-from hugegraph_llm.utils.graph_index_migration import copy_legacy_faiss_index, write_index_provenance
-from hugegraph_llm.utils.graph_index_naming import graph_index_provenance, graph_vids_index_names
+from hugegraph_llm.utils.graph_index_migration import (
+    copy_legacy_faiss_index,
+    migrate_scoped_index_name,
+    verify_index_provenance,
+    write_index_provenance,
+)
+from hugegraph_llm.utils.graph_index_naming import (
+    graph_index_provenance,
+    graph_vids_index_name_legacy,
+    graph_vids_index_names,
+)
 from hugegraph_llm.utils.log import log
 
 
@@ -43,6 +52,11 @@ class BuildSemanticIndex:
             url = huge_settings.graph_url
         index_names = graph_vids_index_names(self.graph_name, graphspace, url)
         self.provenance = graph_index_provenance(self.graph_name, graphspace, url)
+        migrate_scoped_index_name(
+            graph_vids_index_name_legacy(self.graph_name, graphspace, url),
+            index_names[0],
+            self.provenance,
+        )
         copy_legacy_faiss_index(
             vector_index,
             index_names[0],
@@ -51,6 +65,8 @@ class BuildSemanticIndex:
             verified_target=huge_settings.graph_index_legacy_adoption_target,
         )
         self.index_name = index_names[0]
+        if not verify_index_provenance(self.index_name, self.provenance):
+            raise RuntimeError(f"Index {self.index_name} belongs to a different target")
         self.vid_index = vector_index.from_name(embedding.get_embedding_dim(), self.index_name, "graph_vids")
         write_index_provenance(self.index_name, self.provenance)
         self.embedding = embedding

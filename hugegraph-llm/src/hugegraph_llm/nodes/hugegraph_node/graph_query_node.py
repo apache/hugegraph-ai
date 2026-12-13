@@ -401,14 +401,13 @@ class GraphQueryNode(BaseNode):
             vertex_knowledge = self._format_graph_from_vertex(query_result=vertexes)
             paths: List[Any] = []
             # TODO: use generator or asyncio to speed up the query logic
-            for index, matched_vid in enumerate(matched_vids):
+            for matched_vid in matched_vids:
                 remaining = budget - len(paths)
                 if remaining <= 0:
                     break
-                # Recompute the share so a vertex with few paths leaves its
-                # unused budget to the remaining vertices.
-                per_vid = max(1, remaining // (len(matched_vids) - index))
-                limit = min(int(self._max_items), per_vid, remaining)
+                # A sparse vertex naturally leaves its unused budget to the
+                # following vertices; no fixed per-vertex share is reserved.
+                limit = min(int(self._max_items), remaining)
                 gremlin_query = VID_QUERY_NEIGHBOR_TPL.format(
                     keywords=f"'{matched_vid}'",
                     max_deep=self._max_deep,

@@ -59,6 +59,15 @@ def graph_vids_index_name(graph_name: str, graphspace: Optional[str], url: str) 
 
     space = str(graphspace or "").strip() or "DEFAULT"
     server = _normalize_server(url)
+    digest = hashlib.sha256(f"{space}|{server}".encode("utf-8")).hexdigest()[:32]
+    return f"{graph_name}_{digest}"
+
+
+def graph_vids_index_name_legacy(graph_name: str, graphspace: Optional[str], url: str) -> str:
+    """Return the pre-1.8 eight-hex scoped name used before the digest widened."""
+
+    space = str(graphspace or "").strip() or "DEFAULT"
+    server = _normalize_server(url)
     digest = hashlib.md5(f"{space}|{server}".encode("utf-8")).hexdigest()[:8]
     return f"{graph_name}_{digest}"
 

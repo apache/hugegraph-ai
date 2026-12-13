@@ -24,8 +24,16 @@ from pyhugegraph.client import PyHugeClient
 from hugegraph_llm.config import huge_settings, resource_path
 from hugegraph_llm.indices.vector_index.base import VectorStoreBase
 from hugegraph_llm.models.embeddings.base import BaseEmbedding
-from hugegraph_llm.utils.graph_index_migration import copy_legacy_faiss_index
-from hugegraph_llm.utils.graph_index_naming import graph_index_provenance, graph_vids_index_names
+from hugegraph_llm.utils.graph_index_migration import (
+    copy_legacy_faiss_index,
+    migrate_scoped_index_name,
+    verify_index_provenance,
+)
+from hugegraph_llm.utils.graph_index_naming import (
+    graph_index_provenance,
+    graph_vids_index_name_legacy,
+    graph_vids_index_names,
+)
 from hugegraph_llm.utils.log import log
 
 
@@ -55,14 +63,22 @@ class SemanticIdQuery:
             pwd = huge_settings.graph_pwd
             graphspace = huge_settings.graph_space
         index_names = graph_vids_index_names(graph_name, graphspace, url)
+        provenance = graph_index_provenance(graph_name, graphspace, url)
+        migrate_scoped_index_name(
+            graph_vids_index_name_legacy(graph_name, graphspace, url),
+            index_names[0],
+            provenance,
+        )
         copy_legacy_faiss_index(
             vector_index,
             index_names[0],
             index_names[1],
-            graph_index_provenance(graph_name, graphspace, url),
+            provenance,
             verified_target=huge_settings.graph_index_legacy_adoption_target,
         )
         index_name = index_names[0]
+        if not verify_index_provenance(index_name, provenance):
+            raise RuntimeError(f"Index {index_name} belongs to a different target")
         self.index_dir = str(os.path.join(resource_path, index_name, "graph_vids"))
         self.vector_index = vector_index.from_name(embedding.get_embedding_dim(), index_name, "graph_vids")
         self.embedding = embedding

@@ -97,6 +97,38 @@ def _cleanup_stale_temps(parent: Path, name: str) -> None:
             continue
 
 
+def migrate_scoped_index_name(old_scoped_name: str, new_scoped_name: str, provenance: Mapping[str, str]) -> bool:
+    """Rename an index built with the old short digest to the wider name."""
+
+    if old_scoped_name == new_scoped_name or not old_scoped_name:
+        return False
+    old = Path(resource_path) / old_scoped_name / "graph_vids"
+    new = Path(resource_path) / new_scoped_name / "graph_vids"
+    if new.exists() or not old.exists():
+        return False
+    recorded = _read_provenance(old)
+    if recorded is not None and not _matches(recorded, provenance):
+        log.warning("Skipped old scoped index %s: its provenance does not match", old_scoped_name)
+        return False
+    Path(resource_path).mkdir(parents=True, exist_ok=True)
+    try:
+        if new.parent.exists() and not any(new.parent.iterdir()):
+            new.parent.rmdir()
+        os.replace(old.parent, new.parent)
+    except OSError as error:
+        log.warning("Failed to rename old scoped index %s: %s", old_scoped_name, error)
+        return False
+    log.warning("Renamed old scoped index %s to %s", old_scoped_name, new_scoped_name)
+    return True
+
+
+def verify_index_provenance(scoped_name: str, provenance: Mapping[str, str]) -> bool:
+    """Reject a scoped index whose recorded target differs; missing is legacy."""
+
+    recorded = _read_provenance(Path(resource_path) / scoped_name / "graph_vids")
+    return recorded is None or _matches(recorded, provenance)
+
+
 def copy_legacy_faiss_index(
     vector_index_class: Any,
     scoped_name: str,

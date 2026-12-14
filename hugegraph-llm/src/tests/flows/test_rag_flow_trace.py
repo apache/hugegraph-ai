@@ -137,10 +137,9 @@ def test_generated_gremlin_is_kept_and_reset_on_the_workflow_state(monkeypatch):
 
 def test_schedule_runs_the_real_graph_only_flow_with_stubbed_nodes(monkeypatch):
     # Review asked for one path that builds the real flow and still returns
-    # both the answer and the trace. Node work is stubbed, including node_init
-    # so the unit tier never dials 127.0.0.1:8080; scheduling is not.
-    from pycgraph import CStatus
-
+    # both the answer and the trace. Node work is stubbed. node_init calls the
+    # base implementation so the state is copied, but subclass init that dials
+    # 127.0.0.1:8080 is not. Scheduling is not stubbed.
     from hugegraph_llm.flows import FlowName
     from hugegraph_llm.flows.scheduler import Scheduler
     from hugegraph_llm.nodes.common_node.merge_rerank_node import MergeRerankNode
@@ -152,8 +151,14 @@ def test_schedule_runs_the_real_graph_only_flow_with_stubbed_nodes(monkeypatch):
 
     calls = {"synthesize": 0}
 
-    def no_op_node_init(self):
-        return CStatus()
+    def keep_workflow_state(self):
+        # Subclass node_init opens a HugeGraph client. BaseNode.node_init only
+        # copies prepared_input.data_json into the workflow state, which is
+        # where include_trace is set. A no-op skips that copy, so post_deal
+        # drops the trace and the gremlin assertion cannot pass.
+        from hugegraph_llm.nodes.base_node import BaseNode
+
+        return BaseNode.node_init(self)
 
     def trace_only(self, data_json):
         # Retrieval nodes deliberately do not return answers, so the answer
@@ -172,7 +177,7 @@ def test_schedule_runs_the_real_graph_only_flow_with_stubbed_nodes(monkeypatch):
         MergeRerankNode,
     )
     for node_cls in (*retrieval_nodes, AnswerSynthesizeNode):
-        monkeypatch.setattr(node_cls, "node_init", no_op_node_init)
+        monkeypatch.setattr(node_cls, "node_init", keep_workflow_state)
     for node_cls in retrieval_nodes:
         monkeypatch.setattr(node_cls, "operator_schedule", trace_only)
     monkeypatch.setattr(AnswerSynthesizeNode, "operator_schedule", synthesize)
@@ -201,7 +206,13 @@ def test_rag_answer_returns_trace_as_the_fifth_element(monkeypatch):
 
         def schedule_flow(self, _flow_key, **kwargs):
             self.kwargs = kwargs
-            return dict(ANSWERS, **TRACE, include_trace=kwargs["include_trace"])
+            # rag_answer copies returned fields and does not blank answers the
+            # request flags turned off. Return only the enabled answer.
+            return {
+                "graph_only_answer": "graph",
+                **TRACE,
+                "include_trace": kwargs["include_trace"],
+            }
 
     scheduler = _RecordingScheduler()
     monkeypatch.setattr(
@@ -237,7 +248,7 @@ def test_rag_answer_keeps_the_four_tuple_by_default(monkeypatch):
     class _RecordingScheduler:
         def schedule_flow(self, _flow_key, **kwargs):
             assert kwargs["include_trace"] is False
-            return dict(ANSWERS, **TRACE)
+            return {"graph_only_answer": "graph", **TRACE}
 
     monkeypatch.setattr(
         rag_block.SchedulerSingleton,

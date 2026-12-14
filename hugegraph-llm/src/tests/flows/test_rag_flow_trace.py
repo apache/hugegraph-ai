@@ -137,7 +137,10 @@ def test_generated_gremlin_is_kept_and_reset_on_the_workflow_state(monkeypatch):
 
 def test_schedule_runs_the_real_graph_only_flow_with_stubbed_nodes(monkeypatch):
     # Review asked for one path that builds the real flow and still returns
-    # both the answer and the trace. Node work is stubbed; scheduling is not.
+    # both the answer and the trace. Node work is stubbed, including node_init
+    # so the unit tier never dials 127.0.0.1:8080; scheduling is not.
+    from pycgraph import CStatus
+
     from hugegraph_llm.flows import FlowName
     from hugegraph_llm.flows.scheduler import Scheduler
     from hugegraph_llm.nodes.common_node.merge_rerank_node import MergeRerankNode
@@ -147,20 +150,32 @@ def test_schedule_runs_the_real_graph_only_flow_with_stubbed_nodes(monkeypatch):
     from hugegraph_llm.nodes.llm_node.answer_synthesize_node import AnswerSynthesizeNode
     from hugegraph_llm.nodes.llm_node.keyword_extract_node import KeywordExtractNode
 
-    payload = dict(ANSWERS, **TRACE)
+    calls = {"synthesize": 0}
 
-    def operator_schedule(self, data_json):
-        return payload
+    def no_op_node_init(self):
+        return CStatus()
 
-    for node_cls in (
+    def trace_only(self, data_json):
+        # Retrieval nodes deliberately do not return answers, so the answer
+        # assertion below can only pass if AnswerSynthesizeNode actually ran.
+        return dict(TRACE)
+
+    def synthesize(self, data_json):
+        calls["synthesize"] += 1
+        return dict(TRACE, **ANSWERS)
+
+    retrieval_nodes = (
         KeywordExtractNode,
         SemanticIdQueryNode,
         SchemaNode,
         GraphQueryNode,
         MergeRerankNode,
-        AnswerSynthesizeNode,
-    ):
-        monkeypatch.setattr(node_cls, "operator_schedule", operator_schedule)
+    )
+    for node_cls in (*retrieval_nodes, AnswerSynthesizeNode):
+        monkeypatch.setattr(node_cls, "node_init", no_op_node_init)
+    for node_cls in retrieval_nodes:
+        monkeypatch.setattr(node_cls, "operator_schedule", trace_only)
+    monkeypatch.setattr(AnswerSynthesizeNode, "operator_schedule", synthesize)
 
     res = Scheduler().schedule_flow(
         FlowName.RAG_GRAPH_ONLY,
@@ -168,10 +183,83 @@ def test_schedule_runs_the_real_graph_only_flow_with_stubbed_nodes(monkeypatch):
         graph_only_answer=True,
         include_trace=True,
     )
+    assert calls["synthesize"] == 1
     assert res["graph_only_answer"] == "graph"
     assert res["gremlin"] == "g.V().limit(1)"
     assert res["keywords"] == ["alice"]
     assert res["include_trace"] is True
+
+
+def test_rag_answer_returns_trace_as_the_fifth_element(monkeypatch):
+    # The /rag endpoint path: TRACE_FIELDS filtering and the 5-tuple return
+    # are the parts that used to silently disagree with the graph response.
+    from hugegraph_llm.demo.rag_demo import rag_block
+
+    class _RecordingScheduler:
+        def __init__(self):
+            self.kwargs = None
+
+        def schedule_flow(self, _flow_key, **kwargs):
+            self.kwargs = kwargs
+            return dict(ANSWERS, **TRACE, include_trace=kwargs["include_trace"])
+
+    scheduler = _RecordingScheduler()
+    monkeypatch.setattr(
+        rag_block.SchedulerSingleton,
+        "get_instance",
+        classmethod(lambda _cls: scheduler),
+    )
+
+    result = rag_block.rag_answer(
+        text="who is alice",
+        raw_answer=False,
+        vector_only_answer=False,
+        graph_only_answer=True,
+        graph_vector_answer=False,
+        graph_ratio=0.5,
+        rerank_method="bleu",
+        near_neighbor_first=False,
+        custom_related_information="",
+        answer_prompt="",
+        keywords_extract_prompt="",
+        include_trace=True,
+    )
+
+    assert scheduler.kwargs["include_trace"] is True
+    assert len(result) == 5
+    assert result[:4] == ("", "", "graph", "")
+    assert result[4] == {key: TRACE[key] for key in rag_block.TRACE_FIELDS}
+
+
+def test_rag_answer_keeps_the_four_tuple_by_default(monkeypatch):
+    from hugegraph_llm.demo.rag_demo import rag_block
+
+    class _RecordingScheduler:
+        def schedule_flow(self, _flow_key, **kwargs):
+            assert kwargs["include_trace"] is False
+            return dict(ANSWERS, **TRACE)
+
+    monkeypatch.setattr(
+        rag_block.SchedulerSingleton,
+        "get_instance",
+        classmethod(lambda _cls: _RecordingScheduler()),
+    )
+
+    result = rag_block.rag_answer(
+        text="who is alice",
+        raw_answer=False,
+        vector_only_answer=False,
+        graph_only_answer=True,
+        graph_vector_answer=False,
+        graph_ratio=0.5,
+        rerank_method="bleu",
+        near_neighbor_first=False,
+        custom_related_information="",
+        answer_prompt="",
+        keywords_extract_prompt="",
+    )
+
+    assert result == ("", "", "graph", "")
 
 
 def test_graph_only_recall_only_mode_still_returns_the_state():

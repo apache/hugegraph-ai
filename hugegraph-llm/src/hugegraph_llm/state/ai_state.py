@@ -140,7 +140,7 @@ class WkFlowInput(GParam):
         self.examples = None
         self.is_graph_rag_recall = False
         self.is_vector_only = False
-        self.include_trace = None
+        self.include_trace = False
 
 
 class WkFlowState(GParam):

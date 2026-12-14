@@ -21,7 +21,7 @@ from typing import Optional
 from pyhugegraph.client import PyHugeClient
 
 from hugegraph_llm.config import huge_settings
-from hugegraph_llm.utils.gremlin_policy import gremlin_readonly_rejection_reason
+from hugegraph_llm.utils.gremlin_guard import gremlin_readonly_rejection_reason
 
 
 class GraphIndex:

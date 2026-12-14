@@ -630,7 +630,7 @@ def classify_gremlin_read_safety(gremlin_query: str) -> GremlinClassification:
 
 @dataclass(frozen=True)
 class GremlinDecision:
-    """Gremlin 安全检查的结构化决策。"""
+    """Structured decision returned by the Gremlin read-only policy."""
 
     allowed: bool
     classification: GremlinClassification
@@ -643,7 +643,7 @@ class GremlinPolicy:
     """Read-only policy shared by HugeGraph-AI Gremlin execution paths."""
 
     def check_read(self, gremlin_query: str) -> GremlinDecision:
-        """检查 Gremlin 查询是否允许作为只读查询执行。"""
+        """Decide whether a Gremlin query may run as a read-only query."""
         classification = classify_gremlin_read_safety(gremlin_query)
 
         if classification == "safe":
@@ -682,5 +682,5 @@ _policy = GremlinPolicy()
 
 
 def check_gremlin_read(gremlin_query: str) -> GremlinDecision:
-    """便捷函数：使用默认策略检查 Gremlin 查询。"""
+    """Check a Gremlin query with the module-level default policy."""
     return _policy.check_read(gremlin_query)

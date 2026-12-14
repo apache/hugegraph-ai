@@ -17,6 +17,7 @@
 
 """Encode values as safe Gremlin literals for string-built traversals."""
 
+import math
 from typing import Any
 
 
@@ -32,6 +33,10 @@ def gremlin_literal(value: Any) -> str:
 
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return "Double.NaN"
+        return "Double.POSITIVE_INFINITY" if value > 0 else "Double.NEGATIVE_INFINITY"
     if isinstance(value, (int, float)):
         return repr(value)
     if isinstance(value, str):

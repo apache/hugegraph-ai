@@ -26,6 +26,12 @@ def test_gremlin_literal_escapes_quotes_and_backslashes():
     assert gremlin_literal("a\nb") == "'a\\nb'"
 
 
+def test_gremlin_literal_encodes_non_finite_floats():
+    assert gremlin_literal(float("nan")) == "Double.NaN"
+    assert gremlin_literal(float("inf")) == "Double.POSITIVE_INFINITY"
+    assert gremlin_literal(float("-inf")) == "Double.NEGATIVE_INFINITY"
+
+
 def test_gremlin_literal_list_escapes_each_value():
     assert gremlin_literal_list(["a'", "b\\"]) == "['a\\'','b\\\\']"
 

@@ -25,7 +25,7 @@ export HUGEGRAPH_MCP_READONLY=true
 uvx hugegraph-mcp@1.8.0
 ```
 
-进程通过 stdout 提供 MCP JSON-RPC。除非明确需要受控写入，请保持 `HUGEGRAPH_MCP_READONLY=true`。不设置 `HUGEGRAPH_MCP_TOOLSET` 即使用默认 `core` 工具集。需要 10 工具的兼容工具集时使用 `legacy`；从 `1.7.1` 升级请参考下文的工具集命名与迁移说明。
+进程默认通过 stdout 提供 MCP JSON-RPC。除非明确需要受控写入，请保持 `HUGEGRAPH_MCP_READONLY=true`。不设置 `HUGEGRAPH_MCP_TOOLSET` 即使用默认 `core` 工具集。需要 10 工具的兼容工具集时使用 `legacy`；从 `1.7.1` 升级请参考下文的工具集命名与迁移说明。
 
 支持 JSON Server 配置的 MCP 客户端可使用：
 
@@ -46,6 +46,25 @@ uvx hugegraph-mcp@1.8.0
   }
 }
 ```
+
+## 可选的只读 Streamable HTTP
+
+保留上面的图连接设置，使用只读图账号。为单个受信任的本地应用启动独立进程，使用默认 core 工具集，关闭管理员模式和 AI。
+
+```bash
+export HUGEGRAPH_MCP_TRANSPORT=streamable-http
+export HUGEGRAPH_MCP_OAUTH_ISSUER=https://issuer.example.org
+export HUGEGRAPH_MCP_OAUTH_AUDIENCE=https://mcp.example.org/mcp
+export HUGEGRAPH_MCP_OAUTH_PUBLIC_KEY_FILE=/etc/hugegraph/issuer-public.pem
+uvx hugegraph-mcp@1.8.0
+```
+
+客户端连接 `http://127.0.0.1:8000/mcp`，每次请求通过 Authorization Bearer 传入由上述签发者签发的 RS256 JWT。
+令牌须包含匹配的受众、过期时间和 `hugegraph:read` 权限。进程启动时读取 RSA 公钥，更换公钥后需重启。
+HTTP 仅提供 `inspect_graph_tool`、`inspect_schema_tool` 和 `query_graph_data_tool`，共享同一图账号。服务无会话状态，不提供令牌签发、远程监听或多租户隔离。
+取消设置 `HUGEGRAPH_MCP_TRANSPORT` 并重启即可恢复 stdio。
+
+从源码运行时，在下方的开发环境中使用 `python -m hugegraph_mcp.server` 替代 uvx。停机可能中断正在执行的读取。
 
 ## 开发者说明
 
@@ -207,6 +226,11 @@ Schema 和图数据 dry-run 在操作数超过 200 或 payload 超过 1 MiB 时�
 | `HUGEGRAPH_USER` | `admin` | HugeGraph 用户名 |
 | `HUGEGRAPH_PASSWORD` | 空 | HugeGraph 密码 |
 | `HUGEGRAPH_MCP_TOOLSET` | `core` | `core` 或 `legacy`；空白或未知值导致启动失败 |
+| `HUGEGRAPH_MCP_TRANSPORT` | stdio | 选择 stdio 或 streamable-http |
+| `HUGEGRAPH_MCP_HTTP_PORT` | 8000 | 本机端口（1–65535） |
+| `HUGEGRAPH_MCP_OAUTH_ISSUER` | — | HTTP 必填，JWT 签发者 |
+| `HUGEGRAPH_MCP_OAUTH_AUDIENCE` | — | HTTP 必填，JWT 受众 |
+| `HUGEGRAPH_MCP_OAUTH_PUBLIC_KEY_FILE` | — | HTTP 必填，RSA 公钥文件（PEM） |
 | `HUGEGRAPH_MCP_READONLY` | `true` | 为 true 时禁止全部受控写入 |
 | `HUGEGRAPH_MCP_ALLOW_AI` | `false` | 是否允许调用 HugeGraph-AI |
 | `HUGEGRAPH_MCP_ADMIN_MODE` | `false` | 是否启用符合条件的管理/调试工具 |

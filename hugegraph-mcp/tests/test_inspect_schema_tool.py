@@ -11,6 +11,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import nullcontext
+
 import pytest
 
 from hugegraph_mcp.tools import inspect_schema as inspect_schema_module
@@ -51,7 +53,7 @@ def test_inspect_schema_summary(monkeypatch):
     monkeypatch.setattr(
         inspect_schema_module,
         "_schema_manager",
-        lambda: FakeSchemaManager(),
+        lambda: nullcontext(FakeSchemaManager()),
     )
 
     result = inspect_schema_module.inspect_schema(include_raw_schema=True)
@@ -67,7 +69,7 @@ def test_inspect_schema_filter_one_vertex_label(monkeypatch):
     monkeypatch.setattr(
         inspect_schema_module,
         "_schema_manager",
-        lambda: FakeSchemaManager(),
+        lambda: nullcontext(FakeSchemaManager()),
     )
 
     result = inspect_schema_module.inspect_schema(
@@ -81,7 +83,7 @@ def test_inspect_schema_filter_one_vertex_label(monkeypatch):
 
 
 def test_inspect_schema_omits_indexes_without_filter(monkeypatch):
-    monkeypatch.setattr(inspect_schema_module, "_schema_manager", FakeSchemaManager)
+    monkeypatch.setattr(inspect_schema_module, "_schema_manager", lambda: nullcontext(FakeSchemaManager()))
 
     result = inspect_schema_module.inspect_schema(include_index_labels=False)
 
@@ -95,7 +97,7 @@ def test_inspect_schema_omits_indexes_without_filter(monkeypatch):
 
 @pytest.mark.parametrize("filter_name", [None, "personByName"])
 def test_inspect_schema_explicit_index_filter_overrides_omission(monkeypatch, filter_name):
-    monkeypatch.setattr(inspect_schema_module, "_schema_manager", FakeSchemaManager)
+    monkeypatch.setattr(inspect_schema_module, "_schema_manager", lambda: nullcontext(FakeSchemaManager()))
 
     result = inspect_schema_module.inspect_schema(
         include_index_labels=False, filter_kind="index_label", filter_name=filter_name
@@ -117,7 +119,7 @@ def test_inspect_schema_not_found(monkeypatch):
     monkeypatch.setattr(
         inspect_schema_module,
         "_schema_manager",
-        lambda: FakeSchemaManager(),
+        lambda: nullcontext(FakeSchemaManager()),
     )
 
     result = inspect_schema_module.inspect_schema(
@@ -137,7 +139,7 @@ def test_inspect_schema_connection_error(monkeypatch):
     monkeypatch.setattr(
         inspect_schema_module,
         "_schema_manager",
-        lambda: BrokenManager(),
+        lambda: nullcontext(BrokenManager()),
     )
 
     result = inspect_schema_module.inspect_schema()

@@ -13,6 +13,7 @@
 
 """Schema inspection tool for core."""
 
+from contextlib import contextmanager
 from typing import Any
 
 from pyhugegraph.client import PyHugeClient
@@ -31,8 +32,10 @@ from hugegraph_mcp.tools.schema_utils import (
 FILTER_KINDS = frozenset({"property_key", "vertex_label", "edge_label", "index_label"})
 
 
+@contextmanager
 def _schema_manager():
-    return build_hugegraph_client(MCPConfig.from_env(), client_cls=PyHugeClient).schema()
+    with build_hugegraph_client(MCPConfig.from_env(), client_cls=PyHugeClient) as client:
+        yield client.schema()
 
 
 def inspect_schema(
@@ -60,19 +63,19 @@ def inspect_schema(
         return validation_error
 
     try:
-        manager = _schema_manager()
-        raw_schema = manager.get_schema()
-        if raw_schema is None:
-            return envelope_err(
-                ErrorType.CONNECTION_FAILED,
-                "HugeGraph Server returned an empty schema response.",
-                retryable=True,
-                source="inspect_schema_tool",
-                next_actions=[
-                    "Check HugeGraph Server health and retry inspect_schema_tool.",
-                ],
-            )
-        relations = _safe_get_relations(manager) if include_relations else []
+        with _schema_manager() as manager:
+            raw_schema = manager.get_schema()
+            if raw_schema is None:
+                return envelope_err(
+                    ErrorType.CONNECTION_FAILED,
+                    "HugeGraph Server returned an empty schema response.",
+                    retryable=True,
+                    source="inspect_schema_tool",
+                    next_actions=[
+                        "Check HugeGraph Server health and retry inspect_schema_tool.",
+                    ],
+                )
+            relations = _safe_get_relations(manager) if include_relations else []
     except Exception as exc:
         return _schema_dependency_error(exc)
 

@@ -41,6 +41,17 @@ from hugegraph_mcp.guard import Capability, guard_write
 from hugegraph_mcp.hugegraph_client import build_hugegraph_client
 
 
+class _GremlinRead:
+    """Own one client for the duration of a single read, including count queries."""
+
+    def __init__(self, client: PyHugeClient) -> None:
+        self._client = client
+
+    def exec(self, query: str):
+        with self._client as client:
+            return client.gremlin().exec(query)
+
+
 class GremlinExecutor:
     """封装 HugeGraph Gremlin 读写客户端，自动处理 graphspace 兼容性。
 
@@ -58,7 +69,7 @@ class GremlinExecutor:
         )
 
     def get_read_client(self):
-        return self._build_client(self._cfg.read_timeout_seconds).gremlin()
+        return _GremlinRead(self._build_client(self._cfg.read_timeout_seconds))
 
     def get_write_client(self):
         return self._build_client(self._cfg.write_timeout_seconds).gremlin()

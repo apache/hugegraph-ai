@@ -15,7 +15,7 @@
 # Release version is synchronized by scripts/version.py from the root pyproject.toml.
 name = "hugegraph-mcp"
 version = "1.8.0"
-description = "FastMCP server that exposes HugeGraph schema & Gremlin tools over MCP/STDIO"
+description = "HugeGraph MCP server with stdio and optional read-only Streamable HTTP"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 keywords = ["hugegraph", "mcp", "model-context-protocol", "gremlin"]
@@ -36,6 +36,7 @@ authors = [
 ]
 
 dependencies = [
+    "cryptography",
     "fastmcp>=4.1,<5",
     "hugegraph-python>=1.8.0,<2",
 ]

@@ -74,7 +74,7 @@ class KeywordExtract:
             ranks = self._extract_with_llm(query=query, max_keywords=max_keywords)
         elif method == "textrank":
             # TextRank method
-            ranks = self._extract_with_textrank(query=query, max_keywords=max_keywords)
+            ranks = self._extract_with_textrank(query=query)
         else:
             # Hybrid method
             ranks = self._extract_with_hybrid(query=query, max_keywords=max_keywords)
@@ -99,13 +99,9 @@ class KeywordExtract:
         keywords = self._extract_keywords_from_response(response=response, lowercase=False, start_token="KEYWORDS:")
         return keywords
 
-    def _extract_with_textrank(
-        self, query: Optional[str] = None, max_keywords: Optional[int] = None
-    ) -> Dict[str, float]:
+    def _extract_with_textrank(self, query: Optional[str] = None) -> Dict[str, float]:
         """TextRank mode extraction"""
         query = self._query if query is None else query
-        max_keywords = self._max_keywords if max_keywords is None else max_keywords
-        self._textrank_model.keyword_num = max_keywords
         start_time = time.perf_counter()
         ranks = {}
         try:
@@ -130,7 +126,7 @@ class KeywordExtract:
         start_time = time.perf_counter()
 
         llm_scores = self._extract_with_llm(query=query, max_keywords=max_keywords)
-        tr_scores = self._extract_with_textrank(query=query, max_keywords=max_keywords)
+        tr_scores = self._extract_with_textrank(query=query)
         lr_set = set(k for k in llm_scores)
         tr_set = set(k for k in tr_scores)
 

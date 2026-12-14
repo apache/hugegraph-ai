@@ -372,7 +372,6 @@ KEYWORDS: artificial intelligence:0.9, missing-score, bad score:not-a-number, gr
 
         mock_llms_class.assert_not_called()
         mock_extract.assert_called_once_with("Graph databases store connected entities and relationships efficiently.")
-        self.assertEqual(extractor._textrank_model.keyword_num, 2)
         self.assertEqual(result["keywords"], ["graph", "databases"])
 
 

@@ -11,6 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import nullcontext
 from typing import ClassVar
 from unittest.mock import Mock
 
@@ -84,7 +85,7 @@ class FakeGraphManager:
 
 def test_query_vertex_by_id(monkeypatch):
     manager = FakeGraphManager()
-    monkeypatch.setattr(query_module, "_graph_manager", lambda: manager)
+    monkeypatch.setattr(query_module, "_graph_manager", lambda: nullcontext(manager))
 
     result = query_module.query_graph_data(
         target="vertex",
@@ -100,7 +101,7 @@ def test_query_vertex_by_id(monkeypatch):
 
 def test_query_get_by_ids_deduplicates(monkeypatch):
     manager = FakeGraphManager()
-    monkeypatch.setattr(query_module, "_graph_manager", lambda: manager)
+    monkeypatch.setattr(query_module, "_graph_manager", lambda: nullcontext(manager))
 
     result = query_module.query_graph_data(
         target="edge",
@@ -128,7 +129,7 @@ def test_get_by_ids_with_mixed_key_type_dict_returns_validation_error():
 
 def test_get_by_ids_dedupe_still_works_for_normal_inputs(monkeypatch):
     manager = FakeGraphManager()
-    monkeypatch.setattr(query_module, "_graph_manager", lambda: manager)
+    monkeypatch.setattr(query_module, "_graph_manager", lambda: nullcontext(manager))
 
     result = query_module.query_graph_data(
         target="vertex",
@@ -143,7 +144,7 @@ def test_get_by_ids_dedupe_still_works_for_normal_inputs(monkeypatch):
 
 def test_query_get_by_ids_keeps_type_distinct_vertex_ids(monkeypatch):
     manager = FakeGraphManager()
-    monkeypatch.setattr(query_module, "_graph_manager", lambda: manager)
+    monkeypatch.setattr(query_module, "_graph_manager", lambda: nullcontext(manager))
 
     result = query_module.query_graph_data(
         target="vertex",
@@ -200,7 +201,7 @@ def test_query_vertex_get_by_ids_rejects_each_invalid_vertex_id(vertex_id):
 
 def test_query_edge_id_is_not_validated_as_vertex_id(monkeypatch):
     manager = FakeGraphManager()
-    monkeypatch.setattr(query_module, "_graph_manager", lambda: manager)
+    monkeypatch.setattr(query_module, "_graph_manager", lambda: nullcontext(manager))
     edge_id = "S1:alice>11>knows>S2:bob"
 
     result = query_module.query_graph_data(
@@ -275,7 +276,7 @@ def test_query_edge_page_requires_direction_with_vertex_id():
 
 def test_query_edge_page_rejects_vertex_id_with_nonempty_page(monkeypatch):
     manager = FakeGraphManager()
-    monkeypatch.setattr(query_module, "_graph_manager", lambda: manager)
+    monkeypatch.setattr(query_module, "_graph_manager", lambda: nullcontext(manager))
 
     result = query_module.query_graph_data(
         target="edge",
@@ -296,7 +297,7 @@ def test_query_edge_page_rejects_vertex_id_with_nonempty_page(monkeypatch):
 
 def test_query_edge_page_by_vertex_without_page(monkeypatch):
     manager = FakeGraphManager()
-    monkeypatch.setattr(query_module, "_graph_manager", lambda: manager)
+    monkeypatch.setattr(query_module, "_graph_manager", lambda: nullcontext(manager))
 
     result = query_module.query_graph_data(
         target="edge",
@@ -314,7 +315,7 @@ def test_query_edge_page_by_vertex_without_page(monkeypatch):
 
 def test_query_edge_page_by_vertex_allows_empty_page(monkeypatch):
     manager = FakeGraphManager()
-    monkeypatch.setattr(query_module, "_graph_manager", lambda: manager)
+    monkeypatch.setattr(query_module, "_graph_manager", lambda: nullcontext(manager))
 
     result = query_module.query_graph_data(
         target="edge",
@@ -330,7 +331,7 @@ def test_query_edge_page_by_vertex_allows_empty_page(monkeypatch):
 
 def test_query_edge_page_cursor_without_vertex_id(monkeypatch):
     manager = FakeGraphManager()
-    monkeypatch.setattr(query_module, "_graph_manager", lambda: manager)
+    monkeypatch.setattr(query_module, "_graph_manager", lambda: nullcontext(manager))
 
     result = query_module.query_graph_data(
         target="edge",
@@ -347,7 +348,7 @@ def test_query_edge_page_cursor_without_vertex_id(monkeypatch):
 
 def test_query_vertex_condition_returns_next_page(monkeypatch):
     manager = FakeGraphManager()
-    monkeypatch.setattr(query_module, "_graph_manager", lambda: manager)
+    monkeypatch.setattr(query_module, "_graph_manager", lambda: nullcontext(manager))
 
     result = query_module.query_graph_data(
         target="vertex",
@@ -368,7 +369,7 @@ def test_query_vertex_condition_supports_legacy_client_without_page(monkeypatch)
         def get_vertex_by_condition(self, label="", limit=0, page=None, properties=None):
             return [Vertex()]
 
-    monkeypatch.setattr(query_module, "_graph_manager", lambda: LegacyManager())
+    monkeypatch.setattr(query_module, "_graph_manager", lambda: nullcontext(LegacyManager()))
 
     result = query_module.query_graph_data(
         target="vertex",
@@ -389,7 +390,7 @@ def test_query_no_index_returns_no_index(monkeypatch):
         def get_vertex_by_condition(self, **kwargs):
             raise RuntimeError("NoIndexException: no index")
 
-    monkeypatch.setattr(query_module, "_graph_manager", lambda: BrokenManager())
+    monkeypatch.setattr(query_module, "_graph_manager", lambda: nullcontext(BrokenManager()))
 
     result = query_module.query_graph_data(
         target="vertex",
@@ -410,7 +411,7 @@ def test_query_not_indexed_message_returns_no_index(monkeypatch):
         def get_vertex_by_condition(self, **kwargs):
             raise RuntimeError("The property key 'name' is not indexed and may not match secondary condition")
 
-    monkeypatch.setattr(query_module, "_graph_manager", lambda: BrokenManager())
+    monkeypatch.setattr(query_module, "_graph_manager", lambda: nullcontext(BrokenManager()))
 
     result = query_module.query_graph_data(
         target="vertex",
@@ -429,7 +430,7 @@ def test_query_not_indexed_message_returns_no_index(monkeypatch):
 def test_page_respects_configured_item_limit(monkeypatch, limit):
     monkeypatch.setenv("HUGEGRAPH_MCP_MAX_RESULT_ITEMS", "2")
     manager = FakeGraphManager()
-    monkeypatch.setattr(query_module, "_graph_manager", lambda: manager)
+    monkeypatch.setattr(query_module, "_graph_manager", lambda: nullcontext(manager))
     result = query_module.query_graph_data(target="vertex", operation="page", label="person", limit=limit)
     assert result["ok"] is True
     assert manager.calls[0][2] == 2
@@ -441,7 +442,7 @@ def test_backend_over_limit_page_is_rejected_without_cursor(monkeypatch):
     monkeypatch.setenv("HUGEGRAPH_MCP_MAX_RESULT_ITEMS", "2")
     manager = Mock()
     manager.get_vertex_by_page.return_value = ([Vertex()] * 3, "would-skip-records")
-    monkeypatch.setattr(query_module, "_graph_manager", lambda: manager)
+    monkeypatch.setattr(query_module, "_graph_manager", lambda: nullcontext(manager))
     result = query_module.query_graph_data(target="vertex", operation="page", label="person")
     assert result["ok"] is False
     assert result["data"] is None
@@ -453,7 +454,7 @@ def test_single_edge_respects_byte_limit(monkeypatch):
     monkeypatch.setenv("HUGEGRAPH_MCP_MAX_RESULT_BYTES", "1024")
     manager = Mock()
     manager.get_edge_by_id.return_value = {"id": "edge-1", "properties": {"text": "x" * 2048}}
-    monkeypatch.setattr(query_module, "_graph_manager", lambda: manager)
+    monkeypatch.setattr(query_module, "_graph_manager", lambda: nullcontext(manager))
     result = query_module.query_graph_data(target="edge", operation="get_by_id", id="edge-1")
     assert result["ok"] is False
     assert result["data"] is None

@@ -675,9 +675,42 @@ def execute_gremlin_write_tool(gremlin_query: str) -> dict:
     )
 
 
+def create_http_server() -> FastMCP:
+    """Register only reviewed read tools, independently of the stdio registry."""
+    from hugegraph_mcp.http_transport import http_read_tool, read_verifier
+
+    cfg = MCPConfig.from_env()
+    if ACTIVE_TOOLSET != "core" or not cfg.readonly or cfg.admin_mode or cfg.allow_ai:
+        raise ValueError("Streamable HTTP requires read-only core with admin mode and AI disabled")
+
+    server = FastMCP("HugeGraph MCP", version=distribution_version("hugegraph-mcp"), auth=read_verifier())
+    tools = (inspect_graph_tool, inspect_schema_tool, query_graph_data_tool)
+    available = frozenset(tool.__name__ for tool in tools)
+    for tool in tools:
+        server.add_tool(http_read_tool(tool, available))
+    return server
+
+
 def main() -> None:
-    """CLI 入口 — 默认 stdio 模式。"""
-    mcp.run()
+    """Keep stdio independent of HTTP configuration and optional services."""
+    transport = os.getenv("HUGEGRAPH_MCP_TRANSPORT", "stdio").strip().lower()
+    if transport == "stdio":
+        mcp.run(transport="stdio")
+        return
+    if transport != "streamable-http":
+        raise ValueError("HUGEGRAPH_MCP_TRANSPORT must be stdio or streamable-http")
+
+    from hugegraph_mcp.http_transport import http_port
+
+    port = http_port()
+    create_http_server().run(
+        transport="streamable-http",
+        host="127.0.0.1",
+        port=port,
+        path="/mcp",
+        stateless_http=True,
+        json_response=True,
+    )
 
 
 if __name__ == "__main__":  # pragma: no cover - manual launch

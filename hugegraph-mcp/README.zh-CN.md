@@ -94,7 +94,7 @@ Windows PowerShell：
 
 ## 对外工具面
 
-默认 `core` 工具集注册 16 个工具。`legacy` 兼容工具集注册 10 个工具，不包含六个 core 专属工具。工具已注册不代表其所有操作都已启用。
+默认 `core` 工具集注册 17 个工具。`legacy` 兼容工具集注册 10 个工具，不包含七个 core 专属工具。工具已注册不代表其所有操作都已启用。
 
 | 工具 | 工具集 | 说明 |
 |------|------|------|
@@ -110,6 +110,7 @@ Windows PowerShell：
 | `execute_gremlin_write_tool` | legacy、core | 为兼容保留注册；公开 Raw Gremlin 执行当前返回 `FEATURE_DISABLED` |
 | `inspect_schema_tool` | core | 查看并筛选 schema 对象及关系 |
 | `query_graph_data_tool` | core | 执行类型化、有界的点边读取 |
+| `graph_rag_query_tool` | core | 通过 HugeGraph-AI GraphRAG 召回图上下文；需要 `HUGEGRAPH_MCP_ALLOW_AI=true` 和 `HUGEGRAPH_MCP_AI_GRAPH_READONLY=true` |
 | `mutate_graph_properties_tool` | core | 预览属性变更；缺少原子 CAS 时禁止确认 |
 | `confirm_write_tool` | core | 仅通过 `plan_id` 确认一个持久化计划 |
 | `get_write_status_tool` | core | 仅通过 `plan_id` 查询计划及操作的持久化结果 |
@@ -209,10 +210,13 @@ Schema 和图数据 dry-run 在操作数超过 200 或 payload 超过 1 MiB 时�
 | `HUGEGRAPH_MCP_TOOLSET` | `core` | `core` 或 `legacy`；空白或未知值导致启动失败 |
 | `HUGEGRAPH_MCP_READONLY` | `true` | 为 true 时禁止全部受控写入 |
 | `HUGEGRAPH_MCP_ALLOW_AI` | `false` | 是否允许调用 HugeGraph-AI |
+| `HUGEGRAPH_MCP_AI_GRAPH_READONLY` | `false` | 是否声明 HugeGraph-AI 使用只读 HugeGraph principal；启用 GraphRAG 执行工具前必须设置 |
+| `HUGEGRAPH_MCP_AI_GENERATED_GREMLIN` | `false` | 是否允许 HugeGraph-AI 执行生成 Gremlin；仅在服务端有执行超时和结果/字节预算时开启 |
 | `HUGEGRAPH_MCP_ADMIN_MODE` | `false` | 是否启用符合条件的管理/调试工具 |
 | `HUGEGRAPH_AI_URL` | `http://127.0.0.1:8001` | HugeGraph-AI URL |
 | `HUGEGRAPH_AI_TOKEN` | 未设置 | 可选的 HugeGraph-AI bearer token |
 | `HUGEGRAPH_AI_GRAPH_URL` | 未设置 | 已弃用且不生效；请在 AI 服务侧配置 `GRAPH_URL` |
+| `HUGEGRAPH_MCP_AI_GRAPH_URL` | `HUGEGRAPH_URL` | AI 服务实际使用的 `GRAPH_URL`；MCP 与 AI 使用不同主机名时用它校验 GraphRAG 服务端 |
 | `HUGEGRAPH_CONNECT_TIMEOUT_SECONDS` | `0.5` | HugeGraph 连接超时；范围 `0.001..86400` |
 | `HUGEGRAPH_READ_TIMEOUT_SECONDS` | `15` | 结构化 HugeGraph 读取超时；范围 `0.001..86400` |
 | `HUGEGRAPH_WRITE_TIMEOUT_SECONDS` | `15` | HugeGraph 数据与 schema 写入超时；范围 `0.001..86400` |
@@ -227,7 +231,7 @@ Schema 和图数据 dry-run 在操作数超过 200 或 payload 超过 1 MiB 时�
 
 布尔值不区分大小写，支持 `1/true/yes/on` 和 `0/false/no/off`。非法值采用安全默认值；非法、非有限或越界的数值采用文档默认值。
 
-推荐默认配置为 `HUGEGRAPH_MCP_READONLY=true`、`HUGEGRAPH_MCP_ALLOW_AI=false`、`HUGEGRAPH_MCP_ADMIN_MODE=false`。
+推荐默认配置为 `HUGEGRAPH_MCP_READONLY=true`、`HUGEGRAPH_MCP_ALLOW_AI=false`、`HUGEGRAPH_MCP_AI_GRAPH_READONLY=false`、`HUGEGRAPH_MCP_ADMIN_MODE=false`。
 
 ### AI 服务配置
 
@@ -237,7 +241,17 @@ AI 服务访问，例如 Docker 内的 `http://server:8080`；图名与 graphspa
 修改 MCP 的 `HUGEGRAPH_URL` 不会重新配置 AI 服务；`HUGEGRAPH_AI_GRAPH_URL` 不生效，不能用于覆盖 AI 目标。
 使用 MCP 默认目标 `DEFAULT/hugegraph` 时，请设置 AI 的 `GRAPH_NAME=hugegraph`。
 目标校验将 AI 侧未设置、null、空字符串或全空白的 graphspace 视为 `GRAPH_SPACE=DEFAULT`；
-该比较不修改保存的配置，也不改变现有向量索引路径约定。
+该比较不修改保存的配置。`graph_vids` 索引按 graphspace 与完整服务端地址（含代理路径）隔离，
+避免两个目标复用彼此的顶点 ID。升级后，只有记录了相同 graph、graphspace 和 server 的旧 FAISS 索引才会被
+采用；没有该 provenance 的索引需要在核对后为核对过的单一目标设置 `GRAPH_INDEX_LEGACY_ADOPTION_TARGET=graph|graphspace|server`。采用时先复制到临时
+目录再原子发布；其他向量后端需要重新构建。旧的裸 graph 名索引会保留给未升级实例，只有显式清理索引时才会删除。
+
+GraphRAG 会在 AI 服务内执行模型生成的 Gremlin，因此只有在 AI 服务使用只读权限的 HugeGraph 账号、并设置
+`HUGEGRAPH_MCP_AI_GRAPH_READONLY=true` 后才启用。AI 服务使用可写凭据时绝不要设置该断言。GraphRAG 请求会携带
+MCP 目标的 graph、graphspace 与服务端地址，AI 服务在执行 recall 前会校验并在不匹配时拒绝。生成 Gremlin 默认关闭（`gremlin_tmpl_num=-1`，走子图回退），除非用 `HUGEGRAPH_MCP_AI_GENERATED_GREMLIN=true` 声明服务端已有执行超时和结果/字节预算。
+若 MCP 与 AI 服务通过不同主机名访问同一服务，请把 `HUGEGRAPH_MCP_AI_GRAPH_URL` 设为 AI 侧的
+`GRAPH_URL`；否则两边必须使用完全相同的地址写法。例如 Docker 配置中 AI 容器内用
+`http://server:8080`，宿主机 MCP 用 `http://127.0.0.1:8080`。
 
 刷新需要 MCP 允许写入、启用管理模式、启用 AI，并在调用时设置 `confirm=true`。当前 AI 源码还要求服务侧
 `ENABLE_LOGIN=true`、`HUGEGRAPH_LLM_ENABLE_THIN_WRITES=true`，配置强 `USER_TOKEN`，并通过 MCP 的

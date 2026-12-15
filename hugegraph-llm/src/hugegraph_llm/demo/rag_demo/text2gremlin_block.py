@@ -303,6 +303,7 @@ def graph_rag_recall(
     vector_dis_threshold: float,
     topk_per_keyword: int,
     get_vertex_only: bool = False,
+    graph_client_config: Optional[Dict[str, Any]] = None,
 ) -> dict:
     context = SchedulerSingleton.get_instance().schedule_flow(
         FlowName.RAG_GRAPH_ONLY,
@@ -318,6 +319,7 @@ def graph_rag_recall(
         topk_per_keyword=topk_per_keyword,
         is_graph_rag_recall=True,
         is_vector_only=get_vertex_only,
+        graph_client_config=graph_client_config,
     )
     return context
 

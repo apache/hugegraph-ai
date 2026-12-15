@@ -109,7 +109,7 @@ def exercise(process, timeout):
         )
     send({"method": "notifications/initialized"})
     tools = {tool["name"] for tool in call(2, "tools/list", {})["tools"]}
-    require(len(tools) == 16, f"Expected 16 core tools, received {len(tools)}")
+    require(len(tools) == 17, f"Expected 17 core tools, received {len(tools)}")
     require({"inspect_graph_tool", "query_graph_data_tool"} <= tools, "Missing inspection/query tools")
 
     def tool_call(request_id, name, arguments):
@@ -179,7 +179,7 @@ def main():
             server.shutdown()
             worker.join(timeout=5)
     logging.basicConfig(level=logging.INFO)
-    logging.info("MCP distribution smoke passed: initialize, 16 tools, inspect, query (HTTP fixture)")
+    logging.info("MCP distribution smoke passed: initialize, 17 tools, inspect, query (HTTP fixture)")
 
 
 if __name__ == "__main__":

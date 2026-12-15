@@ -86,6 +86,25 @@ class TestBuildSemanticIndex(unittest.TestCase):
         # Verify from_name was called with correct parameters
         self.mock_vector_store_class.from_name.assert_called_once_with(384, "test_graph", "graph_vids")
 
+    def test_init_uses_request_scoped_connection(self):
+        connection = {
+            "url": "http://snapshot:8080",
+            "graph": "graph_a",
+            "user": "user_a",
+            "pwd": "pwd_a",
+            "graphspace": "space_a",
+        }
+
+        builder = BuildSemanticIndex(
+            self.mock_embedding,
+            self.mock_vector_store_class,
+            graph_client_config=connection,
+        )
+
+        self.assertEqual(builder.graph_name, "graph_a")
+        self.mock_schema_manager_class.assert_called_once_with("graph_a", connection=connection)
+        self.mock_vector_store_class.from_name.assert_called_once_with(384, "graph_a", "graph_vids")
+
     def test_extract_names(self):
         # Create a builder
         builder = BuildSemanticIndex(self.mock_embedding, self.mock_vector_store_class)

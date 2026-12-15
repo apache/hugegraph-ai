@@ -20,7 +20,7 @@
 import shutil
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from hugegraph_llm.operators.index_op.semantic_id_query import SemanticIdQuery
 from tests.utils.mock import MockEmbedding
@@ -156,3 +156,37 @@ class TestSemanticIdQuery(unittest.TestCase):
 
             # Verify search was not called for empty keywords
             query.vector_index.search.assert_not_called()
+
+
+def test_semantic_id_query_uses_request_scoped_connection(monkeypatch):
+    from hugegraph_llm.operators.index_op import semantic_id_query as module
+
+    client_factory = Mock()
+    monkeypatch.setattr(module, "PyHugeClient", client_factory)
+    vector_store = Mock()
+    vector_store.from_name.return_value = Mock()
+    embedding = Mock()
+    embedding.get_embedding_dim.return_value = 4
+    connection = {
+        "url": "http://snapshot:8080",
+        "graph": "graph_a",
+        "user": "user_a",
+        "pwd": "pwd_a",
+        "graphspace": "space_a",
+    }
+
+    query = module.SemanticIdQuery(
+        embedding,
+        vector_store,
+        graph_client_config=connection,
+    )
+
+    client_factory.assert_called_once_with(
+        url="http://snapshot:8080",
+        graph="graph_a",
+        user="user_a",
+        pwd="pwd_a",
+        graphspace="space_a",
+    )
+    vector_store.from_name.assert_called_once_with(4, "graph_a", "graph_vids")
+    assert query.index_dir.replace("\\", "/").endswith("graph_a/graph_vids")

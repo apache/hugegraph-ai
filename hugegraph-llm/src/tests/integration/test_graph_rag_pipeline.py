@@ -20,6 +20,40 @@ import pytest
 pytestmark = [pytest.mark.smoke, pytest.mark.integration]
 
 
+def test_graph_only_rag_flow_preserves_zero_distance_threshold():
+    from hugegraph_llm.flows.rag_flow_graph_only import RAGGraphOnlyFlow
+
+    pipeline = RAGGraphOnlyFlow().build_flow(
+        query="Who created lop?",
+        vector_dis_threshold=0.0,
+    )
+    prepared = pipeline.getGParamWithNoEmpty("wkflow_input")
+
+    assert prepared.vector_dis_threshold == 0.0
+
+
+def test_graph_only_rag_flow_carries_validated_graph_connection():
+    from hugegraph_llm.flows.rag_flow_graph_only import RAGGraphOnlyFlow
+    from hugegraph_llm.state.ai_state import WkFlowInput
+
+    connection = {
+        "url": "http://snapshot:8080",
+        "graph": "graph_a",
+        "user": "user_a",
+        "pwd": "pwd_a",
+        "graphspace": "space_a",
+    }
+    prepared = WkFlowInput()
+    RAGGraphOnlyFlow().prepare(
+        prepared,
+        query="Who created lop?",
+        graph_client_config=connection,
+    )
+
+    assert prepared.graph_client_config == connection
+    assert prepared.schema == "graph_a"
+
+
 def test_vector_only_rag_flow_builds_production_pipeline():
     from hugegraph_llm.flows.rag_flow_vector_only import RAGVectorOnlyFlow
 

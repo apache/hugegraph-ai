@@ -17,7 +17,7 @@
 
 
 import os
-from typing import Any, Dict, List, Literal, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from pyhugegraph.client import PyHugeClient
 
@@ -38,22 +38,33 @@ class SemanticIdQuery:
         topk_per_query: int = 10,
         topk_per_keyword: int = huge_settings.topk_per_keyword,
         vector_dis_threshold: float = huge_settings.vector_dis_threshold,
+        graph_client_config: Optional[Dict[str, Any]] = None,
     ):
-        self.index_dir = str(os.path.join(resource_path, huge_settings.graph_name, "graph_vids"))
-        self.vector_index = vector_index.from_name(
-            embedding.get_embedding_dim(), huge_settings.graph_name, "graph_vids"
-        )
+        if graph_client_config:
+            graph_name = graph_client_config.get("graph") or huge_settings.graph_name
+            url = graph_client_config.get("url") or huge_settings.graph_url
+            user = graph_client_config.get("user", huge_settings.graph_user)
+            pwd = graph_client_config.get("pwd", huge_settings.graph_pwd)
+            graphspace = graph_client_config.get("graphspace")
+        else:
+            graph_name = huge_settings.graph_name
+            url = huge_settings.graph_url
+            user = huge_settings.graph_user
+            pwd = huge_settings.graph_pwd
+            graphspace = huge_settings.graph_space
+        self.index_dir = str(os.path.join(resource_path, graph_name, "graph_vids"))
+        self.vector_index = vector_index.from_name(embedding.get_embedding_dim(), graph_name, "graph_vids")
         self.embedding = embedding
         self.by = by
         self.topk_per_query = topk_per_query
         self.topk_per_keyword = topk_per_keyword
         self.vector_dis_threshold = vector_dis_threshold
         self._client = PyHugeClient(
-            url=huge_settings.graph_url,
-            graph=huge_settings.graph_name,
-            user=huge_settings.graph_user,
-            pwd=huge_settings.graph_pwd,
-            graphspace=huge_settings.graph_space,
+            url=url,
+            graph=graph_name,
+            user=user,
+            pwd=pwd,
+            graphspace=graphspace,
         )
 
     def _exact_match_vids(self, keywords: List[str]) -> Tuple[List[str], List[str]]:

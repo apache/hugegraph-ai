@@ -12,10 +12,11 @@ diff or preflight fails CI rather than skipping tests.
 | Module README/docs, including examples and data files | Owning module, preserving documentation/example contracts |
 | Python client | Client plus downstream LLM and MCP |
 | Standalone LLM SDK | SDK plus downstream LLM compatibility tests |
+| Standalone LLM eval SDK | Eval |
 | LLM | LLM |
 | MCP | MCP |
 | Ontogeny | Ontogeny backend, frontend, PostgreSQL and integration checks |
-| Root dependency/release configuration or shared CI setup | Client, SDK, LLM, MCP and Ontogeny |
+| Root dependency/release configuration or shared CI setup | Client, SDK, Eval, LLM, MCP and Ontogeny |
 | Module CI workflow | That module and its downstream consumers |
 | Dockerfile, `.dockerignore` or LLM image build script | Targeted BuildKit/shell validation in preflight; no full LLM runner |
 | Docker Compose or environment template | Compose config validation in preflight |
@@ -35,6 +36,11 @@ including module and nested configurations that may change Ruff/type-check behav
 Dependency review runs for dependency changes on same-repository PRs; its token
 restrictions for fork PRs are unchanged. Deleted files and both sides of a rename
 participate in selection.
+
+The nested `hugegraph-llm-sdk/eval/` package is selected by the longest matching
+module path. Eval-only changes do not select the extraction SDK or application;
+changes to both packages select both suites. The SDK distribution smoke also
+checks the built wheel and sdist for accidentally bundled eval sources.
 
 SDK changes run the SDK distribution contracts and downstream LLM adapter tests,
 without selecting unrelated client/MCP suites. The SDK workflow builds outside

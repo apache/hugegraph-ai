@@ -6,6 +6,7 @@ Repository guidance for coding agents. Keep product usage in README files and us
 
 - `ontogeny/` owns the standalone operational ontology platform, its runtime, console and DSL. Keep it independent of the other workspace modules.
 - `hugegraph-llm-sdk/` owns reusable schema design, validation and reviewed graph-extraction contracts. Keep its base installation independent of application and provider dependencies.
+- `hugegraph-llm-sdk/eval/` is a separate workspace package that owns evaluation scoring, judge ports and execution semantics; it is not part of the extraction SDK distribution.
 - `hugegraph-llm/` owns GraphRAG, knowledge-graph construction, prompts, model integration, vector indexes, API/UI and application orchestration. Read its local guidance before editing it.
 - `hugegraph-python-client/` owns the HugeGraph Python protocol and public client APIs. Change it only when the client contract itself must change, then verify application callers.
 - `hugegraph-mcp/` owns MCP transport, tool contracts, safety defaults and write confirmation.
@@ -44,6 +45,7 @@ uv run --extra dev ruff format --check .
 uv run --extra dev ruff check .
 uv run --extra dev ty check \
   hugegraph-llm-sdk/src/hugegraph_llm_sdk \
+  hugegraph-llm-sdk/eval/src/hugegraph_llm_eval \
   hugegraph-llm/src/hugegraph_llm \
   hugegraph-python-client/src/pyhugegraph
 ```

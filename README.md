@@ -14,6 +14,7 @@ HugeGraph AI is the Python toolkit for building AI and data applications on [Apa
 | Model operational data and run governed actions | [`ontogeny`](ontogeny/README.md) |
 | Build a GraphRAG or knowledge-graph application | [`hugegraph-llm`](hugegraph-llm/) |
 | Embed schema design and reviewed graph extraction in another Python project | [`hugegraph-llm-sdk`](hugegraph-llm-sdk/) |
+| Evaluate retrieval, answers and property graphs | [`hugegraph-llm-eval`](hugegraph-llm-sdk/eval/README.md) |
 | Connect an MCP client to HugeGraph tools | [`hugegraph-mcp`](hugegraph-mcp/) |
 | Access HugeGraph from Python | [`hugegraph-python-client`](hugegraph-python-client/) |
 | Run graph-learning models and examples | [`hugegraph-ml`](hugegraph-ml/) |
@@ -71,6 +72,7 @@ docker compose -f docker-compose-network.yml up -d
 ### Use a library instead of the application
 
 - Install and integrate [`hugegraph-llm-sdk`](hugegraph-llm-sdk/) when another project needs schema design, validation or reviewed extraction without the demo application.
+- Install [`hugegraph-llm-eval`](hugegraph-llm-sdk/eval/README.md) to evaluate retrieval, answers and property graphs independently.
 - Install `hugegraph-python` and import `pyhugegraph` when an application only needs the HugeGraph Python client.
 - Run [`hugegraph-mcp`](hugegraph-mcp/) when an MCP host needs typed graph tools, read-only defaults and controlled write confirmation.
 
@@ -85,6 +87,10 @@ Ontogeny models objects, relationships, actions and policies in Git-managed YAML
 ### `hugegraph-llm-sdk`
 
 Reusable synchronous and asynchronous APIs for schema design, validation and property-graph extraction. Provider adapters are optional so the base package can remain independent of application and account-specific dependencies. See the [SDK architecture](docs/sdk/architecture.md).
+
+### `hugegraph-llm-eval`
+
+An independently installable evaluation SDK for retrieval, answer and property-graph quality. It accepts an injected judge and returns structured findings. See its [guide](hugegraph-llm-sdk/eval/README.md) and [architecture](docs/sdk/eval-architecture.md).
 
 ### `hugegraph-llm`
 

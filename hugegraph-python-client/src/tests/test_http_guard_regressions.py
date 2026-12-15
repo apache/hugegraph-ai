@@ -24,15 +24,26 @@ import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO, UnsupportedOperation
+from unittest.mock import Mock
 
 import pytest
 import requests
 from pyhugegraph.client import PyHugeClient
 from pyhugegraph.utils.exceptions import ResponseTooLargeError
 from pyhugegraph.utils.huge_config import HGraphConfig
-from pyhugegraph.utils.huge_requests import HGraphSession, _BoundedStreamDecompressor
+from pyhugegraph.utils.huge_requests import HGraphSession, _BoundedStreamDecompressor, _DeadlineReader
+from urllib3.util.ssltransport import SSLTransport
 
 pytestmark = pytest.mark.contract
+
+
+@pytest.fixture(autouse=True)
+def isolate_local_http(monkeypatch):
+    for name in ("http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
 
 
 def _start_server(handler_cls: type[BaseHTTPRequestHandler]):
@@ -79,7 +90,7 @@ def test_oversized_redirect_body_enforces_byte_cap_without_requests_buffering():
             timeout=(2, 5),
         )
 
-        # Test both default _GuardedSession and caller-injected plain requests.Session().
+        # Test both default session and caller-injected plain requests.Session().
         for injected in (None, requests.Session()):
             sess = HGraphSession(cfg, retries=0, session=injected)
             try:
@@ -475,3 +486,163 @@ def test_invalid_limits_rejected_before_dispatch(bad):
             pass
         with pytest.raises(ValueError):
             session.request("fast", max_response_bytes=bad)
+
+
+@pytest.mark.parametrize("phase", ["proxy", "env_proxy", "chunk_size", "trailer"])
+def test_deadline_covers_proxy_headers_and_chunk_framing(phase, monkeypatch):
+    via_proxy = phase in {"proxy", "env_proxy"}
+    paths = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            paths.append(self.path)
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            with contextlib.suppress(OSError):
+                if via_proxy:
+                    self.flush_headers()
+                    self.wfile.write(b"X-Test: ")
+                else:
+                    self.end_headers()
+                    self.wfile.write(b"0\r\nX-Test: " if phase == "trailer" else b"1;test=")
+                for _ in range(30):
+                    self.wfile.write(b"a")
+                    time.sleep(0.05)
+                if via_proxy:
+                    self.wfile.write(b"\r\n\r\n0\r\n\r\n")
+                elif phase == "chunk_size":
+                    self.wfile.write(b"\r\nx\r\n0\r\n\r\n")
+                else:
+                    self.wfile.write(b"\r\n\r\n")
+
+        def log_message(self, format, *args):
+            pass
+
+    server, thread = _start_server(Handler)
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+        options = {"proxies": {"http": url}} if phase == "proxy" else {}
+        if phase == "env_proxy":
+            monkeypatch.setenv("http_proxy", url)
+            monkeypatch.setenv("no_proxy", "example.invalid")
+        with PyHugeClient(url, "hugegraph", "", "", graphspace="DEFAULT") as client:
+            start = time.monotonic()
+            with pytest.raises(requests.exceptions.Timeout):
+                client.session.request("read", deadline_seconds=0.35, retries=False, **options)
+            assert time.monotonic() - start < 1.1
+            assert len(paths) == 1
+            if via_proxy:
+                assert paths[0].startswith(url + "/")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_injected_subclass_does_not_prepare_redirect_body():
+    class DerivedSession(requests.Session):
+        def send(self, request, **kwargs):
+            self.seen.append(request.url)
+            return super().send(request, **kwargs)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", "/next")
+            self.send_header("Content-Length", "4096")
+            self.end_headers()
+            time.sleep(0.8)
+
+        def log_message(self, format, *args):
+            pass
+
+    server, thread = _start_server(Handler)
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+        cfg = HGraphConfig(url=url, username="", password="", graph_name="hugegraph", graphspace="DEFAULT")
+        injected = DerivedSession()
+        injected.seen = []
+        with (
+            contextlib.closing(HGraphSession(cfg, retries=0, session=injected)) as session,
+            pytest.raises(ResponseTooLargeError),
+        ):
+            session.request("redirect", max_response_bytes=32, deadline_seconds=0.5)
+        assert len(injected.seen) == 1
+        assert "resolve_redirects" not in vars(injected)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.parametrize("slots", [(), ("calls",)])
+def test_guard_preserves_session_identity_and_state(http_client, slots):
+    class CountingSession(requests.Session):
+        __slots__ = slots
+
+        def send(self, request, **kwargs):
+            self.calls += 1
+            return super().send(request, **kwargs)
+
+    injected = CountingSession()
+    injected.calls = 0
+    with contextlib.closing(HGraphSession(http_client.cfg, session=injected)) as session:
+        assert session.request("fast", max_response_bytes=2) == []
+        assert session.request("fast", deadline_seconds=2) == []
+        assert injected.calls == 2
+        assert session.request("fast") == []
+        assert injected.calls == 3
+
+
+def test_nested_tls_recomputes_deadline_and_restores_outer_socket(monkeypatch):
+    from pyhugegraph.utils import huge_requests
+
+    clock = Mock(monotonic=Mock(side_effect=[10.0, 10.25, 11.1]))
+    monkeypatch.setattr(huge_requests, "time", clock)
+    outer = Mock()
+    outer.gettimeout.return_value = 5.0
+    transport = SSLTransport.__new__(SSLTransport)
+    transport.socket = outer
+
+    def receive_records(buffer):
+        transport.socket.recv(len(buffer))
+        transport.socket.recv(len(buffer))
+
+    raw = Mock(readinto=Mock(side_effect=receive_records))
+    with _DeadlineReader(raw, transport, 11.0) as reader, pytest.raises(TimeoutError):
+        reader.readinto(bytearray(16))
+    outer.settimeout.assert_called_with(0.75)
+    outer.recv.assert_called_once_with(16)
+    assert transport.socket is outer
+    raw.close.assert_called_once()
+
+
+def test_redirect_within_limit_preserves_session_hooks_and_cookies():
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", "/next")
+            self.send_header("Set-Cookie", "seen=yes")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"[]")
+
+        def log_message(self, format, *args):
+            pass
+
+    server, thread = _start_server(Handler)
+    try:
+        cfg = HGraphConfig(f"http://127.0.0.1:{server.server_port}", "", "", "hugegraph", "DEFAULT")
+        injected = requests.Session()
+        seen = []
+        injected.hooks["response"].append(lambda response, **kwargs: seen.append(response.status_code))
+        with contextlib.closing(HGraphSession(cfg, session=injected)) as session:
+            response = session.request("redirect", max_response_bytes=2, validator=lambda r, **kwargs: r)
+            assert response.content == b"[]"
+            assert response.next.url.endswith("/next")
+            assert injected.cookies.get("seen") == "yes"
+            assert seen == [302]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()

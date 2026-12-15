@@ -53,10 +53,13 @@ The deadline starts on entry. Nested guards and individual `client.session.reque
 Limits apply to this client in the current execution context. Leaving the block restores the previous settings.
 Connect and read timeouts still apply. Guarded calls share one retry count across connection errors and retryable HTTP responses.
 The client only retries eligible methods with replayable bodies. For a file-like body it restores the original offset.
+For direct connections and HTTP(S) proxies, the deadline also covers response headers, chunk framing and trailers.
+Guarded calls use the original injected Requests session, including subclass state and cookies.
+The client adapter checks redirect bodies before Requests prepares the next request. Custom transports that bypass this adapter must enforce their own limits.
 A deadline cannot cancel work already running on the server or interrupt a blocking DNS lookup.
 
 With a byte or time limit, the client disables automatic redirects and accepts identity, gzip and deflate responses.
-It reads the body before validation. Custom Requests response hooks run first. A hook that reads the body itself can allocate memory before the client checks the decoded size. Compressed transfers also have a wire limit of
+It reads the body before validation. For non-redirect responses, custom Requests response hooks run first. A hook that reads the body itself can allocate memory before the client checks the decoded size. Compressed transfers also have a wire limit of
 `max(2 * max_response_bytes, max_response_bytes + 4096)` when a byte limit is set.
 
 ## Choose an API

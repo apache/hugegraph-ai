@@ -17,15 +17,15 @@
 
 
 import contextlib
+import io
 import logging
 import math
-import socket
-import threading
 import time
 import zlib
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
+from http.client import HTTPResponse
 from typing import Any
 
 import requests
@@ -34,6 +34,7 @@ from requests.adapters import HTTPAdapter
 from requests.structures import CaseInsensitiveDict
 from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.util.retry import Retry
+from urllib3.util.ssltransport import SSLTransport
 from urllib3.util.timeout import Timeout as Urllib3Timeout
 
 from pyhugegraph.utils.authentication import request_auth
@@ -62,7 +63,7 @@ def _tighten_response_socket_timeout(response: requests.Response, effective_dead
 
 _REQUEST_RETRIES: ContextVar[bool] = ContextVar("hugegraph_request_retries", default=True)
 _REQUEST_DEADLINE: ContextVar[float | None] = ContextVar("hugegraph_request_deadline", default=None)
-_REQUEST_GUARDED: ContextVar[bool] = ContextVar("hugegraph_request_guarded", default=False)
+_REQUEST_MAX_BYTES: ContextVar[int | None] = ContextVar("hugegraph_request_max_bytes", default=None)
 
 
 def _close_response_without_draining(response: requests.Response) -> None:
@@ -83,82 +84,78 @@ def _close_response_without_draining(response: requests.Response) -> None:
         response.close()
 
 
-class _GuardedSession(requests.Session):
-    """Session subclass that suppresses implicit redirect-body buffering when redirects are disabled under guard."""
-
-    def resolve_redirects(
-        self,
-        resp,
-        req,
-        stream=False,
-        timeout=None,
-        verify=True,
-        cert=None,
-        proxies=None,
-        yield_requests=False,
-        **adapter_kwargs,
-    ):
-        if yield_requests and _REQUEST_GUARDED.get():
-            return iter(())
-        return super().resolve_redirects(
-            resp,
-            req,
-            stream=stream,
-            timeout=timeout,
-            verify=verify,
-            cert=cert,
-            proxies=proxies,
-            yield_requests=yield_requests,
-            **adapter_kwargs,
-        )
-
-
-def _receive_headers(connection: HTTPConnection, getresponse):
-    """Interrupt header parsing when a peer trickles bytes past the deadline."""
-    deadline = _REQUEST_DEADLINE.get()
-    if deadline is None:
-        return getresponse()
+def _limit_read_timeout(sock, deadline: float) -> None:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        connection.close()
         raise TimeoutError("Response exceeded total deadline")
-    sock = connection.sock
-    timed_out = threading.Event()
+    timeout = sock.gettimeout()
+    if timeout is None or remaining < timeout:
+        sock.settimeout(remaining)
 
-    def _abort() -> None:
-        timed_out.set()
-        if sock is not None:
-            with contextlib.suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                sock.close()
 
-    timer = threading.Timer(remaining, _abort)
-    timer.daemon = True
-    timer.start()
-    try:
-        resp = getresponse()
-    except Exception as exc:
-        if timed_out.is_set() or time.monotonic() > deadline:
-            raise TimeoutError("Response headers exceeded total deadline") from exc
-        raise
-    finally:
-        timer.cancel()
-    if timed_out.is_set() or time.monotonic() > deadline:
-        with contextlib.suppress(Exception):
-            resp.close()
-        raise TimeoutError("Response headers exceeded total deadline")
-    return resp
+class _ProxyReadSocket:
+    """SSLTransport can receive several outer TLS records during a single read."""
+
+    def __init__(self, sock, deadline: float):
+        self._sock = sock
+        self._deadline = deadline
+
+    def recv(self, size):
+        _limit_read_timeout(self._sock, self._deadline)
+        return self._sock.recv(size)
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+class _DeadlineReader(io.RawIOBase):
+    """Recompute the remaining time before every receive, including HTTP framing."""
+
+    def __init__(self, raw, sock, deadline: float):
+        self._raw = raw
+        self._sock = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer):
+        _limit_read_timeout(self._sock, self._deadline)
+        if not isinstance(self._sock, SSLTransport):
+            return self._raw.readinto(buffer)
+        # The connection belongs exclusively to this response during readinto.
+        outer = self._sock.socket
+        self._sock.socket = _ProxyReadSocket(outer, self._deadline)
+        try:
+            return self._raw.readinto(buffer)
+        finally:
+            self._sock.socket = outer
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        try:
+            self._raw.close()
+        finally:
+            super().close()
+
+
+class _DeadlineResponse(HTTPResponse):
+    def __init__(self, sock, *args, **kwargs):
+        super().__init__(sock, *args, **kwargs)
+        deadline = _REQUEST_DEADLINE.get()
+        if deadline is not None:
+            # No bytes have been buffered yet. Keep the original socket file's
+            # ownership and let HTTPResponse close it before pool reuse.
+            self.fp = io.BufferedReader(_DeadlineReader(self.fp.detach(), sock, deadline))
 
 
 class _DeadlineHTTPConnection(HTTPConnection):
-    def getresponse(self):
-        return _receive_headers(self, super().getresponse)
+    response_class = _DeadlineResponse
 
 
 class _DeadlineHTTPSConnection(HTTPSConnection):
-    def getresponse(self):
-        return _receive_headers(self, super().getresponse)
+    response_class = _DeadlineResponse
 
 
 class _DeadlineHTTPConnectionPool(urllib3.HTTPConnectionPool):
@@ -273,10 +270,21 @@ class _BoundedStreamDecompressor:
 class _RetryAdapter(HTTPAdapter):
     def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
         super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
-        pools = self.poolmanager.pool_classes_by_scheme.copy()
+        self._install_deadline_pools(self.poolmanager)
+
+    def proxy_manager_for(self, proxy, **proxy_kwargs):
+        manager = super().proxy_manager_for(proxy, **proxy_kwargs)
+        # Preserve specialized transports such as SOCKS.
+        if manager.pool_classes_by_scheme.get("http") is urllib3.HTTPConnectionPool:
+            self._install_deadline_pools(manager)
+        return manager
+
+    @staticmethod
+    def _install_deadline_pools(manager):
+        pools = manager.pool_classes_by_scheme.copy()
         pools["http"] = _DeadlineHTTPConnectionPool
         pools["https"] = _DeadlineHTTPSConnectionPool
-        self.poolmanager.pool_classes_by_scheme = pools
+        manager.pool_classes_by_scheme = pools
 
     def __copy__(self):
         # HTTPAdapter's pickle hooks recreate pools; bypass them for this
@@ -290,7 +298,8 @@ class _RetryAdapter(HTTPAdapter):
         # shallow adapter copy retain the same pools without mutating other calls.
         adapter = self
         deadline = _REQUEST_DEADLINE.get()
-        guarded = _REQUEST_GUARDED.get()
+        max_bytes = _REQUEST_MAX_BYTES.get()
+        guarded = deadline is not None or max_bytes is not None
         if guarded or not _REQUEST_RETRIES.get():
             # Guarded calls share one retry counter across transport and status errors.
             adapter = copy(self)
@@ -309,7 +318,12 @@ class _RetryAdapter(HTTPAdapter):
             else:
                 connect, read = timeout if isinstance(timeout, tuple) else (timeout, timeout)
                 kwargs["timeout"] = Urllib3Timeout(total=remaining, connect=connect, read=read)
-        return HTTPAdapter.send(adapter, request, *args, **kwargs)
+        response = HTTPAdapter.send(adapter, request, *args, **kwargs)
+        if guarded and response.is_redirect:
+            # Requests reads the body to prepare Response.next even when redirects
+            # are disabled. Bound it before returning to the original Session.
+            _read_guarded_response(response, request.method, max_bytes, deadline)
+        return response
 
 
 def _retry_body_position(kwargs: dict[str, Any]) -> tuple[bool, int | None]:
@@ -447,7 +461,7 @@ class HGraphSession:
         self._limits: ContextVar[tuple[int | None, float | None, bool]] = ContextVar(
             "hugegraph_request_limits", default=(None, None, True)
         )
-        self._session = session if session else _GuardedSession()
+        self._session = session if session else requests.Session()
         self.__configure_session()
 
     def __configure_session(self):
@@ -650,12 +664,6 @@ class HGraphSession:
         )
         guarded = effective_max_bytes is not None or effective_deadline is not None
         session = self._session
-        if guarded and type(session) is requests.Session:
-            # Keep Session.send (hooks, cookies and adapters) while suppressing
-            # Requests' eager redirect preparation on this call only.
-            session_view = _GuardedSession.__new__(_GuardedSession)
-            session_view.__dict__.update(vars(session))
-            session = session_view
         if guarded:
             if not any(k.lower() == "accept-encoding" for k in headers):
                 headers["Accept-Encoding"] = "gzip, deflate"
@@ -664,7 +672,7 @@ class HGraphSession:
 
         policy = _REQUEST_RETRIES.set(effective_retries)
         deadline_token = _REQUEST_DEADLINE.set(effective_deadline)
-        guarded_token = _REQUEST_GUARDED.set(guarded)
+        cap_token = _REQUEST_MAX_BYTES.set(effective_max_bytes)
         try:
             if guarded:
                 response = self._send_guarded(
@@ -674,7 +682,7 @@ class HGraphSession:
             else:
                 response = getattr(session, method.lower())(url, auth=auth, headers=headers, timeout=timeout, **kwargs)
         finally:
-            _REQUEST_GUARDED.reset(guarded_token)
+            _REQUEST_MAX_BYTES.reset(cap_token)
             _REQUEST_DEADLINE.reset(deadline_token)
             _REQUEST_RETRIES.reset(policy)
         if log.isEnabledFor(logging.DEBUG):

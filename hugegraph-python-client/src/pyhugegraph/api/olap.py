@@ -45,9 +45,10 @@ class OlapManager(HugeParamsBase):
     ) -> Any:
         """Submit, wait and return the decoded result; use submit for asynchronous use."""
         TaskManager.validate_wait(timeout, poll_interval)
-        receipt = self.submit(name, parameters)
-        tasks = TaskManager(self.session)
-        return tasks.result(tasks.wait(receipt["task_id"], timeout, poll_interval))
+        with self.session.operation():
+            receipt = self.submit(name, parameters)
+            tasks = TaskManager(self.session)
+            return tasks.result(tasks.wait(receipt["task_id"], timeout, poll_interval))
 
     # BEGIN GENERATED ALGORITHM METHODS
 

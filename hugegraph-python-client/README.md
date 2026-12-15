@@ -28,6 +28,7 @@ The client probes `/versions` once when no graphspace is supplied. Server 1.7+ s
 A failed probe raises an error instead of guessing a profile. URLs may include a reverse-proxy prefix.
 The default HTTP `(connect, read)` timeout is `(0.5, 15.0)` seconds; set `timeout=(2, 30)` when needed, or pass a positive scalar for both values.
 One client owns one session, shared by all managers. Close the client or use a `with` block.
+`client.use_graph(name)` and `client.use_graphspace(name)` retarget that session; later manager calls use the new graph or graph space without creating another client.
 
 Subsequent snippets assume `client` is open, for example inside the `with` block above.
 

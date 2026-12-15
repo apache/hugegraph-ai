@@ -15,13 +15,40 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import Optional
+from typing import ClassVar, Optional
+
+from pydantic import field_validator
 
 from .models import BaseConfig
 
 
 class HugeGraphConfig(BaseConfig):
     """HugeGraph settings"""
+
+    allow_empty_environment: ClassVar[frozenset[str]] = frozenset({"graph_pwd"})
+    section: ClassVar[str] = "graph"
+    connection_groups: ClassVar[dict[str, tuple[str, ...]]] = {
+        'connection': ('graph_url', 'graph_name', 'graph_user', 'graph_pwd', 'graph_space')
+    }
+
+    @field_validator("graph_url", mode="before")
+    @classmethod
+    def normalize_graph_url(cls, value):
+        if isinstance(value, str) and value.strip():
+            value = value.strip()
+            if "://" not in value:
+                value = "http://" + value
+            scheme, rest = value.split("://", 1)
+            return scheme.lower() + "://" + rest
+        return value
+
+    @field_validator("max_element_id_length")
+    @classmethod
+    def validate_max_element_id_length(cls, value: int) -> int:
+        # a nonpositive limit rejects every id (byte length >= 0), silently emptying the graph
+        if value < 1:
+            raise ValueError(f"max_element_id_length must be a positive integer, got {value}")
+        return value
 
     # graph server config
     graph_url: str = "127.0.0.1:8080"
@@ -35,6 +62,10 @@ class HugeGraphConfig(BaseConfig):
     max_graph_path: int = 10
     max_graph_items: int = 30
     edge_limit_pre_label: int = 8
+
+    # graph element config
+    # exclusive bound: ids must be strictly shorter than this in UTF-8 bytes
+    max_element_id_length: int = 256
 
     # vector config
     vector_dis_threshold: float = 0.9

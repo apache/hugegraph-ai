@@ -47,27 +47,35 @@ class SchemaBuildNode(BaseNode):
         qe_src = self.wk_input.query_examples if self.wk_input.query_examples else None
         if qe_src:
             try:
-                parsed_examples = json.loads(qe_src)
-                # Validate and retain the description and gremlin fields
-                query_examples = [
-                    {
-                        "description": ex.get("description", ""),
-                        "gremlin": ex.get("gremlin", ""),
-                    }
-                    for ex in parsed_examples
-                    if isinstance(ex, dict) and "description" in ex and "gremlin" in ex
-                ]
+                parsed_examples = json.loads(qe_src) if isinstance(qe_src, str) else qe_src
             except json.JSONDecodeError as e:
                 return CStatus(-1, f"Query Examples is not in a valid JSON format: {e}")
+            if not isinstance(parsed_examples, list):
+                return CStatus(-1, "Query Examples must be a JSON array or list.")
+            # Validate and retain the description and gremlin fields
+            query_examples = [
+                {
+                    "description": ex.get("description", ""),
+                    "gremlin": ex.get("gremlin", ""),
+                }
+                for ex in parsed_examples
+                if isinstance(ex, dict) and "description" in ex and "gremlin" in ex
+            ]
 
         # few_shot_schema: already parsed dict or raw JSON string
         few_shot_schema = {}
         fss_src = self.wk_input.few_shot_schema if self.wk_input.few_shot_schema else None
         if fss_src:
             try:
-                few_shot_schema = json.loads(fss_src)
+                parsed_schema = json.loads(fss_src) if isinstance(fss_src, str) else fss_src
             except json.JSONDecodeError as e:
                 return CStatus(-1, f"Few Shot Schema is not in a valid JSON format: {e}")
+            if parsed_schema == []:
+                few_shot_schema = {}
+            elif not isinstance(parsed_schema, dict):
+                return CStatus(-1, "Few Shot Schema must be a JSON object or dict.")
+            else:
+                few_shot_schema = parsed_schema
 
         _context_payload = {
             "raw_texts": raw_texts,

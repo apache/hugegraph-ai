@@ -52,11 +52,21 @@ class BaseFlow(ABC):
         if pipeline is None:
             yield {"error": "No pipeline provided"}
             return
-        state_json = pipeline.getGParamWithNoEmpty("wkflow_state").to_json()
+        state = pipeline.getGParamWithNoEmpty("wkflow_state")
+        state_json = state.to_json()
         log.info("%s post processing success", flow_name)
         stream_flow = state_json.get("stream_generator")
         if stream_flow is None:
             yield {"error": "No stream_generator found in workflow state"}
             return
-        async for chunk in stream_flow:
-            yield chunk
+        try:
+            async for chunk in stream_flow:
+                yield chunk
+        finally:
+            try:
+                aclose = getattr(stream_flow, "aclose", None)
+                if callable(aclose):
+                    await aclose()
+            finally:
+                if hasattr(state, "stream_generator"):
+                    state.stream_generator = None

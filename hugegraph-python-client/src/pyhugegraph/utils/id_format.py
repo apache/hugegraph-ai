@@ -39,12 +39,14 @@ def format_vertex_id(vertex_id, allow_none: bool = False) -> str | None:
         vertex_id = str(vertex_id)
 
     if isinstance(vertex_id, Integral):
+        vertex_id = int(vertex_id)
         if vertex_id < JAVA_LONG_MIN or vertex_id > JAVA_LONG_MAX:
             raise ValueError("The vertex id integer must fit in Java signed long range")
     elif not isinstance(vertex_id, str):
         raise TypeError("The vertex id must be either str or integer")
 
-    return uuid_prefix + json.dumps(vertex_id, allow_nan=False)
+    # Keep non-ASCII text: a "\uXXXX" escape puts an encoded backslash in the URL path, which the server rejects.
+    return uuid_prefix + json.dumps(vertex_id, ensure_ascii=False, allow_nan=False)
 
 
 def format_vertex_id_path(vertex_id, allow_none: bool = False) -> str | None:

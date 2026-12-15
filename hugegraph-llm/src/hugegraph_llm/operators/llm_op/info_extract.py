@@ -18,6 +18,7 @@
 import re
 from typing import Any, Dict, List, Optional
 
+from hugegraph_llm.config import huge_settings
 from hugegraph_llm.document.chunk_split import ChunkSplitter
 from hugegraph_llm.models.llms.base import BaseLLM
 from hugegraph_llm.utils.log import log
@@ -97,61 +98,72 @@ def extract_triples_by_regex_with_schema(schema, text, graph):
     matches = re.findall(pattern, text)
 
     vertices_dict = {v["id"]: v for v in graph["vertices"]}
+    # Index the schema once per call so each triple matches in constant time instead
+    # of scanning every vertex/edge. A triple's LABEL is its subject's vertex_label
+    # or its predicate's edge_label, so both lookups stay independent (either can match).
+    vertex_prop_keys = {(v["vertex_label"], p.lower()) for v in schema["vertices"] for p in v["properties"]}
+    edges_by_label = {}
+    for edge in schema["edges"]:
+        edges_by_label.setdefault(edge["edge_label"], edge)
+
     for match in matches:
         s, p, o, label = [item.strip() for item in match]
         if None in [label, s, p, o]:
             continue
-        # TODO: use a more efficient way to compare the extract & input property
-        p_lower = p.lower()
-        for vertex in schema["vertices"]:
-            if vertex["vertex_label"] == label and any(pp.lower() == p_lower for pp in vertex["properties"]):
-                id = f"{label}-{s}"
-                if id not in vertices_dict:
-                    vertices_dict[id] = {
-                        "id": id,
-                        "name": s,
-                        "label": label,
-                        "properties": {p: o},
-                    }
-                else:
-                    vertices_dict[id]["properties"].update({p: o})
-                break
-        for edge in schema["edges"]:
-            if edge["edge_label"] == label:
-                source_label = edge["source_vertex_label"]
-                source_id = f"{source_label}-{s}"
-                if source_id not in vertices_dict:
-                    vertices_dict[source_id] = {
-                        "id": source_id,
-                        "name": s,
-                        "label": source_label,
-                        "properties": {},
-                    }
-                target_label = edge["target_vertex_label"]
-                target_id = f"{target_label}-{o}"
-                if target_id not in vertices_dict:
-                    vertices_dict[target_id] = {
-                        "id": target_id,
-                        "name": o,
-                        "label": target_label,
-                        "properties": {},
-                    }
-                graph["edges"].append(
-                    {
-                        "start": source_id,
-                        "end": target_id,
-                        "type": label,
-                        "properties": {},
-                    }
-                )
-                break
+        if (label, p.lower()) in vertex_prop_keys:
+            id = f"{label}-{s}"
+            if id not in vertices_dict:
+                vertices_dict[id] = {
+                    "id": id,
+                    "name": s,
+                    "label": label,
+                    "properties": {p: o},
+                }
+            else:
+                vertices_dict[id]["properties"].update({p: o})
+        edge = edges_by_label.get(label)
+        if edge is not None:
+            source_label = edge["source_vertex_label"]
+            source_id = f"{source_label}-{s}"
+            if source_id not in vertices_dict:
+                vertices_dict[source_id] = {
+                    "id": source_id,
+                    "name": s,
+                    "label": source_label,
+                    "properties": {},
+                }
+            target_label = edge["target_vertex_label"]
+            target_id = f"{target_label}-{o}"
+            if target_id not in vertices_dict:
+                vertices_dict[target_id] = {
+                    "id": target_id,
+                    "name": o,
+                    "label": target_label,
+                    "properties": {},
+                }
+            graph["edges"].append(
+                {
+                    "start": source_id,
+                    "end": target_id,
+                    "type": label,
+                    "properties": {},
+                }
+            )
     graph["vertices"] = list(vertices_dict.values())
 
 
 class InfoExtract:
-    def __init__(self, llm: BaseLLM, example_prompt: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        llm: BaseLLM,
+        example_prompt: Optional[str] = None,
+        max_length: Optional[int] = None,
+    ) -> None:
         self.llm = llm
         self.example_prompt = example_prompt
+        self.max_length = huge_settings.max_element_id_length if max_length is None else max_length
+        if self.max_length < 1:
+            raise ValueError(f"max_length must be a positive integer, got {self.max_length}")
 
     def run(self, context: Dict[str, Any]) -> Dict[str, List[Any]]:
         chunks = context["chunks"]
@@ -185,9 +197,15 @@ class InfoExtract:
             prompt = self.example_prompt + prompt
         return self.llm.generate(prompt=prompt)
 
-    # TODO: make 'max_length' be a configurable param in settings.py/settings.cfg
-    def valid(self, element_id: str, max_length: int = 256) -> bool:
-        if len(element_id.encode("utf-8")) >= max_length:
+    def valid(self, element_id: str, max_length: Optional[int] = None) -> bool:
+        """Check an element id against the length limit in UTF-8 bytes (settings by default).
+
+        The limit is exclusive: an id must be *strictly shorter* than `max_length` bytes,
+        so the default 256 allows at most 255 bytes. Kept as-is to preserve the historical
+        comparison; `config.md` documents it next to the setting.
+        """
+        limit = self.max_length if max_length is None else max_length
+        if len(element_id.encode("utf-8")) >= limit:
             log.warning("Filter out GraphElementID too long: %s", element_id)
             return False
         return True

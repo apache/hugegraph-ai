@@ -129,6 +129,52 @@ def test_allowed_literal_tokens_remain_safe():
         assert decision.allowed is True, f"Expected allowed: {query}"
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        "g.V().has('weight', 1e3)",
+        "g.V().has('weight', 1.5e-3)",
+        "g.V().limit(123L)",
+        "g.V().range(0, 2L)",
+        "g.V().has('mask', 0xFF)",
+        "g.V().has('mask', 0b1010)",
+        "g.V().has('count', 1_000)",
+        "g.V().has('ratio', 1.5f)",
+        "g.V().has('ratio', 2d)",
+        "g.V().has('big', 10G)",
+    ],
+)
+def test_groovy_numeric_literals_are_safe(query):
+    decision = check_gremlin_read(query)
+
+    assert decision.allowed is True, decision.reason
+    assert decision.classification == "safe"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "g.V().has('weight', 1e)",
+        "g.V().has('weight', 1e3abc)",
+        "g.V().has('weight', 1e3Lfoo)",
+        "g.V().has('weight', 0x)",
+        "g.V().has('weight', 1__0)",
+    ],
+)
+def test_malformed_numeric_literals_stay_uncertain(query):
+    decision = check_gremlin_read(query)
+
+    assert decision.allowed is False, query
+    assert decision.classification == "uncertain"
+
+
+def test_mutation_after_numeric_literal_is_unsafe():
+    decision = check_gremlin_read("g.V().has('weight', 1e3).drop()")
+
+    assert decision.allowed is False
+    assert decision.classification == "unsafe"
+
+
 def test_edge_endpoint_where_traversal_is_safe():
     decision = check_gremlin_read(
         "g.V().hasLabel('person').has('name','Alice')"

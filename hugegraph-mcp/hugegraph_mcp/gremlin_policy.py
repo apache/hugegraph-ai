@@ -33,6 +33,20 @@ GremlinSafety = GremlinClassification  # Compatibility alias.
 # ========== Classifier constants ==========
 
 _DYNAMIC_MARKERS = ("${", "#{", "->")
+# Supported Groovy numeric literal forms: decimal, hex, binary, scientific
+# notation, digit separators, and numeric type suffixes (long, float, double,
+# BigDecimal, BigInteger, Integer).  Unknown forms remain separate tokens and
+# are rejected by the adjacency check.
+_GROOVY_NUMBER = re.compile(
+    r"""
+    (?:
+        0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*[lLgG]?
+      | 0[bB][01](?:_?[01])*[lLgG]?
+      | \d(?:_?\d)*(?:\.\d(?:_?\d)*)?(?:[eE][+-]?\d(?:_?\d)*)?[fFdDlLgGiI]?
+    )
+    """,
+    re.VERBOSE,
+)
 _MAX_REPEAT_TIMES = 10
 _ALLOWED_ARG_TOKENS = {"true", "false", "null"}
 _WRITE_METHODS = {
@@ -260,20 +274,12 @@ def _lex_gremlin_query(query: str) -> _GremlinLexResult:
 
         if char.isascii() and char.isdigit():
             start = index
-            index += 1
-            seen_dot = False
-            while index < length:
-                current = query[index]
-                if current.isascii() and current.isdigit():
-                    index += 1
-                elif current == "." and not seen_dot:
-                    seen_dot = True
-                    index += 1
-                else:
-                    break
-            value = query[start:index]
-            tokens.append(_GremlinToken("number", value, start, index))
+            match = _GROOVY_NUMBER.match(query, index)
+            end = match.end() if match is not None else index + 1
+            value = query[start:end]
+            tokens.append(_GremlinToken("number", value, start, end))
             normalized.extend(value)
+            index = end
             continue
 
         if char in _SAFE_PUNCTUATION:

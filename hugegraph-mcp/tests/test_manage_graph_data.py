@@ -699,14 +699,14 @@ def test_manage_graph_data_execute_delete_edge_verifies_removed(monkeypatch):
     monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
     reads = []
     writes = []
-    target_counts = iter([1, 0])
+    state = {"exists": True}
 
     def fake_read(query):
         reads.append(query)
         if query.endswith(".limit(2).id()"):
             data = ["edge-1"]
-        elif query == "g.E('edge-1').count()":
-            data = [next(target_counts)]
+        elif query == "g.E('edge-1').limit(2).elementMap()":
+            data = [{"id": "edge-1", "label": "knows"}] if state["exists"] else []
         else:
             data = [1]
         return {
@@ -718,6 +718,7 @@ def test_manage_graph_data_execute_delete_edge_verifies_removed(monkeypatch):
 
     def fake_write(query, **_kwargs):
         writes.append(query)
+        state["exists"] = False
         return {"success": True, "affected": 1, "duration_ms": 1, "is_write": True}
 
     monkeypatch.setattr(manage_graph_data_module.gremlin_tools, "execute_gremlin_read", fake_read)
@@ -739,13 +740,12 @@ def test_manage_graph_data_execute_delete_edge_verifies_removed(monkeypatch):
 
     assert result["ok"] is True
     assert writes == ["g.E('edge-1').drop()"]
-    assert reads[-1] == "g.E('edge-1').count()"
+    assert reads[-1] == "g.E('edge-1').limit(2).elementMap()"
 
 
 def test_manage_graph_data_execute_delete_edge_verify_failure(monkeypatch):
     _mock_schema(monkeypatch)
     monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
-    target_counts = iter([1, 1])
     monkeypatch.setattr(
         manage_graph_data_module.gremlin_tools,
         "execute_gremlin_read",
@@ -753,8 +753,8 @@ def test_manage_graph_data_execute_delete_edge_verify_failure(monkeypatch):
             "data": (
                 ["edge-1"]
                 if query.endswith(".id()")
-                else [next(target_counts)]
-                if query == "g.E('edge-1').count()"
+                else [{"id": "edge-1", "label": "knows"}]
+                if query == "g.E('edge-1').limit(2).elementMap()"
                 else [1]
             ),
             "total": 1,
@@ -788,8 +788,8 @@ def test_manage_graph_data_execute_delete_edge_verify_failure(monkeypatch):
     )
 
     assert result["ok"] is False
-    assert result["error"]["type"] == "DELETE_VERIFY_FAILED"
-    assert result["error"]["details"]["failed_items"][0]["type"] == ("DELETE_VERIFY_FAILED")
+    assert result["error"]["type"] == "WRITE_CONFLICT"
+    assert result["error"]["details"]["failed_items"][0]["reason_code"] == "POST_WRITE_STATE_CONFLICT"
 
 
 def test_graph_data_to_change_plan_maps_create_operations():
@@ -1941,9 +1941,15 @@ def test_manage_graph_data_replayed_confirmation_does_not_execute_twice(
 
     def fake_read(query):
         read_calls.append(query)
-        count = 0 if "bothE()" in query else int(state["target_exists"])
+        if query.endswith(".limit(2).id()"):
+            data = ["edge-replay"] if state["target_exists"] else []
+        elif query == "g.E('edge-replay').limit(2).elementMap()":
+            data = [{"id": "edge-replay", "label": "knows"}] if state["target_exists"] else []
+        else:
+            count = 0 if "bothE()" in query else int(state["target_exists"])
+            data = [count]
         return {
-            "data": [count],
+            "data": data,
             "total": 1,
             "duration_ms": 1,
             "is_read": True,
@@ -1954,14 +1960,14 @@ def test_manage_graph_data_replayed_confirmation_does_not_execute_twice(
         "execute_gremlin_read",
         fake_read,
     )
-    execute_calls = []
+    write_calls = []
 
-    def fake_execute(plan, *, live_schema):
-        execute_calls.append((plan, live_schema))
+    def fake_write(query, **_kwargs):
+        write_calls.append(query)
         state["target_exists"] = False
-        return {"success": True, "results": [{"success": True}]}
+        return {"success": True, "affected": 1, "is_write": True}
 
-    monkeypatch.setattr(manage_graph_data_module, "execute_graph_change_plan", fake_execute)
+    monkeypatch.setattr(manage_graph_data_module.gremlin_tools, "execute_gremlin_write", fake_write)
     dry_run = manage_graph_data_module.manage_graph_data(
         mode="delete", change_plan=_delete_edge_plan(), nonce="data-replay"
     )
@@ -1977,37 +1983,39 @@ def test_manage_graph_data_replayed_confirmation_does_not_execute_twice(
     }
 
     first = manage_graph_data_module.manage_graph_data(**arguments)
+    reads_after_first = len(read_calls)
     second = manage_graph_data_module.manage_graph_data(**arguments)
 
     assert first["ok"] is True
     assert second["ok"] is False
     assert second["error"]["type"] == "PLAN_ALREADY_USED"
     assert state["target_exists"] is False
-    assert len(execute_calls) == 1
-    assert len(read_calls) == 3
+    assert write_calls == ["g.E('edge-replay').drop()"]
+    assert len(read_calls) == reads_after_first
 
 
 def test_confirm_executes_server_plan_not_caller_payload(monkeypatch):
     _mock_schema(monkeypatch)
     monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
+    state = {"exists": True}
 
     def fake_read(query):
         if ".limit(2).id()" in query:
             return {"data": ["server-target"], "is_read": True}
+        if query == "g.E('server-target').limit(2).elementMap()":
+            data = [{"id": "server-target", "label": "knows"}] if state["exists"] else []
+            return {"data": data, "is_read": True}
         return {"data": [1], "is_read": True}
 
     monkeypatch.setattr(manage_graph_data_module.gremlin_tools, "execute_gremlin_read", fake_read)
-    executed = []
+    writes = []
 
-    def fake_execute(plan, *, live_schema):
-        executed.append(plan)
-        return {
-            "success": True,
-            "status": "APPLIED",
-            "results": [{"status": "APPLIED"}],
-        }
+    def fake_write(query, **_kwargs):
+        writes.append(query)
+        state["exists"] = False
+        return {"success": True, "affected": 1, "is_write": True}
 
-    monkeypatch.setattr(manage_graph_data_module, "execute_graph_change_plan", fake_execute)
+    monkeypatch.setattr(manage_graph_data_module.gremlin_tools, "execute_gremlin_write", fake_write)
     dry_run = manage_graph_data_module.manage_graph_data(
         mode="delete", change_plan=_delete_edge_plan(), nonce="stored-plan"
     )
@@ -2026,14 +2034,14 @@ def test_confirm_executes_server_plan_not_caller_payload(monkeypatch):
     )
 
     assert result["ok"] is True
-    assert executed[0]["operations"][0]["target_id"] == "server-target"
-    assert executed[0]["operations"][0]["source_match"] == {"name": "Alice"}
+    assert writes == ["g.E('server-target').drop()"]
+    assert result["data"]["results"][0]["target_id"] == "server-target"
 
 
 def test_manage_graph_data_missing_compiled_target_is_already_applied(
     monkeypatch,
 ):
-    from hugegraph_mcp.confirmation_store import ConfirmationStore
+    from hugegraph_mcp.plan_store import plan_store_from_config
 
     _mock_schema(monkeypatch)
     monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
@@ -2041,7 +2049,9 @@ def test_manage_graph_data_missing_compiled_target_is_already_applied(
 
     def fake_read(query):
         if query.endswith(".limit(2).id()"):
-            data = ["vertex-1"] if state["target_exists"] else []
+            data = ["edge-stale"] if state["target_exists"] else []
+        elif query == "g.E('edge-stale').limit(2).elementMap()":
+            data = [{"id": "edge-stale", "label": "knows"}] if state["target_exists"] else []
         else:
             count = 0 if "bothE()" in query else int(state["target_exists"])
             data = [count]
@@ -2078,7 +2088,9 @@ def test_manage_graph_data_missing_compiled_target_is_already_applied(
 
     assert stale["ok"] is True
     assert stale["data"]["results"][0]["status"] == "ALREADY_APPLIED"
-    assert ConfirmationStore.from_config().has_consumed(context["nonce"]) is True
+    persisted = plan_store_from_config().get_plan_record(dry_run["data"]["plan_id"])
+    assert persisted is not None
+    assert persisted["status"] == "ALREADY_APPLIED"
     assert writes == []
 
     replay = manage_graph_data_module.manage_graph_data(**arguments)

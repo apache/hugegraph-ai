@@ -37,6 +37,7 @@ def test_import_graph_data_tool_extract_routes_to_extract(monkeypatch):
 
 
 def test_import_graph_data_tool_ingest_routes_to_mcp_import(monkeypatch):
+    monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
     calls = []
     graph_data = {"vertices": [], "edges": []}
 

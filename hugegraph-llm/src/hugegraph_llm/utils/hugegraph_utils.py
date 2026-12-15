@@ -28,7 +28,7 @@ import requests
 from pyhugegraph.client import PyHugeClient
 from requests.auth import HTTPBasicAuth
 
-from hugegraph_llm.config import huge_settings, resource_path
+from hugegraph_llm.config import huge_settings, resource_path, runtime_config_lock
 from hugegraph_llm.utils.log import log
 
 MAX_BACKUP_DIRS = 7
@@ -40,6 +40,18 @@ BACKUP_DIR = str(os.path.join(resource_path, "backup-graph-data-4020", huge_sett
 def run_gremlin_query(query, fmt=True, connection=None):
     res = get_hg_client(connection=connection).gremlin().exec(query)
     return json.dumps(res, indent=4, ensure_ascii=False) if fmt else res
+
+
+def snapshot_graph_connection() -> dict:
+    """Atomically snapshot the configured HugeGraph connection under ``runtime_config_lock``."""
+    with runtime_config_lock:
+        return {
+            "url": _normalize_graph_url(huge_settings.graph_url),
+            "graph": huge_settings.graph_name,
+            "user": huge_settings.graph_user,
+            "pwd": huge_settings.graph_pwd,
+            "graphspace": huge_settings.graph_space,
+        }
 
 
 def get_hg_client(connection=None):

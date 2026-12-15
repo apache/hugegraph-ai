@@ -20,10 +20,15 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from hugegraph_mcp.envelope import ErrorType, envelope_err
+from hugegraph_mcp.graph_routes import GraphRouteError
 from hugegraph_mcp.plan_store import (
     PlanStore,
     PlanTransitionError,
     plan_store_from_config,
+)
+from hugegraph_mcp.target_context import (
+    resolve_target_from_config,
+    target_mismatch_details,
 )
 from hugegraph_mcp.write_executor import WriteExecutor, WriteExecutorRegistry
 from hugegraph_mcp.write_plan import (
@@ -32,6 +37,7 @@ from hugegraph_mcp.write_plan import (
     OperationPlan,
     PlanStatus,
     WritePlan,
+    _thaw,
 )
 
 ReconcileReader = Callable[[WritePlan, OperationPlan], Mapping[str, Any]]
@@ -58,10 +64,10 @@ def reconcile_operation_state(
 ) -> ApplyStatus:
     """Classify observed state without performing any write."""
 
-    observed = dict(observed_state)
-    if observed == dict(desired_state):
+    observed = _thaw(observed_state)
+    if observed == _thaw(desired_state):
         return ApplyStatus.APPLIED
-    if observed == dict(expected_state):
+    if observed == _thaw(expected_state):
         return ApplyStatus.RETRYABLE_NOT_APPLIED
     if kind.startswith("DELETE_") and observed.get("exists") is False:
         return ApplyStatus.APPLIED
@@ -81,12 +87,28 @@ class WriteReconciler:
                 "No persisted write plan matches this plan_id.",
                 retryable=False,
             )
-        if record["tool_name"] == "legacy":
+        if record.get("tool_name") == "legacy":
             return envelope_err(
                 ErrorType.FEATURE_DISABLED,
                 "Legacy confirmation state cannot be safely reconciled.",
                 retryable=False,
                 details={"reason_code": "LEGACY_PLAN_NOT_RECONCILABLE"},
+            )
+        try:
+            target = resolve_target_from_config()
+        except GraphRouteError as exc:
+            return envelope_err(
+                ErrorType.VALIDATION_ERROR,
+                f"Invalid graph route configuration: {exc!s}",
+                retryable=False,
+            )
+        mismatch = target_mismatch_details(target, record)
+        if mismatch is not None:
+            return envelope_err(
+                ErrorType.WRITE_CONFLICT,
+                "Active HugeGraph target does not match the persisted write plan.",
+                retryable=False,
+                details=mismatch,
             )
         try:
             plan = self.store.begin_reconcile(plan_id)

@@ -155,6 +155,7 @@ class GraphQueryNode(BaseNode):
             context["simple_schema"],
             vertices=vertices,
             gremlin_prompt=self.gremlin_prompt,
+            use_raw_example=self._num_gremlin_generate_example > 0,
         ).run(query=query, query_embedding=query_embedding)
         if self._num_gremlin_generate_example > 0:
             gremlin = gremlin_response["result"]

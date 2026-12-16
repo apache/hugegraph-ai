@@ -67,3 +67,18 @@ def test_search_uses_qdrant_query_points_contract(qdrant_vector_store):
         query=[0.1, 0.2],
         limit=7,
     )
+
+
+def test_search_includes_distance_equal_to_threshold(qdrant_vector_store):
+    client = Mock(spec_set=["query_points"])
+    client.query_points.return_value = SimpleNamespace(
+        points=[
+            SimpleNamespace(score=1.0, payload={"property": "exact"}),
+            SimpleNamespace(score=0.5, payload={"property": "far"}),
+        ]
+    )
+    index = qdrant_vector_store.QdrantVectorIndex.__new__(qdrant_vector_store.QdrantVectorIndex)
+    index.client = client
+    index.name = "hugegraph_llm_contract"
+
+    assert index.search([0.1, 0.2], top_k=2, dis_threshold=0.0) == ["exact"]

@@ -103,8 +103,17 @@ class OperatorList:
         schema,
         gremlin_prompt: Optional[str] = None,
         vertices: Optional[List[str]] = None,
+        use_raw_example: bool = True,
     ):
-        self.operators.append(GremlinGenerateSynthesize(self.llm, schema, vertices, gremlin_prompt))
+        self.operators.append(
+            GremlinGenerateSynthesize(
+                self.llm,
+                schema,
+                vertices,
+                gremlin_prompt,
+                use_raw_example=use_raw_example,
+            )
+        )
         return self
 
     def print_result(self):

@@ -37,3 +37,37 @@ def test_prepare_snapshots_one_graph_target(monkeypatch):
         "pwd": "pwd_a",
         "graphspace": "space_a",
     }
+
+
+def test_fetch_node_uses_captured_target_after_config_change(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from hugegraph_llm.nodes.hugegraph_node.fetch_graph_data import FetchGraphDataNode
+    from hugegraph_llm.utils import hugegraph_utils
+
+    monkeypatch.setattr(module.huge_settings, "graph_url", "http://snapshot:8080")
+    monkeypatch.setattr(module.huge_settings, "graph_name", "graph_a")
+    monkeypatch.setattr(module.huge_settings, "graph_user", "user_a")
+    monkeypatch.setattr(module.huge_settings, "graph_pwd", "pwd_a")
+    monkeypatch.setattr(module.huge_settings, "graph_space", "space_a")
+    prepared_input = WkFlowInput()
+    UpdateVidEmbeddingsFlow().prepare(prepared_input)
+
+    monkeypatch.setattr(module.huge_settings, "graph_url", "http://changed:8080")
+    monkeypatch.setattr(module.huge_settings, "graph_name", "graph_b")
+    factory = Mock()
+    monkeypatch.setattr(hugegraph_utils, "PyHugeClient", factory)
+    node = FetchGraphDataNode()
+    node.context = SimpleNamespace()
+    node.wk_input = prepared_input
+
+    node.node_init()
+
+    factory.assert_called_once_with(
+        url="http://snapshot:8080",
+        graph="graph_a",
+        user="user_a",
+        pwd="pwd_a",
+        graphspace="space_a",
+    )

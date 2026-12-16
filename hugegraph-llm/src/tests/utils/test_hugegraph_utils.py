@@ -245,3 +245,27 @@ def test_backup_flow_writes_native_schema_and_cleans_only_reused_directory(tmp_p
     assert json.loads((current / "edges.json").read_text(encoding="utf-8"))[0]["outV"] == "alice"
     assert not (current / "schema.groovy").exists()
     assert (historical / "schema.groovy").read_text(encoding="utf-8") == "historic"
+
+
+def test_get_hg_client_uses_captured_connection_after_config_change(monkeypatch):
+    monkeypatch.setattr(huge_settings, "graph_url", "http://changed:8080")
+    factory = Mock()
+    monkeypatch.setattr("hugegraph_llm.utils.hugegraph_utils.PyHugeClient", factory)
+
+    get_hg_client(
+        {
+            "url": "http://captured:8080/",
+            "graph": "graph_a",
+            "user": "user_a",
+            "pwd": "",
+            "graphspace": "space_a",
+        }
+    )
+
+    factory.assert_called_once_with(
+        url="http://captured:8080",
+        graph="graph_a",
+        user="user_a",
+        pwd="",
+        graphspace="space_a",
+    )

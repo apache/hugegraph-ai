@@ -408,3 +408,79 @@ def test_invalid_batch_count_does_not_mutate_or_save_index(tmp_path, failed_batc
     assert operator.vector_index.index.ntotal == 0
     assert operator.vector_index.properties == []
     assert not (tmp_path / "gremlin_examples").exists()
+
+
+class TestDefaultExampleRecovery:
+    def test_failed_remote_index_build_is_cleaned_and_retried(self, monkeypatch):
+        from hugegraph_llm.operators.index_op import gremlin_example_index_query as module
+
+        rows = pd.DataFrame([{"query": "find all persons", "gremlin": "g.V()"}])
+        monkeypatch.setattr(module.pd, "read_csv", lambda *args, **kwargs: rows)
+
+        existing = {"gremlin_examples": False}
+        created_instances = []
+
+        class FakeVectorIndex:
+            @staticmethod
+            def exist(name):
+                return existing[name]
+
+            @staticmethod
+            def from_name(dim, name):
+                existing[name] = True
+                instance = Mock()
+                instance.get_all_properties.return_value = []
+                created_instances.append(instance)
+                return instance
+
+            @staticmethod
+            def clean(name):
+                existing[name] = False
+
+        embedding = Mock()
+        embedding.get_embedding_dim.return_value = 4
+        embedding.get_texts_embeddings.side_effect = [RuntimeError("provider unavailable"), [[0.1, 0.2]]]
+
+        with pytest.raises(RuntimeError, match="provider unavailable"):
+            GremlinExampleIndexQuery(vector_index=FakeVectorIndex, embedding=embedding, num_examples=1)
+
+        assert existing["gremlin_examples"] is False
+        created_instances[0].save_index_by_name.assert_not_called()
+
+        retry = GremlinExampleIndexQuery(vector_index=FakeVectorIndex, embedding=embedding, num_examples=1)
+
+        assert existing["gremlin_examples"] is True
+        created_instances[1].add.assert_called_once()
+        created_instances[1].save_index_by_name.assert_called_once_with("gremlin_examples")
+        assert retry.vector_index is created_instances[1]
+
+    def test_existing_empty_index_is_rebuilt(self, monkeypatch):
+        from hugegraph_llm.operators.index_op import gremlin_example_index_query as module
+
+        rows = pd.DataFrame([{"query": "find all persons", "gremlin": "g.V()"}])
+        monkeypatch.setattr(module.pd, "read_csv", lambda *args, **kwargs: rows)
+        instance = Mock()
+        instance.get_all_properties.return_value = []
+
+        class FakeVectorIndex:
+            @staticmethod
+            def exist(name):
+                return True
+
+            @staticmethod
+            def from_name(dim, name):
+                return instance
+
+            @staticmethod
+            def clean(name):
+                pass
+
+        embedding = Mock()
+        embedding.get_embedding_dim.return_value = 2
+        embedding.get_texts_embeddings.return_value = [[0.0, 0.0]]
+
+        operator = GremlinExampleIndexQuery(vector_index=FakeVectorIndex, embedding=embedding, num_examples=1)
+
+        assert operator.vector_index is instance
+        instance.add.assert_called_once_with([[0.0, 0.0]], [{"query": "find all persons", "gremlin": "g.V()"}])
+        instance.save_index_by_name.assert_called_once_with("gremlin_examples")

@@ -65,3 +65,39 @@ def test_default_gremlin_generation_path_reaches_execution(monkeypatch):
 
     assert context["graph_result_flag"] == 1
     client.gremlin().exec.assert_called_once_with(gremlin="g.V().limit(1)")
+
+
+def test_zero_template_generation_uses_no_example_and_executes(monkeypatch):
+    prompts = []
+
+    class _RecordingLLM:
+        def generate(self, prompt):
+            prompts.append(prompt)
+            return "```gremlin\ng.V().limit(1)\n```"
+
+    embedding = Mock()
+    embedding.get_embedding_dim.return_value = 4
+    monkeypatch.setattr(Embeddings, "get_embedding", lambda self: embedding)
+    monkeypatch.setattr(LLMs, "get_text2gql_llm", lambda self, **kwargs: _RecordingLLM())
+
+    client = Mock()
+    client.gremlin().exec.return_value = {"data": [{"id": "1"}]}
+    node = SimpleNamespace(
+        operator_list=OperatorList(None, None),
+        _num_gremlin_generate_example=0,
+        gremlin_prompt="",
+        _client=client,
+        init_client=lambda context: None,
+    )
+    node._gremlin_generate_query = lambda context: module.GraphQueryNode._gremlin_generate_query(node, context)
+
+    context = module.GraphQueryNode.operator_schedule(
+        node,
+        {"query": "find one vertex", "simple_schema": ""},
+    )
+
+    assert context["graph_result_flag"] == 1
+    assert len(prompts) == 2
+    assert all("who is peter" not in prompt for prompt in prompts)
+    assert all("g.V().has('name', 'peter')" not in prompt for prompt in prompts)
+    client.gremlin().exec.assert_called_once_with(gremlin="g.V().limit(1)")

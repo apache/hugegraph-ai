@@ -31,6 +31,41 @@ One client owns one session, shared by all managers. Close the client or use a `
 
 Subsequent snippets assume `client` is open, for example inside the `with` block above.
 
+## Limit HTTP responses and elapsed time
+
+Use a request guard to share a deadline across several calls. The byte limit applies to each decoded response.
+
+```python
+from pyhugegraph.utils.exceptions import ResponseTooLargeError
+from requests.exceptions import Timeout
+
+try:
+    with client.session.request_guard(max_response_bytes=1_048_576, deadline_seconds=5, retries=False):
+        graphs = client.graphs().list()
+        schema = client.schema().get_schema()
+except ResponseTooLargeError as exc:
+    print(f"Response exceeds {exc.max_bytes} bytes")
+except Timeout:
+    print("Request timed out")
+```
+
+The deadline starts on entry. Nested guards and individual `client.session.request(...)` calls can tighten the limits.
+Limits apply to this client in the current execution context. Leaving the block restores the previous settings.
+Connect and read timeouts still apply. Guarded calls share one retry count across connection errors and retryable HTTP responses.
+The client only retries eligible methods with replayable bodies. Without a deadline, retries of seekable files restore the original offset.
+With a per-call or inherited `deadline_seconds`, use buffered bytes, text, JSON or in-memory forms (mappings or lists of pairs).
+Memory views are copied to bytes. Form values can include lists, tuples and ranges, but not streaming iterators.
+Streaming iterators, file-like bodies and multipart uploads raise `ValueError` before dispatch because the client cannot interrupt a blocking producer.
+Buffer the payload before entering the guard or omit the deadline for streaming uploads. A response byte limit alone still permits streaming.
+For direct connections and HTTP(S) proxies, the deadline also covers response headers, chunk framing and trailers.
+Guarded calls use the original injected Requests session, including subclass state and cookies.
+The client adapter checks redirect bodies before Requests prepares the next request. Custom transports that bypass this adapter must enforce their own limits.
+A deadline cannot cancel work already running on the server or interrupt a blocking DNS lookup.
+
+With a byte or time limit, the client disables automatic redirects and accepts identity, gzip and deflate responses.
+It reads the body before validation. For non-redirect responses, custom Requests response hooks run first. A hook that reads the body itself can allocate memory before the client checks the decoded size. Compressed transfers also have a wire limit of
+`max(2 * max_response_bytes, max_response_bytes + 4096)` when a byte limit is set.
+
 ## Choose an API
 
 | Need | Entry | Result |

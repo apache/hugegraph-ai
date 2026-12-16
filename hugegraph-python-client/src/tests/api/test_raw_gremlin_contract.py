@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 from pyhugegraph.api.gremlin import GremlinManager
+from pyhugegraph.utils.huge_requests import HGraphSession
 
 pytestmark = pytest.mark.contract
 
@@ -45,4 +46,5 @@ def test_gremlin_exec_does_not_claim_unimplemented_per_request_budgets():
 
     assert tuple(parameters) == ("self", "gremlin")
     assert contract["evaluation_timeout"]["status"] == "not_selectable_per_request"
-    assert contract["streaming_http_byte_cap"]["status"] == ("unsupported_response_is_fully_materialized")
+    assert contract["streaming_http_byte_cap"]["status"] == ("opt_in_via_session_request_guard")
+    assert "max_response_bytes" in inspect.signature(HGraphSession.request_guard).parameters

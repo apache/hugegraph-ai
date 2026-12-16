@@ -40,55 +40,58 @@ class KeywordExtract:
         self._query = text
         self._language = llm_settings.language.lower()
         self._max_keywords = max_keywords
+        self._default_max_keywords = max_keywords
         self._extract_template = extract_template or prompt.keywords_extract_prompt
         self._extract_method = llm_settings.keyword_extract_type.lower()
         self._textrank_model = MultiLingualTextRank(keyword_num=max_keywords, window_size=llm_settings.window_size)
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
-        if self._query is None:
-            self._query = context.get("query")
-            assert self._query is not None, "No query for keywords extraction."
-        else:
-            context["query"] = self._query
-
-        if self._llm is None:
-            self._llm = LLMs().get_extract_llm()
-            assert isinstance(self._llm, BaseLLM), "Invalid LLM Object."
+        query = self._query if self._query is not None else context.get("query")
+        assert query is not None, "No query for keywords extraction."
+        context["query"] = query
 
         # Use English by default
         self._language = "chinese" if self._language == "cn" else "english"
-        max_keyword_num = context.get("max_keywords", self._max_keywords)
+        max_keyword_num = context.get("max_keywords", self._default_max_keywords)
         try:
             max_keyword_num = int(max_keyword_num)
         except (TypeError, ValueError):
-            max_keyword_num = self._max_keywords
-        self._max_keywords = max(1, max_keyword_num)
+            max_keyword_num = self._default_max_keywords
+        max_keywords = max(1, max_keyword_num)
+        self._max_keywords = max_keywords
 
         method = (context.get("extract_method", self._extract_method) or "LLM").strip().lower()
-        if method == "llm":
-            # LLM method
-            ranks = self._extract_with_llm()
-        elif method == "textrank":
-            # TextRank method
-            ranks = self._extract_with_textrank()
-        elif method == "hybrid":
-            # Hybrid method
-            ranks = self._extract_with_hybrid()
-        else:
+        if method not in ("llm", "textrank", "hybrid"):
             log.warning("Invalid extract_method %s", method)
             raise ValueError(f"Invalid extract_method: {method}")
 
+        if method in ("llm", "hybrid") and self._llm is None:
+            self._llm = LLMs().get_extract_llm()
+            assert isinstance(self._llm, BaseLLM), "Invalid LLM Object."
+
+        if method == "llm":
+            # LLM method
+            ranks = self._extract_with_llm(query=query, max_keywords=max_keywords)
+        elif method == "textrank":
+            # TextRank method
+            ranks = self._extract_with_textrank(query=query)
+        else:
+            # Hybrid method
+            ranks = self._extract_with_hybrid(query=query, max_keywords=max_keywords)
+
         keywords = [] if not ranks else sorted(ranks, key=ranks.get, reverse=True)
         keywords = [k.replace("'", "") for k in keywords]
-        context["keywords"] = keywords[: self._max_keywords]
-        log.info("User Query: %s\nKeywords: %s", self._query, context["keywords"])
+        context["keywords"] = keywords[:max_keywords]
+        log.info("User Query: %s\nKeywords: %s", query, context["keywords"])
 
         # extracting keywords & expanding synonyms increase the call count by 1
         context["call_count"] = context.get("call_count", 0) + 1
         return context
 
-    def _extract_with_llm(self) -> Dict[str, float]:
-        prompt_run = f"{self._extract_template.format(question=self._query, max_keywords=self._max_keywords)}"
+    def _extract_with_llm(self, query: Optional[str] = None, max_keywords: Optional[int] = None) -> Dict[str, float]:
+        query = self._query if query is None else query
+        max_keywords = self._max_keywords if max_keywords is None else max_keywords
+        prompt_run = f"{self._extract_template.format(question=query, max_keywords=max_keywords)}"
         start_time = time.perf_counter()
         response = self._llm.generate(prompt=prompt_run)
         end_time = time.perf_counter()
@@ -96,12 +99,13 @@ class KeywordExtract:
         keywords = self._extract_keywords_from_response(response=response, lowercase=False, start_token="KEYWORDS:")
         return keywords
 
-    def _extract_with_textrank(self) -> Dict[str, float]:
+    def _extract_with_textrank(self, query: Optional[str] = None) -> Dict[str, float]:
         """TextRank mode extraction"""
+        query = self._query if query is None else query
         start_time = time.perf_counter()
         ranks = {}
         try:
-            ranks = self._textrank_model.extract_keywords(self._query)
+            ranks = self._textrank_model.extract_keywords(query)
         except (TypeError, ValueError) as e:
             log.error("TextRank parameter error: %s", e)
         except MemoryError as e:
@@ -110,7 +114,7 @@ class KeywordExtract:
         log.debug("TextRank Keyword extraction time: %.2f seconds", end_time - start_time)
         return ranks
 
-    def _extract_with_hybrid(self) -> Dict[str, float]:
+    def _extract_with_hybrid(self, query: Optional[str] = None, max_keywords: Optional[int] = None) -> Dict[str, float]:
         """Hybrid mode extraction"""
         ranks = {}
 
@@ -121,8 +125,8 @@ class KeywordExtract:
 
         start_time = time.perf_counter()
 
-        llm_scores = self._extract_with_llm()
-        tr_scores = self._extract_with_textrank()
+        llm_scores = self._extract_with_llm(query=query, max_keywords=max_keywords)
+        tr_scores = self._extract_with_textrank(query=query)
         lr_set = set(k for k in llm_scores)
         tr_set = set(k for k in tr_scores)
 

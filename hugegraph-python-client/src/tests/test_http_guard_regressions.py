@@ -19,11 +19,14 @@ from __future__ import annotations
 
 import contextlib
 import gzip
+import json
 import threading
 import time
 import zlib
+from collections import UserDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO, UnsupportedOperation
+from types import MappingProxyType
 from unittest.mock import Mock
 
 import pytest
@@ -646,3 +649,126 @@ def test_redirect_within_limit_preserves_session_hooks_and_cookies():
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_deadline_rejects_slow_upload_before_production_or_dispatch():
+    received = []
+    produced = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received.append(self.path)
+            while size := int(self.rfile.readline(), 16):
+                self.rfile.read(size + 2)
+            self.rfile.readline()
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"[]")
+
+        def log_message(self, format, *args):
+            pass
+
+    def slow_body():
+        for _ in range(4):
+            time.sleep(0.25)
+            produced.append(time.monotonic())
+            yield b"part"
+
+    server, thread = _start_server(Handler)
+    try:
+        with PyHugeClient(
+            f"http://127.0.0.1:{server.server_port}", "hugegraph", "", "", graphspace="DEFAULT"
+        ) as client:
+            with pytest.raises(ValueError, match="deadline_seconds"):
+                client.session.request("upload", method="POST", data=slow_body(), deadline_seconds=0.2)
+            assert not produced
+            assert not received
+            assert client.session.request("upload", method="POST", data=iter([b"part"]), max_response_bytes=8) == []
+            assert len(received) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.parametrize("kind", ["file", "multipart", "form_iterator", "mapping_iterator"])
+def test_inherited_deadline_rejects_streams_before_preparation(http_client, kind, monkeypatch):
+    body = BytesIO(b"abc")
+    values = iter([1, 2])
+    kwargs = {
+        "file": {"data": body},
+        "multipart": {"files": {"file": body}},
+        "form_iterator": {"data": {"a": values}},
+        "mapping_iterator": {"data": UserDict({"a": values})},
+    }[kind]
+    send = Mock(side_effect=AssertionError("unexpected dispatch"))
+    monkeypatch.setattr(requests.Session, "send", send)
+    with http_client.session.request_guard(deadline_seconds=1), pytest.raises(ValueError, match="deadline_seconds"):
+        http_client.session.request("upload", method="POST", **kwargs)
+    if kind in ("form_iterator", "mapping_iterator"):
+        assert next(values) == 1
+    else:
+        assert body.tell() == 0
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"data": b"body"}, b"body"),
+        ({"data": bytearray(b"binary")}, b"binary"),
+        ({"data": memoryview(b"view").cast("H")}, b"view"),
+        ({"data": "text"}, b"text"),
+        ({"json": {"a": 1}}, {"a": 1}),
+        ({"data": {"a": [1, 2]}}, b"a=1&a=2"),
+        ({"data": [("a", "b")]}, b"a=b"),
+        ({"data": UserDict({"a": "a b&c"})}, b"a=a+b%26c"),
+        ({"data": MappingProxyType({"a": (1, 2)})}, b"a=1&a=2"),
+        ({"data": requests.structures.CaseInsensitiveDict({"Name": "Alice"})}, b"Name=Alice"),
+        ({"data": {"a": range(3)}}, b"a=0&a=1&a=2"),
+    ],
+)
+def test_buffered_bodies_with_deadline(kwargs, expected):
+    received = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received.append(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"[]")
+
+        def log_message(self, format, *args):
+            pass
+
+    server, thread = _start_server(Handler)
+    try:
+        with PyHugeClient(
+            f"http://127.0.0.1:{server.server_port}", "hugegraph", "", "", graphspace="DEFAULT"
+        ) as client:
+            assert client.session.request("upload", method="POST", deadline_seconds=2, **kwargs) == []
+        assert len(received) == 1
+        actual = json.loads(received[0]) if "json" in kwargs else received[0]
+        assert actual == expected
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_deadline_rejects_stream_added_during_preparation(http_client, monkeypatch):
+    original = requests.Session.prepare_request
+
+    def replace_body(self, request):
+        prepared = original(self, request)
+        prepared.body = iter([b"chunk"])
+        return prepared
+
+    monkeypatch.setattr(requests.Session, "prepare_request", replace_body)
+    dispatch = Mock(side_effect=AssertionError("unexpected dispatch"))
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", dispatch)
+    with pytest.raises(ValueError, match="deadline_seconds"):
+        http_client.session.request("upload", method="POST", data=b"ready", deadline_seconds=1)
+    dispatch.assert_not_called()

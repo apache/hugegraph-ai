@@ -22,6 +22,7 @@ import logging
 import math
 import time
 import zlib
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
@@ -307,6 +308,9 @@ class _RetryAdapter(HTTPAdapter):
                 Retry(total=0, read=False, respect_retry_after_header=False) if guarded else Retry(total=0)
             )
         if deadline is not None:
+            # A custom Session or auth handler can replace the prepared body.
+            if request.body is not None and not isinstance(request.body, (str, bytes, bytearray)):
+                raise ValueError("deadline_seconds requires a buffered request body")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise requests.exceptions.ReadTimeout("Request deadline exceeded before dispatch", request=request)
@@ -324,6 +328,33 @@ class _RetryAdapter(HTTPAdapter):
             # are disabled. Bound it before returning to the original Session.
             _read_guarded_response(response, request.method, max_bytes, deadline)
         return response
+
+
+def _prepare_deadline_upload(kwargs: dict[str, Any]) -> None:
+    """Reject uploads that Requests could consume before the adapter sees them."""
+    data = kwargs.get("data")
+    if kwargs.get("files"):
+        raise ValueError("deadline_seconds does not support multipart uploads")
+    if data is None or isinstance(data, (bytes, str, bytearray)):
+        return
+
+    if isinstance(data, memoryview):
+        # Requests uses len(data) as Content-Length, which may count non-byte elements.
+        kwargs["data"] = data.tobytes()
+        return
+
+    # Inspect the values as well as the outer form without consuming iterators.
+    if isinstance(data, (Mapping, list, tuple)) and not hasattr(data, "read"):
+        fields = data.items() if isinstance(data, Mapping) else data
+        for pair in fields:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                break
+            value = pair[1]
+            if hasattr(value, "__iter__") and not isinstance(value, (str, bytes, list, tuple, range)):
+                break
+        else:
+            return
+    raise ValueError("deadline_seconds requires a buffered request body. Materialize streaming data before dispatch.")
 
 
 def _retry_body_position(kwargs: dict[str, Any]) -> tuple[bool, int | None]:
@@ -663,6 +694,8 @@ class HGraphSession:
             max_response_bytes, deadline_seconds, retries
         )
         guarded = effective_max_bytes is not None or effective_deadline is not None
+        if effective_deadline is not None:
+            _prepare_deadline_upload(kwargs)
         session = self._session
         if guarded:
             if not any(k.lower() == "accept-encoding" for k in headers):

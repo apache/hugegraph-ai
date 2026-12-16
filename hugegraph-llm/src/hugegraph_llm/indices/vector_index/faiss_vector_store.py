@@ -35,6 +35,7 @@ class FaissVectorIndex(VectorStoreBase):
     def __init__(self, embed_dim: int = 1024):
         self.index = faiss.IndexFlatL2(embed_dim)
         self.properties: list[Any] = []
+        self.dimension_mismatch = False
 
     def save_index_by_name(self, *name: str):
         os.makedirs(os.path.join(resource_path, *name), exist_ok=True)
@@ -130,6 +131,7 @@ class FaissVectorIndex(VectorStoreBase):
             vector_index.properties = properties
         else:
             log.warning("dim is different, create a new one.")
+            vector_index.dimension_mismatch = True
         return vector_index
 
     @staticmethod

@@ -411,13 +411,14 @@ def test_invalid_batch_count_does_not_mutate_or_save_index(tmp_path, failed_batc
 
 
 class TestDefaultExampleRecovery:
-    def test_failed_remote_index_build_is_cleaned_and_retried(self, monkeypatch):
+    def test_failed_remote_index_build_is_retried_without_cleanup(self, monkeypatch):
         from hugegraph_llm.operators.index_op import gremlin_example_index_query as module
 
         rows = pd.DataFrame([{"query": "find all persons", "gremlin": "g.V()"}])
         monkeypatch.setattr(module.pd, "read_csv", lambda *args, **kwargs: rows)
 
         existing = {"gremlin_examples": False}
+        clean_calls = []
         created_instances = []
 
         class FakeVectorIndex:
@@ -435,6 +436,7 @@ class TestDefaultExampleRecovery:
 
             @staticmethod
             def clean(name):
+                clean_calls.append(name)
                 existing[name] = False
 
         embedding = Mock()
@@ -444,7 +446,8 @@ class TestDefaultExampleRecovery:
         with pytest.raises(RuntimeError, match="provider unavailable"):
             GremlinExampleIndexQuery(vector_index=FakeVectorIndex, embedding=embedding, num_examples=1)
 
-        assert existing["gremlin_examples"] is False
+        assert existing["gremlin_examples"] is True
+        assert clean_calls == []
         created_instances[0].save_index_by_name.assert_not_called()
 
         retry = GremlinExampleIndexQuery(vector_index=FakeVectorIndex, embedding=embedding, num_examples=1)
@@ -453,6 +456,65 @@ class TestDefaultExampleRecovery:
         created_instances[1].add.assert_called_once()
         created_instances[1].save_index_by_name.assert_called_once_with("gremlin_examples")
         assert retry.vector_index is created_instances[1]
+
+    def test_failed_build_does_not_delete_concurrently_populated_index(self, monkeypatch):
+        from hugegraph_llm.operators.index_op import gremlin_example_index_query as module
+
+        rows = pd.DataFrame([{"query": "find all persons", "gremlin": "g.V()"}])
+        monkeypatch.setattr(module.pd, "read_csv", lambda *args, **kwargs: rows)
+        state = {"props": []}
+        clean_calls = []
+
+        class FakeVectorIndex:
+            @staticmethod
+            def exist(name):
+                return True
+
+            @staticmethod
+            def from_name(dim, name):
+                instance = Mock()
+                instance.get_all_properties.side_effect = lambda: list(state["props"])
+                return instance
+
+            @staticmethod
+            def clean(name):
+                clean_calls.append(name)
+                state["props"] = []
+
+        embedding = Mock()
+        embedding.get_embedding_dim.return_value = 4
+
+        def fail_after_peer_success(*args, **kwargs):
+            # Another initializer finishes populating the shared collection
+            # before this worker's embedding call fails.
+            state["props"] = ["1:peer"]
+            raise RuntimeError("provider unavailable")
+
+        embedding.get_texts_embeddings.side_effect = fail_after_peer_success
+
+        with pytest.raises(RuntimeError, match="provider unavailable"):
+            GremlinExampleIndexQuery(vector_index=FakeVectorIndex, embedding=embedding, num_examples=1)
+
+        assert clean_calls == []
+        assert state["props"] == ["1:peer"]
+
+    def test_dimension_mismatch_preserves_existing_faiss_index(self, tmp_path, monkeypatch):
+        from hugegraph_llm.indices.vector_index import faiss_vector_store
+
+        monkeypatch.setattr(faiss_vector_store, "resource_path", str(tmp_path))
+        old_index = FaissVectorIndex(2)
+        old_index.add([[1.0, 0.0]], ["1:custom"])
+        old_index.save_index_by_name("gremlin_examples")
+        embedding = Mock()
+        embedding.get_embedding_dim.return_value = 4
+
+        query = GremlinExampleIndexQuery(vector_index=FaissVectorIndex, embedding=embedding, num_examples=1)
+
+        embedding.get_texts_embeddings.assert_not_called()
+        assert query.vector_index.dimension_mismatch is True
+        reloaded = FaissVectorIndex.from_name(2, "gremlin_examples")
+        assert reloaded.index.d == 2
+        assert reloaded.get_all_properties() == ["1:custom"]
 
     def test_existing_empty_index_is_rebuilt(self, monkeypatch):
         from hugegraph_llm.operators.index_op import gremlin_example_index_query as module

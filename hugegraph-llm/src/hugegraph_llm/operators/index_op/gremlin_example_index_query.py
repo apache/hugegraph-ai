@@ -16,6 +16,7 @@
 # under the License.
 
 
+import threading
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
@@ -25,6 +26,11 @@ from hugegraph_llm.indices.vector_index.base import VectorStoreBase
 from hugegraph_llm.models.embeddings.base import BaseEmbedding
 from hugegraph_llm.models.embeddings.init_embedding import Embeddings
 from hugegraph_llm.utils.log import log
+
+_EXAMPLE_INDEX_NAME = "gremlin_examples"
+# Serialize the initial check/build within a process so concurrent first
+# requests do not embed and write the defaults more than once.
+_EXAMPLE_INDEX_INIT_LOCK = threading.Lock()
 
 
 class GremlinExampleIndexQuery:
@@ -36,31 +42,24 @@ class GremlinExampleIndexQuery:
     ):
         self.embedding = embedding or Embeddings().get_embedding()
         self.num_examples = num_examples
-        index_name = "gremlin_examples"
-        if not vector_index.exist(index_name):
-            log.warning("No gremlin example index found, will generate one.")
-            self.vector_index = vector_index.from_name(self.embedding.get_embedding_dim(), index_name)
-            self._initialize_default_example_index(vector_index)
-        else:
-            self.vector_index = vector_index.from_name(self.embedding.get_embedding_dim(), index_name)
-            if not self.vector_index.get_all_properties():
-                # Remote backends create the collection in from_name before the
-                # default examples are embedded; an empty collection means a
-                # previous build did not finish and should be retried.
-                log.warning("Gremlin example index is empty, will generate one.")
-                self._initialize_default_example_index(vector_index)
-
-    def _initialize_default_example_index(self, vector_index: type[VectorStoreBase]):
-        try:
-            self._build_default_example_index()
-        except Exception:
-            # Remove the empty collection/files created before the failure so
-            # the next initialization sees a missing index and retries.
-            try:
-                vector_index.clean("gremlin_examples")
-            except Exception as cleanup_error:  # pylint: disable=broad-exception-caught
-                log.warning("Failed to clean incomplete gremlin example index: %s", cleanup_error)
-            raise
+        with _EXAMPLE_INDEX_INIT_LOCK:
+            if not vector_index.exist(_EXAMPLE_INDEX_NAME):
+                log.warning("No gremlin example index found, will generate one.")
+                self.vector_index = vector_index.from_name(self.embedding.get_embedding_dim(), _EXAMPLE_INDEX_NAME)
+                self._build_default_example_index()
+            else:
+                self.vector_index = vector_index.from_name(self.embedding.get_embedding_dim(), _EXAMPLE_INDEX_NAME)
+                if getattr(self.vector_index, "dimension_mismatch", False) is True:
+                    log.warning(
+                        "Gremlin example index dimension does not match the current embedding; "
+                        "keeping the existing index until it is rebuilt."
+                    )
+                elif not self.vector_index.get_all_properties():
+                    # Remote backends create the collection in from_name before the
+                    # default examples are embedded; an empty collection means a
+                    # previous build did not finish and should be retried.
+                    log.warning("Gremlin example index is empty, will generate one.")
+                    self._build_default_example_index()
 
     def _get_match_result(self, context: Dict[str, Any], query: str) -> List[Dict[str, Any]]:
         if self.num_examples <= 0:
@@ -85,7 +84,7 @@ class GremlinExampleIndexQuery:
                 raise ValueError(f"Embedding batch returned {len(batch_embeddings)} vectors for {len(texts)} texts.")
             embeddings.extend(batch_embeddings)
         self.vector_index.add(embeddings, properties)
-        self.vector_index.save_index_by_name("gremlin_examples")
+        self.vector_index.save_index_by_name(_EXAMPLE_INDEX_NAME)
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
         query = context.get("query")

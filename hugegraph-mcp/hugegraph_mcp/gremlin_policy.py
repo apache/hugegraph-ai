@@ -633,6 +633,61 @@ def _parse_repeat_threshold() -> int:
     return parsed
 
 
+def _parse_groovy_number(value: str) -> int | float | None:
+    """Convert a token matched by ``_GROOVY_NUMBER`` to its numeric value."""
+
+    text = value.replace("_", "")
+    try:
+        if text.startswith(("0x", "0X")):
+            digits = text[2:]
+            if digits and digits[-1] in "lLgG":
+                digits = digits[:-1]
+            return int(digits, 16)
+        if text.startswith(("0b", "0B")):
+            digits = text[2:]
+            if digits and digits[-1] in "lLgG":
+                digits = digits[:-1]
+            return int(digits, 2)
+        if any(char in text for char in ".eE"):
+            if text[-1] in "fFdDgG":
+                text = text[:-1]
+            return float(text)
+        if text[-1] in "lLgGiI":
+            text = text[:-1]
+        return int(text, 10)
+    except (ValueError, IndexError):
+        return None
+
+
+def _times_depths(gremlin_query: str) -> list[int | float | None]:
+    """Extract ``times(...)`` numeric depths, using the shared token scanner.
+
+    ``None`` marks a call whose depth is not a single numeric literal and
+    therefore cannot be compared with the advisory threshold.
+    """
+
+    tokens = _lex_gremlin_query(gremlin_query).tokens
+    depths: list[int | float | None] = []
+    for index, token in enumerate(tokens):
+        if token.kind != "identifier" or token.value.lower() != "times":
+            continue
+        if index == 0 or tokens[index - 1].value != ".":
+            continue
+        if index + 1 >= len(tokens) or tokens[index + 1].value != "(":
+            continue
+        end = index + 2
+        while end < len(tokens) and tokens[end].value != ")":
+            end += 1
+        if end >= len(tokens):
+            continue
+        arguments = tokens[index + 2 : end]
+        if len(arguments) == 1 and arguments[0].kind == "number":
+            depths.append(_parse_groovy_number(arguments[0].value))
+        else:
+            depths.append(None)
+    return depths
+
+
 def gremlin_cost_warnings(gremlin_query: str) -> list[str]:
     """轻量成本边界检查：只产 warning 不阻断。非完整 parser，仅挡明显风险。"""
 
@@ -649,10 +704,19 @@ def gremlin_cost_warnings(gremlin_query: str) -> list[str]:
             warnings.append("repeat() without times() may recurse without an explicit depth bound.")
         else:
             max_times = _parse_repeat_threshold()
-            match = re.search(r"times\(\s*(\d+)\s*\)", query_without_strings)
-            if match is not None:
-                depth = int(match.group(1))
-                if depth > max_times:
+            depths = _times_depths(gremlin_query)
+            if not depths:
+                warnings.append(
+                    "repeat().times(n) depth could not be read from a call argument; "
+                    f"cannot compare with recommended maximum {max_times}."
+                )
+            for depth in depths:
+                if depth is None:
+                    warnings.append(
+                        "repeat().times(n) depth cannot be interpreted from a numeric literal; "
+                        f"cannot compare with recommended maximum {max_times}."
+                    )
+                elif depth > max_times:
                     warnings.append(f"repeat().times(n) depth {depth} exceeds recommended maximum {max_times}.")
 
     if any(method in method_set for method in ("path", "group", "profile")) and method_set.isdisjoint(

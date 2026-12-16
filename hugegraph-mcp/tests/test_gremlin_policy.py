@@ -266,6 +266,30 @@ def test_gremlin_cost_warnings_repeat_times_exceeds_threshold(monkeypatch):
     assert any("depth" in warning or "maximum" in warning for warning in warnings)
 
 
+def test_gremlin_cost_warnings_accepts_numeric_depth_forms(monkeypatch):
+    monkeypatch.setenv("HUGEGRAPH_MCP_MAX_REPEAT_TIMES", "10")
+    for depth in ["100", "100L", "0x64", "0b1100100", "1_00", "1e2", "100.0"]:
+        warnings = gremlin_cost_warnings(f"g.V().repeat(out()).times({depth}).limit(10)")
+
+        assert any("depth" in warning or "maximum" in warning for warning in warnings), depth
+
+
+def test_gremlin_cost_warnings_allows_depth_at_threshold(monkeypatch):
+    monkeypatch.setenv("HUGEGRAPH_MCP_MAX_REPEAT_TIMES", "10")
+    for depth in ["10", "10L", "0xA", "1_0"]:
+        warnings = gremlin_cost_warnings(f"g.V().repeat(out()).times({depth}).limit(10)")
+
+        assert not any("depth" in warning for warning in warnings), depth
+
+
+def test_gremlin_cost_warnings_warns_when_depth_cannot_be_interpreted(monkeypatch):
+    monkeypatch.setenv("HUGEGRAPH_MCP_MAX_REPEAT_TIMES", "10")
+
+    warnings = gremlin_cost_warnings("g.V().repeat(out()).times(depth).limit(10)")
+
+    assert any("interpreted" in warning for warning in warnings)
+
+
 def test_gremlin_cost_warnings_group_with_limit_is_not_heavy_warning():
     warnings = gremlin_cost_warnings('g.V().group().by("name").limit(5)')
 

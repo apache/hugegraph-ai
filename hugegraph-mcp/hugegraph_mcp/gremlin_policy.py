@@ -33,6 +33,10 @@ GremlinSafety = GremlinClassification  # Compatibility alias.
 # ========== Classifier constants ==========
 
 _DYNAMIC_MARKERS = ("${", "#{", "->")
+# Groovy expands unicode escapes before lexing, so ``'`` can close a
+# string/comment and expose a following mutation to the server while the raw
+# token scanner still sees it as literal text.
+_UNICODE_ESCAPE = re.compile(r"\\u+[0-9a-fA-F]{4}")
 # Supported Groovy numeric literal forms: decimal, hex, binary, scientific
 # notation, digit separators, and numeric type suffixes (long, float, double,
 # BigDecimal, BigInteger, Integer).  Unknown forms remain separate tokens and
@@ -405,11 +409,18 @@ def _analyze_tokens(lexed: _GremlinLexResult) -> _GremlinTokenAnalysis:
             uncertain = True
             continue
 
-        if token.kind == "string" and any(marker in token.value for marker in _DYNAMIC_MARKERS):
-            # GStrings can interpolate arbitrary Groovy expressions.  Treat
-            # them as ambiguous even though their contents are not code tokens.
-            uncertain = True
-            continue
+        if token.kind == "string":
+            # GStrings can interpolate arbitrary Groovy expressions.  Besides
+            # ``${...}`` Groovy also interpolates bare ``$name``/``$a.b`` in
+            # double-quoted strings, so any dollar sign there is ambiguous.
+            # Single-quoted strings do not interpolate, but existing dynamic
+            # markers remain rejected there for compatibility.
+            if token.value.startswith('"') and "$" in token.value:
+                uncertain = True
+                continue
+            if any(marker in token.value for marker in _DYNAMIC_MARKERS):
+                uncertain = True
+                continue
 
         if token.kind == "punctuation":
             if token.value in _OPEN_TO_CLOSE:
@@ -511,6 +522,8 @@ def classify_gremlin_read_safety(gremlin_query: str) -> GremlinSafety:
     """
 
     if not isinstance(gremlin_query, str) or not gremlin_query.strip():
+        return "uncertain"
+    if _UNICODE_ESCAPE.search(gremlin_query):
         return "uncertain"
 
     lexed = _lex_gremlin_query(gremlin_query)

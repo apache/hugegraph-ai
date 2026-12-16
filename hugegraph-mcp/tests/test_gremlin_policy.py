@@ -237,6 +237,41 @@ def test_interpolated_strings_are_not_treated_as_static_literals():
         assert decision.classification == "uncertain", query
 
 
+def test_bare_dollar_interpolation_in_gstrings_is_uncertain():
+    for query in [
+        'g.V().has("name", "$name")',
+        'g.V().has("name", "$a.b")',
+    ]:
+        decision = check_gremlin_read(query)
+
+        assert decision.allowed is False, query
+        assert decision.classification == "uncertain", query
+
+
+def test_dollar_in_single_quoted_string_is_not_interpolated():
+    decision = check_gremlin_read("g.V().has('name', '$literal')")
+
+    assert decision.allowed is True
+    assert decision.classification == "safe"
+
+
+_GROOVY_APOS = chr(92) + "u0027"
+_GROOVY_STAR = chr(92) + "u002a"
+_GROOVY_A = chr(92) + "u0041"
+
+
+def test_groovy_unicode_escapes_are_uncertain():
+    for query in [
+        f"g.V().has('name','x{_GROOVY_APOS}).drop()//')",
+        f"g.V() /* {_GROOVY_STAR}/.drop()// */",
+        f"g.V().has('name','{_GROOVY_A}')",
+    ]:
+        decision = check_gremlin_read(query)
+
+        assert decision.allowed is False, query
+        assert decision.classification == "uncertain", query
+
+
 def test_gremlin_cost_warnings_bounded_limit_query_is_empty():
     assert gremlin_cost_warnings("g.V().limit(10)") == []
 

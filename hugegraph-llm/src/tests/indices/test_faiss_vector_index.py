@@ -22,6 +22,8 @@ import tempfile
 import unittest
 from pprint import pprint
 
+import numpy as np
+
 from hugegraph_llm.indices.vector_index.faiss_vector_store import FaissVectorIndex
 from hugegraph_llm.models.embeddings.ollama import OllamaEmbedding
 
@@ -123,6 +125,29 @@ class TestVectorIndex(unittest.TestCase):
         self.assertEqual(removed, 0)
         self.assertEqual(index.index.ntotal, 4)
         self.assertEqual(len(index.properties), 4)
+
+    def test_remove_skips_stored_unhashable_properties(self):
+        """A dict added earlier must not abort removal of a valid string property."""
+        index = FaissVectorIndex(self.embed_dim)
+        index.add(self.vectors, ["doc1", {"k": 1}, "doc3", ["a", "b"]])
+
+        removed = index.remove(["doc1", "doc3"])
+
+        self.assertEqual(removed, 2)
+        self.assertEqual(index.index.ntotal, 2)
+        self.assertEqual(index.properties, [{"k": 1}, ["a", "b"]])
+
+    def test_remove_does_not_match_unhashable_stored_properties(self):
+        """Unhashable stored properties are skipped, not compared by equality."""
+        index = FaissVectorIndex(self.embed_dim)
+        index.add(self.vectors, ["doc1", bytearray(b"z"), "doc3", np.array([1, 2])])
+
+        removed = index.remove([b"z", "doc1", "doc3"])
+
+        self.assertEqual(removed, 2)
+        self.assertEqual(index.index.ntotal, 2)
+        self.assertEqual(index.properties[0], bytearray(b"z"))
+        np.testing.assert_array_equal(index.properties[1], np.array([1, 2]))
 
     def test_save_load(self):
         """Test saving and loading the index"""

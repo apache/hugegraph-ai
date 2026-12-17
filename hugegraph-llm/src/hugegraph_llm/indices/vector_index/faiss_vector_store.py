@@ -114,7 +114,7 @@ class FaissVectorIndex(VectorStoreBase):
             os.remove(properties_file)
 
     @staticmethod
-    def from_name(embed_dim: int, *name: str) -> "FaissVectorIndex":
+    def from_name(embed_dim: int, *name: str, preserve_existing: bool = False) -> "FaissVectorIndex":
         index_file = os.path.join(resource_path, *name, INDEX_FILE_NAME)
         properties_file = os.path.join(resource_path, *name, PROPERTIES_FILE_NAME)
         if not os.path.exists(index_file) or not os.path.exists(properties_file):

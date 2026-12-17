@@ -546,3 +546,122 @@ class TestDefaultExampleRecovery:
         assert operator.vector_index is instance
         instance.add.assert_called_once_with([[0.0, 0.0]], [{"query": "find all persons", "gremlin": "g.V()"}])
         instance.save_index_by_name.assert_called_once_with("gremlin_examples")
+
+
+def test_dimension_mismatch_skips_search():
+    operator = object.__new__(GremlinExampleIndexQuery)
+    operator.num_examples = 1
+    operator.embedding = Mock()
+    operator.vector_index = Mock()
+    operator.vector_index.dimension_mismatch = True
+
+    result = operator._get_match_result({"query": "find"}, "find")
+
+    assert result == []
+    operator.vector_index.search.assert_not_called()
+    operator.embedding.get_texts_embeddings.assert_not_called()
+
+
+def test_overlapping_successful_initializations_insert_defaults_once(tmp_path):
+    import os
+    import subprocess
+    import sys
+    import time
+
+    state_path = tmp_path / "examples.state"
+    resource_dir = tmp_path / "resources"
+    resource_dir.mkdir()
+    go_path = tmp_path / "go"
+    ready_paths = [tmp_path / f"ready_{i}" for i in range(2)]
+    script = r'''
+import json, os, sys, time
+from pathlib import Path
+import pandas as pd
+import hugegraph_llm.operators.index_op.gremlin_example_index_query as module
+
+state_path, ready_path, go_path, resource_dir = sys.argv[1:5]
+module.resource_path = resource_dir
+module.pd.read_csv = lambda *args, **kwargs: pd.DataFrame(
+    [
+        {"query": "q1", "gremlin": "g.V()"},
+        {"query": "q2", "gremlin": "g.V().limit(1)"},
+        {"query": "q3", "gremlin": "g.E()"},
+    ]
+)
+
+class FakeInstance:
+    def get_all_properties(self):
+        with open(state_path, encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+
+    def add(self, vectors, props):
+        with open(state_path, "a", encoding="utf-8") as handle:
+            for prop in props:
+                handle.write(json.dumps(prop) + "\n")
+
+    def save_index_by_name(self, *name):
+        pass
+
+class FakeVectorIndex:
+    @staticmethod
+    def exist(name):
+        return os.path.exists(state_path)
+
+    @staticmethod
+    def from_name(embed_dim, name):
+        if not os.path.exists(state_path):
+            open(state_path, "a", encoding="utf-8").close()
+        return FakeInstance()
+
+    @staticmethod
+    def clean(name):
+        if os.path.exists(state_path):
+            os.remove(state_path)
+
+class SlowEmbedding:
+    def get_embedding_dim(self):
+        return 1
+
+    def get_texts_embeddings(self, texts):
+        time.sleep(0.5)
+        return [[0.0] for _ in texts]
+
+Path(ready_path).write_text("ready", encoding="utf-8")
+while not os.path.exists(go_path):
+    time.sleep(0.01)
+
+module.GremlinExampleIndexQuery(
+    vector_index=FakeVectorIndex,
+    embedding=SlowEmbedding(),
+    num_examples=1,
+)
+'''
+    processes = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                script,
+                str(state_path),
+                str(ready_paths[index]),
+                str(go_path),
+                str(resource_dir),
+            ],
+            env=dict(os.environ),
+        )
+        for index in range(2)
+    ]
+    try:
+        deadline = time.time() + 20
+        while time.time() < deadline and not all(path.exists() for path in ready_paths):
+            time.sleep(0.02)
+        assert all(path.exists() for path in ready_paths)
+        go_path.write_text("go", encoding="utf-8")
+        for process in processes:
+            assert process.wait(timeout=30) == 0
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+    lines = [line for line in state_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(lines) == 3

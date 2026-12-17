@@ -43,11 +43,13 @@ class MilvusVectorIndex(VectorStoreBase):
         user="",
         password="",
         embed_dim: int = 1024,
+        preserve_existing: bool = False,
     ):
         self.embed_dim = embed_dim
         self.host = host
         self.port = port
         self.name = COLLECTION_NAME_PREFIX + name
+        self.dimension_mismatch = False
         connections.connect(host=host, port=port, user=user, password=password)
 
         if not utility.has_collection(self.name):
@@ -60,14 +62,23 @@ class MilvusVectorIndex(VectorStoreBase):
                 if field.name == "embedding" and field.params.get("dim"):
                     existing_dim = int(field.params["dim"])
                     if existing_dim != self.embed_dim:
-                        log.debug(
-                            "Milvus collection '%s' dimension mismatch: %d != %d. Recreating.",
-                            self.name,
-                            existing_dim,
-                            self.embed_dim,
-                        )
-                        utility.drop_collection(self.name)
-                        self._create_collection()
+                        if preserve_existing:
+                            log.warning(
+                                "Milvus collection '%s' dimension mismatch: %d != %d. Keeping it.",
+                                self.name,
+                                existing_dim,
+                                self.embed_dim,
+                            )
+                            self.dimension_mismatch = True
+                        else:
+                            log.debug(
+                                "Milvus collection '%s' dimension mismatch: %d != %d. Recreating.",
+                                self.name,
+                                existing_dim,
+                                self.embed_dim,
+                            )
+                            utility.drop_collection(self.name)
+                            self._create_collection()
                         break
 
         self.collection = Collection(self.name)
@@ -236,7 +247,7 @@ class MilvusVectorIndex(VectorStoreBase):
             utility.drop_collection(COLLECTION_NAME_PREFIX + name_str)
 
     @staticmethod
-    def from_name(embed_dim: int, *name: str) -> "MilvusVectorIndex":
+    def from_name(embed_dim: int, *name: str, preserve_existing: bool = False) -> "MilvusVectorIndex":
         name_str = "_".join(name)
         assert index_settings.milvus_host, "Milvus host is not configured"
         return MilvusVectorIndex(
@@ -246,6 +257,7 @@ class MilvusVectorIndex(VectorStoreBase):
             user=index_settings.milvus_user,
             password=index_settings.milvus_password,
             embed_dim=embed_dim,
+            preserve_existing=preserve_existing,
         )
 
     @staticmethod

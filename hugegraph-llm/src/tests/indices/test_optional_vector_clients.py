@@ -89,3 +89,35 @@ def test_installed_qdrant_client_searches_real_local_storage(monkeypatch):
         assert index.search([1.0, 0.0, 0.0], top_k=2, dis_threshold=0.2) == []
     finally:
         client.close()
+
+
+def test_milvus_preserve_existing_keeps_collection_on_dimension_mismatch(monkeypatch):
+    pytest.importorskip("pymilvus", reason="Install the vectordb extra")
+    from hugegraph_llm.indices.vector_index import milvus_vector_store as store
+
+    collections = {"hugegraph_llm_graph_vids": 3}
+    dropped = []
+
+    class FakeCollection:
+        def __init__(self, name, schema=None):
+            if schema is not None:
+                collections[name] = next(f.params["dim"] for f in schema.fields if f.name == "embedding")
+            self.name = name
+            self.schema = SimpleNamespace(fields=[SimpleNamespace(name="embedding", params={"dim": collections[name]})])
+
+    monkeypatch.setattr(store, "Collection", FakeCollection)
+    monkeypatch.setattr(store, "connections", SimpleNamespace(connect=lambda **kwargs: None))
+    monkeypatch.setattr(
+        store,
+        "utility",
+        SimpleNamespace(
+            has_collection=lambda name: name in collections,
+            drop_collection=lambda name: dropped.append(name),
+        ),
+    )
+
+    index = store.MilvusVectorIndex("graph_vids", "localhost", 19530, embed_dim=4, preserve_existing=True)
+
+    assert index.dimension_mismatch is True
+    assert dropped == []
+    assert collections == {"hugegraph_llm_graph_vids": 3}

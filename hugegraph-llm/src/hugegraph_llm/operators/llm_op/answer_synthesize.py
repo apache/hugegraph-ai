@@ -127,9 +127,11 @@ class AnswerSynthesize:
             final_prompt = self._prompt_template.format(context_str=context_str, query_str=question)
             context["call_count"] = context.get("call_count", 0) + 1
             stream = self._llm.agenerate_streaming(prompt=final_prompt)
+            answer = ""
             try:
                 async for token in stream:
-                    context["answer"] = context.get("answer", "") + token
+                    answer += token
+                    context["answer"] = answer
                     yield context
             finally:
                 aclose = getattr(stream, "aclose", None)

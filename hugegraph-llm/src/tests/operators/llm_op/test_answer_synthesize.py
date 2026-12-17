@@ -339,10 +339,19 @@ def test_async_generate_error_cancels_sibling_tasks():
         graph_vector_answer=False,
     )
 
-    with pytest.raises(RuntimeError, match="raw failed"):
-        op.run({"query": "test?", "vector_result": ["fact"]})
+    async def _run():
+        with pytest.raises(RuntimeError, match="raw failed"):
+            await op.async_generate(
+                {"query": "test?", "vector_result": ["fact"]},
+                "",
+                "",
+                "Phrases related to the query:\n1. fact",
+                "",
+                question="test?",
+            )
+        assert events == ["vector_cancelled"]
 
-    assert events == ["vector_cancelled"]
+    asyncio.run(asyncio.wait_for(_run(), timeout=2.0))
 
 
 def test_run_streaming_with_context_body_streams_async_and_closes():
@@ -367,13 +376,23 @@ def test_run_streaming_with_context_body_streams_async_and_closes():
         context_tail="tail",
     )
 
-    async def _collect():
-        return [dict(item) async for item in op.run_streaming({"query": "q1"})]
+    async def _collect(ctx):
+        return [dict(item) async for item in op.run_streaming(ctx)]
 
-    chunks = asyncio.run(asyncio.wait_for(_collect(), timeout=2.0))
+    reused_context: Dict[str, object] = {"query": "q1", "answer": "stale"}
+    chunks = asyncio.run(asyncio.wait_for(_collect(reused_context), timeout=2.0))
     assert [c["answer"] for c in chunks] == [
         "chunk1(head\nbody text\ntail|q1)",
         "chunk1(head\nbody text\ntail|q1) chunk2",
     ]
     assert chunks[-1]["call_count"] == 1
     assert events == ["closed"]
+
+    # Reusing a context whose answer is None also starts fresh without TypeError.
+    reused_context["answer"] = None
+    chunks2 = asyncio.run(asyncio.wait_for(_collect(reused_context), timeout=2.0))
+    assert [c["answer"] for c in chunks2] == [
+        "chunk1(head\nbody text\ntail|q1)",
+        "chunk1(head\nbody text\ntail|q1) chunk2",
+    ]
+    assert chunks2[-1]["call_count"] == 2

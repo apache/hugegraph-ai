@@ -17,10 +17,18 @@
 
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import List, Union
+from typing import Callable, List, Optional, Union
 
 import numpy as np
 from typing_extensions import deprecated
+
+
+class EmbeddingCancelled(RuntimeError):
+    """Raised when a fetch is abandoned because a sibling batch already failed.
+
+    Callers that fan out several batches treat this as "this one never produced a
+    result" and re-raise the failure that triggered it, so it never reaches the user.
+    """
 
 
 class SimilarityMode(str, Enum):
@@ -67,7 +75,12 @@ class BaseEmbedding(ABC):
         """Get the dimension of the embedding."""
 
     @abstractmethod
-    def get_texts_embeddings(self, texts: List[str], batch_size: int = 32) -> List[List[float]]:
+    def get_texts_embeddings(
+        self,
+        texts: List[str],
+        batch_size: int = 32,
+        should_stop: Optional[Callable[[], bool]] = None,
+    ) -> List[List[float]]:
         """Get embeddings for multiple texts with automatic batch splitting.
 
         This method should efficiently process multiple texts at once by leveraging
@@ -78,6 +91,14 @@ class BaseEmbedding(ABC):
         ----------
         texts : List[str]
             A list of text strings to be embedded.
+        batch_size : int, optional
+            Maximum number of texts to process in a single request.
+        should_stop : Callable[[], bool], optional
+            Cooperative cancellation hook, polled between the internal requests of one
+            call. Implementations should raise `EmbeddingCancelled` once it returns
+            true instead of issuing the remaining requests. This is what keeps a
+            parallel fetch from continuing to spend provider calls after a sibling
+            batch has already failed.
 
         Returns
         -------

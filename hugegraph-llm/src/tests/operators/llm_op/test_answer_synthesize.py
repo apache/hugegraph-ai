@@ -371,6 +371,9 @@ def test_run_streaming_with_context_body_streams_async_and_closes():
         return [dict(item) async for item in op.run_streaming({"query": "q1"})]
 
     chunks = asyncio.run(asyncio.wait_for(_collect(), timeout=2.0))
-    assert [c["answer"] for c in chunks] == ["chunk1(head\nbody text\ntail|q1)", "chunk1(head\nbody text\ntail|q1) chunk2"]
+    assert [c["answer"] for c in chunks] == [
+        "chunk1(head\nbody text\ntail|q1)",
+        "chunk1(head\nbody text\ntail|q1) chunk2",
+    ]
     assert chunks[-1]["call_count"] == 1
     assert events == ["closed"]

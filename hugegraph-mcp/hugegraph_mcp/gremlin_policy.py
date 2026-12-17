@@ -52,7 +52,58 @@ _GROOVY_NUMBER = re.compile(
     re.VERBOSE,
 )
 _MAX_REPEAT_TIMES = 10
-_ALLOWED_ARG_TOKENS = {"true", "false", "null"}
+_ALLOWED_ARG_TOKENS = {"true", "false", "null", "asc", "desc"}
+# TinkerPop enum constants can appear as bare statically imported names or as
+# members of ``T``/``P``/``Pop``/``Order``/``Scope``/``Column``.  Only read-only
+# enum members are accepted; an unknown member (for example ``P.drop``) stays
+# uncertain.
+_ALLOWED_BARE_ENUM_TOKENS = frozenset(
+    {
+        "label",
+        "id",
+        "key",
+        "value",
+        "keys",
+        "values",
+        "local",
+        "global",
+        "first",
+        "last",
+        "all",
+        "mixed",
+        "shuffle",
+    }
+)
+_ENUM_NAMESPACE_MEMBERS = {
+    "t": frozenset({"label", "id", "key", "value"}),
+    "p": frozenset(
+        {
+            "eq",
+            "neq",
+            "lt",
+            "lte",
+            "gt",
+            "gte",
+            "within",
+            "without",
+            "between",
+            "inside",
+            "outside",
+            "startingwith",
+            "endingwith",
+            "containing",
+            "textcontains",
+            "textstartswith",
+            "textendswith",
+            "regex",
+            "not",
+        }
+    ),
+    "pop": frozenset({"first", "last", "all", "mixed"}),
+    "order": frozenset({"asc", "desc", "shuffle"}),
+    "scope": frozenset({"local", "global"}),
+    "column": frozenset({"keys", "values"}),
+}
 _WRITE_METHODS = {
     "addv",
     "adde",
@@ -65,6 +116,8 @@ _WRITE_METHODS = {
     "io",
     "call",
     "program",
+    "mergev",
+    "mergee",
 }
 _READ_METHODS = {
     "v",
@@ -75,13 +128,20 @@ _READ_METHODS = {
     "has",
     "haslabel",
     "hasid",
+    "haskey",
+    "hasvalue",
+    "hasnot",
     "values",
     "valuemap",
+    "propertymap",
+    "elementmap",
     "id",
     "label",
+    "key",
+    "value",
     "keys",
-    "elementmap",
     "properties",
+    "element",
     "out",
     "in",
     "both",
@@ -93,35 +153,123 @@ _READ_METHODS = {
     "bothv",
     "otherv",
     "path",
-    "order",
-    "group",
-    "groupcount",
-    "by",
-    "dedup",
-    "sample",
+    "simplepath",
+    "cyclicpath",
+    "tree",
     "where",
     "not",
     "and",
     "or",
-    "as",
-    "select",
+    "filter",
+    "is",
+    "coin",
+    "dedup",
+    "sample",
+    "order",
+    "by",
+    "group",
+    "groupcount",
+    "sum",
+    "max",
+    "min",
+    "mean",
+    "aggregate",
+    "store",
+    "sack",
+    "cap",
+    "fold",
     "unfold",
+    "project",
+    "match",
+    "skip",
+    "tail",
+    "math",
+    "format",
+    "choose",
+    "option",
+    "branch",
+    "union",
     "coalesce",
     "optional",
+    "local",
     "repeat",
     "times",
     "until",
     "emit",
-    "simplepath",
-    "cyclicpath",
-    "skip",
-    "tail",
+    "loops",
+    "barrier",
+    "map",
+    "flatmap",
+    "identity",
+    "constant",
+    "as",
+    "select",
+    "from",
+    "to",
+    "with",
+    "timelimit",
     "tolist",
     "toset",
+    "next",
+    "hasnext",
     "explain",
     "profile",
+    "inject",
+    "index",
+    "subgraph",
+    "pagerank",
+    "peerpressure",
+    "connectedcomponent",
+    "shortestpath",
+    "all",
+    "any",
+    "asbool",
+    "asdate",
+    "asnumber",
+    "asstring",
+    "combine",
+    "concat",
+    "conjoin",
+    "dateadd",
+    "datediff",
+    "difference",
+    "discard",
+    "disjunct",
+    "intersect",
+    "length",
+    "ltrim",
+    "merge",
+    "none",
+    "product",
+    "replace",
+    "reverse",
+    "rtrim",
+    "split",
+    "substring",
+    "tolower",
+    "toupper",
+    "trim",
+    # Predicates are pure value filters and only appear as call arguments.
+    "containing",
+    "lt",
+    "lte",
+    "gt",
+    "gte",
+    "eq",
+    "neq",
+    "within",
+    "without",
+    "between",
+    "inside",
+    "outside",
+    "startingwith",
+    "endingwith",
+    "textcontains",
+    "textstartswith",
+    "textendswith",
+    "regex",
 }
-_ANONYMOUS_READ_METHODS = {"outv", "inv", "bothv", "otherv"}
+_ANONYMOUS_READ_METHODS = frozenset(_READ_METHODS)
 
 
 @dataclass(frozen=True)
@@ -441,7 +589,29 @@ def _analyze_tokens(lexed: _GremlinLexResult) -> _GremlinTokenAnalysis:
         is_member = previous is not None and previous.value == "."
         is_call = following is not None and following.value == "("
 
+        if lowered == "__":
+            # The anonymous traversal root is only meaningful when it starts a
+            # chain (``__.out()``).  A bare ``__`` value is not explainable.
+            if following is not None and following.value == ".":
+                continue
+            uncertain = True
+            continue
+
+        if lowered in _ENUM_NAMESPACE_MEMBERS and not is_member and following is not None and following.value == ".":
+            # ``T.label``/``P.gt(...)``: the namespace is a static import and
+            # the member is validated when it is visited below.
+            continue
+
         if is_member:
+            owner = tokens[index - 2] if index >= 2 else None
+            if (
+                owner is not None
+                and owner.kind == "identifier"
+                and lowered in _ENUM_NAMESPACE_MEMBERS.get(owner.value.lower(), ())
+            ):
+                if is_call:
+                    methods.append(lowered)
+                continue
             # A member must be a call.  This closes the old gap where a bare
             # write identifier was consumed by a separate loose regex.
             if not is_call:
@@ -470,7 +640,7 @@ def _analyze_tokens(lexed: _GremlinLexResult) -> _GremlinTokenAnalysis:
 
         if index == 0 and lowered == "g":
             continue
-        if lowered in _ALLOWED_ARG_TOKENS:
+        if lowered in _ALLOWED_ARG_TOKENS or lowered in _ALLOWED_BARE_ENUM_TOKENS:
             continue
         # Every remaining identifier is an unexplained variable, enum, map key,
         # or dynamic expression.  It must not be silently ignored.

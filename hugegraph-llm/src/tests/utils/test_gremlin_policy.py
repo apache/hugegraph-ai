@@ -86,11 +86,94 @@ def test_newly_denied_steps_as_unsafe():
         assert decision.classification == "unsafe"
 
 
-def test_accumulator_steps_as_uncertain():
+def test_accumulator_steps_are_read_only():
     for step in ["sack", "store", "aggregate", "cap"]:
         decision = check_gremlin_read(f"g.V().{step}('x')")
-        assert decision.allowed is False, f"Expected blocked: {step}"
-        assert decision.classification == "uncertain"
+        assert decision.allowed is True, f"Expected allowed: {step}"
+        assert decision.classification == "safe"
+
+
+def test_tinkerpop_read_steps_are_safe():
+    for query in [
+        "g.V().hasNot('age')",
+        "g.V().hasKey('name')",
+        "g.V().hasValue('Alice')",
+        "g.V().propertyMap()",
+        "g.V().filter(out('knows'))",
+        "g.V().choose(has('age'), values('name'), values('id'))",
+        "g.V().map(values('name'))",
+        "g.V().flatMap(out('knows'))",
+        "g.V().aggregate('x').cap('x')",
+        "g.V().store('x').cap('x')",
+        "g.V().sack()",
+        "g.V().math('_ + 1')",
+        "g.V().repeat(out()).times(2).loops()",
+        "g.V().barrier()",
+        "g.V().tree()",
+        "g.V().branch(values('name')).option('a', constant(1))",
+        "g.V().coin(0.5)",
+        "g.V().element()",
+        "g.V().properties().key()",
+        "g.V().properties().value()",
+        "g.V().path().from('a').to('b')",
+        "g.V().path().with('x')",
+        "g.V().timeLimit(100)",
+        "g.V().inject(1)",
+        "g.V().index()",
+        "g.V().subgraph('sg')",
+        "g.V().pageRank()",
+        "g.V().peerPressure()",
+        "g.V().connectedComponent()",
+        "g.V().shortestPath()",
+        "g.V().values('name').all(eq('a'))",
+        "g.V().values('name').any(eq('a'))",
+        "g.V().values('name').asBool()",
+        "g.V().values('name').asDate()",
+        "g.V().values('name').asNumber()",
+        "g.V().values('name').asString()",
+        "g.V().values('name').combine('x')",
+        "g.V().values('name').concat('x')",
+        "g.V().values('name').conjoin('x')",
+        "g.V().values('name').dateAdd('day', 1)",
+        "g.V().values('name').dateDiff('day', 'x')",
+        "g.V().values('name').difference('x')",
+        "g.V().values('name').discard('x')",
+        "g.V().values('name').disjunct('x')",
+        "g.V().values('name').format('x')",
+        "g.V().values('name').intersect('x')",
+        "g.V().values('name').length()",
+        "g.V().values('name').lTrim()",
+        "g.V().values('name').merge('x')",
+        "g.V().values('name').none()",
+        "g.V().values('name').product('x')",
+        "g.V().values('name').replace('a', 'b')",
+        "g.V().values('name').reverse()",
+        "g.V().values('name').rTrim()",
+        "g.V().values('name').split(',')",
+        "g.V().values('name').substring(0, 1)",
+        "g.V().values('name').toLower()",
+        "g.V().values('name').toUpper()",
+        "g.V().values('name').trim()",
+        "g.V().select(Pop.first, 'name')",
+        "g.V().select(Pop.last, 'name')",
+        "g.V().select(Pop.all, 'name')",
+        "g.V().select(Pop.mixed, 'name')",
+        "g.V().select(first, 'name')",
+        "g.V().select(last, 'name')",
+        "g.V().match(__.as('a').out('knows').as('b')).select('a', 'b')",
+        "g.V().where(out())",
+        "g.V().has(T.label, 'person')",
+        "g.V().has('age', P.gt(30))",
+        "g.V().order().by('age', Order.desc)",
+        "g.V().order().by(shuffle)",
+        "g.V().count(local)",
+        "g.V().count(Scope.local)",
+        "g.V().valueMap().select(Column.keys)",
+    ]:
+        decision = check_gremlin_read(query)
+
+        assert decision.allowed is True, query
+        assert decision.classification == "safe", query
 
 
 def test_bare_identifier_wrapped_in_parentheses_is_uncertain():

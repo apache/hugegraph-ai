@@ -18,8 +18,8 @@
 import json
 from typing import Any, Dict, Optional
 
-from hugegraph_llm.config import llm_settings
 from hugegraph_llm.config import prompt as prompt_cfg
+from hugegraph_llm.config import snapshot_llm_settings
 from hugegraph_llm.models.llms.init_llm import get_text2gql_llm
 from hugegraph_llm.nodes.base_node import BaseNode
 from hugegraph_llm.operators.llm_op.gremlin_generate import GremlinGenerateSynthesize
@@ -41,7 +41,7 @@ class Text2GremlinNode(BaseNode):
 
     def node_init(self):
         # Select LLM
-        llm = get_text2gql_llm(llm_settings)
+        llm = get_text2gql_llm(snapshot_llm_settings())
         # Serialize schema deterministically
         state_json = self.context.to_json()
         schema_str = _stable_schema_string(state_json)

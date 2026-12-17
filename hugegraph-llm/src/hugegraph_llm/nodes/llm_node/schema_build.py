@@ -17,7 +17,7 @@ import json
 
 from pycgraph import CStatus
 
-from hugegraph_llm.config import llm_settings
+from hugegraph_llm.config import snapshot_llm_settings
 from hugegraph_llm.models.llms.init_llm import get_chat_llm
 from hugegraph_llm.nodes.base_node import BaseNode
 from hugegraph_llm.operators.llm_op.schema_build import SchemaBuilder
@@ -31,7 +31,7 @@ class SchemaBuildNode(BaseNode):
     wk_input: WkFlowInput = None
 
     def node_init(self):
-        llm = get_chat_llm(llm_settings)
+        llm = get_chat_llm(snapshot_llm_settings())
         self.schema_builder = SchemaBuilder(llm)
 
         # texts -> raw_texts

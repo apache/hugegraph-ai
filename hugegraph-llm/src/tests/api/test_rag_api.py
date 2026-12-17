@@ -22,7 +22,7 @@ from fastapi import APIRouter, FastAPI, status
 from fastapi.testclient import TestClient
 
 from hugegraph_llm.api.rag_api import rag_http_api
-from hugegraph_llm.config import huge_settings, llm_settings
+from hugegraph_llm.config import huge_settings, llm_settings, prompt
 
 pytestmark = pytest.mark.contract
 
@@ -102,6 +102,26 @@ def test_rag_api_invalid_request_body_returns_validation_shape():
 
     assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
     assert response.json()["detail"][0]["loc"][-1] == "query"
+
+
+def test_rag_resolves_prompt_defaults_after_a_language_refresh(monkeypatch):
+    """A saved language change must reach a later /rag request that omits prompts."""
+    monkeypatch.setattr(prompt, "answer_prompt", "CURRENT answer prompt")
+    monkeypatch.setattr(prompt, "keywords_extract_prompt", "CURRENT keywords prompt")
+    monkeypatch.setattr(prompt, "gremlin_generate_prompt", "CURRENT gremlin prompt")
+    client, callbacks = _make_test_client()
+
+    response = client.post("/rag", json={"query": "find vertices"})
+    assert response.status_code == status.HTTP_200_OK
+    kwargs = callbacks["rag_answer_func"].call_args.kwargs
+    assert kwargs["answer_prompt"] == "CURRENT answer prompt"
+    assert kwargs["keywords_extract_prompt"] == "CURRENT keywords prompt"
+    assert kwargs["gremlin_prompt"] == "CURRENT gremlin prompt"
+
+    graph_response = client.post("/rag/graph", json={"query": "find vertices"})
+    assert graph_response.status_code == status.HTTP_200_OK
+    graph_kwargs = callbacks["graph_rag_recall_func"].call_args.kwargs
+    assert graph_kwargs["gremlin_prompt"] == "CURRENT gremlin prompt"
 
 
 def test_rag_accepts_client_config_without_mutating_globals(monkeypatch):

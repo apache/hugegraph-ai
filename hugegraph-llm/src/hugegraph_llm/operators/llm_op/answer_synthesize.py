@@ -128,10 +128,15 @@ class AnswerSynthesize:
             context["call_count"] = context.get("call_count", 0) + 1
             stream = self._llm.agenerate_streaming(prompt=final_prompt)
             answer = ""
+            context["answer"] = answer
+            yielded = False
             try:
                 async for token in stream:
                     answer += token
                     context["answer"] = answer
+                    yielded = True
+                    yield context
+                if not yielded:
                     yield context
             finally:
                 aclose = getattr(stream, "aclose", None)

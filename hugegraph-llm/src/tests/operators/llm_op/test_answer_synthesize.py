@@ -396,3 +396,33 @@ def test_run_streaming_with_context_body_streams_async_and_closes():
         "chunk1(head\nbody text\ntail|q1) chunk2",
     ]
     assert chunks2[-1]["call_count"] == 2
+
+
+def test_run_streaming_with_context_body_empty_stream_clears_and_yields():
+    events: List[str] = []
+
+    class _EmptyStreamingLLM:
+        async def agenerate_streaming(self, prompt: str):
+            try:
+                if False:
+                    yield ""
+            finally:
+                events.append("closed")
+
+    op = AnswerSynthesize(
+        llm=cast(BaseLLM, _EmptyStreamingLLM()),
+        prompt_template="{context_str}|{query_str}",
+        context_body="body text",
+        context_head="head",
+        context_tail="tail",
+    )
+
+    async def _collect(ctx):
+        return [dict(item) async for item in op.run_streaming(ctx)]
+
+    reused_context: Dict[str, object] = {"query": "q1", "answer": "stale"}
+    chunks = asyncio.run(asyncio.wait_for(_collect(reused_context), timeout=2.0))
+    assert len(chunks) == 1
+    assert chunks[0]["answer"] == ""
+    assert reused_context["answer"] == ""
+    assert events == ["closed"]

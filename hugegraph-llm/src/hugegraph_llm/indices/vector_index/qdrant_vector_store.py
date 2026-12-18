@@ -29,11 +29,20 @@ COLLECTION_NAME_PREFIX = "hugegraph_llm_"
 
 
 class QdrantVectorIndex(VectorStoreBase):
-    def __init__(self, name: str, host: str, port: int, api_key=None, embed_dim: int = 1024):
+    def __init__(
+        self,
+        name: str,
+        host: str,
+        port: int,
+        api_key=None,
+        embed_dim: int = 1024,
+        preserve_existing: bool = False,
+    ):
         self.embed_dim = embed_dim
         self.host = host
         self.port = port
         self.name = COLLECTION_NAME_PREFIX + name
+        self.dimension_mismatch = False
         self.client = QdrantClient(host=host, port=port, api_key=api_key)
         collections = self.client.get_collections().collections
         collection_names = [collection.name for collection in collections]
@@ -43,14 +52,23 @@ class QdrantVectorIndex(VectorStoreBase):
             collection_info = self.client.get_collection(self.name)
             existing_dim = collection_info.config.params.vectors.size  # type: ignore
             if existing_dim != self.embed_dim:
-                log.debug(
-                    "Qdrant collection '%s' dimension mismatch: %d != %d. Recreating.",
-                    self.name,
-                    existing_dim,
-                    self.embed_dim,
-                )
-                self.client.delete_collection(self.name)
-                self._create_collection()
+                if preserve_existing:
+                    log.warning(
+                        "Qdrant collection '%s' dimension mismatch: %d != %d. Keeping it.",
+                        self.name,
+                        existing_dim,
+                        self.embed_dim,
+                    )
+                    self.dimension_mismatch = True
+                else:
+                    log.debug(
+                        "Qdrant collection '%s' dimension mismatch: %d != %d. Recreating.",
+                        self.name,
+                        existing_dim,
+                        self.embed_dim,
+                    )
+                    self.client.delete_collection(self.name)
+                    self._create_collection()
 
     def _create_collection(self):
         """Create a new collection in Qdrant."""
@@ -127,7 +145,7 @@ class QdrantVectorIndex(VectorStoreBase):
 
         for hit in search_result:
             distance = 1.0 - hit.score
-            if distance < dis_threshold:
+            if distance <= dis_threshold:
                 if hit.payload is not None:
                     result_properties.append(hit.payload.get("property"))
                     log.debug("[✓] Add valid distance %s to results.", distance)
@@ -135,7 +153,7 @@ class QdrantVectorIndex(VectorStoreBase):
                     log.debug("[x] Hit payload is None, skipping.")
             else:
                 log.debug(
-                    "[x] Distance %s >= threshold %s, ignore this result.",
+                    "[x] Distance %s > threshold %s, ignore this result.",
                     distance,
                     dis_threshold,
                 )
@@ -199,7 +217,7 @@ class QdrantVectorIndex(VectorStoreBase):
             client.delete_collection(collection_name=name_str)
 
     @staticmethod
-    def from_name(embed_dim: int, *name: str) -> "QdrantVectorIndex":
+    def from_name(embed_dim: int, *name: str, preserve_existing: bool = False) -> "QdrantVectorIndex":
         assert index_settings.qdrant_host, "Qdrant host is not configured"
         name_str = "_".join(name)
         return QdrantVectorIndex(
@@ -208,6 +226,7 @@ class QdrantVectorIndex(VectorStoreBase):
             port=index_settings.qdrant_port,
             embed_dim=embed_dim,
             api_key=index_settings.qdrant_api_key,
+            preserve_existing=preserve_existing,
         )
 
     @staticmethod

@@ -212,3 +212,10 @@ class TestVectorIndex(unittest.TestCase):
         query_vector = embedder.get_text_embedding(query)
         results = index.search(query_vector, 2)
         pprint(results)
+
+
+def test_search_zero_threshold_includes_exact_match():
+    index = FaissVectorIndex(2)
+    index.add([[1.0, 0.0]], ["exact"])
+
+    assert index.search([1.0, 0.0], top_k=1, dis_threshold=0.0) == ["exact"]

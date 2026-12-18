@@ -665,3 +665,97 @@ module.GremlinExampleIndexQuery(
                 process.kill()
     lines = [line for line in state_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(lines) == 3
+
+
+def test_custom_build_and_default_initialization_preserve_examples(monkeypatch, tmp_path):
+    import threading
+    import time
+
+    from hugegraph_llm.operators.index_op import build_gremlin_example_index as build_module
+    from hugegraph_llm.operators.index_op import gremlin_example_index_query as query_module
+    from hugegraph_llm.operators.index_op.build_gremlin_example_index import BuildGremlinExampleIndex
+
+    default_rows = [
+        {"query": "default1", "gremlin": "g.V()"},
+        {"query": "default2", "gremlin": "g.E()"},
+    ]
+    monkeypatch.setattr(query_module.pd, "read_csv", lambda *args, **kwargs: pd.DataFrame(default_rows))
+    monkeypatch.setattr(query_module, "resource_path", str(tmp_path))
+    monkeypatch.setattr(build_module, "resource_path", str(tmp_path))
+    monkeypatch.setattr(query_module, "resource_file", lambda *args, **kwargs: "unused")
+
+    async def fake_get_embeddings(embedding, texts):
+        return [[0.0] for _ in texts]
+
+    monkeypatch.setattr(build_module, "get_embeddings_parallel", fake_get_embeddings)
+
+    state = {"saved": [], "exists": False, "active": 0}
+    condition = threading.Condition()
+
+    class FakeInstance:
+        def __init__(self, props):
+            self.props = list(props)
+            self.dimension_mismatch = False
+
+        def get_all_properties(self):
+            return list(self.props)
+
+        def add(self, vectors, props):
+            self.props.extend(props)
+
+        def save_index_by_name(self, *name):
+            state["saved"] = list(self.props)
+            state["exists"] = True
+
+    class FakeVectorIndex:
+        @staticmethod
+        def exist(name):
+            return state["exists"]
+
+        @staticmethod
+        def from_name(embed_dim, name, preserve_existing=False):
+            with condition:
+                state["active"] += 1
+                condition.notify_all()
+                deadline = time.time() + 0.15
+                while state["active"] < 2 and time.time() < deadline:
+                    condition.wait(deadline - time.time())
+                snapshot = list(state["saved"])
+                state["active"] -= 1
+            return FakeInstance(snapshot)
+
+    class SlowEmbedding:
+        def get_embedding_dim(self):
+            return 1
+
+        def get_texts_embeddings(self, texts):
+            time.sleep(0.3)
+            return [[0.0] for _ in texts]
+
+    custom_example = {"query": "custom query", "gremlin": "g.V().hasLabel('custom')"}
+    errors = []
+
+    def run_custom():
+        try:
+            BuildGremlinExampleIndex(SlowEmbedding(), [custom_example], FakeVectorIndex).run({})
+        except Exception as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    def run_default():
+        try:
+            GremlinExampleIndexQuery(
+                vector_index=FakeVectorIndex,
+                embedding=SlowEmbedding(),
+                num_examples=1,
+            )
+        except Exception as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run_custom), threading.Thread(target=run_default)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert not errors
+    assert custom_example in state["saved"]

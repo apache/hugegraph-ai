@@ -16,12 +16,6 @@
 # under the License.
 
 
-import hashlib
-import os
-import tempfile
-import threading
-import time
-from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
@@ -30,57 +24,13 @@ from hugegraph_llm.config import resource_file, resource_path
 from hugegraph_llm.indices.vector_index.base import VectorStoreBase
 from hugegraph_llm.models.embeddings.base import BaseEmbedding
 from hugegraph_llm.models.embeddings.init_embedding import Embeddings
+from hugegraph_llm.utils.gremlin_example_index_lock import (
+    EXAMPLE_INDEX_NAME,
+    gremlin_example_index_lock,
+)
 from hugegraph_llm.utils.log import log
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows
-    fcntl = None
-try:
-    import msvcrt
-except ImportError:  # pragma: no cover - POSIX
-    msvcrt = None
-
-_EXAMPLE_INDEX_NAME = "gremlin_examples"
-# Serialize the initial check/build within a process and across processes that
-# share the resource path, so concurrent first requests do not insert the
-# default examples more than once.
-_EXAMPLE_INDEX_INIT_LOCK = threading.Lock()
-
-
-def _example_index_lock_path() -> str:
-    key = hashlib.sha256(str(resource_path).encode("utf-8")).hexdigest()[:16]
-    base = tempfile.gettempdir().rstrip("/\\") + os.sep + "hugegraph_llm_example_locks"
-    return base + os.sep + f"{key}_{_EXAMPLE_INDEX_NAME}.lock"
-
-
-@contextmanager
-def _example_index_file_lock():
-    path = _example_index_lock_path()
-    os.makedirs(path.rsplit(os.sep, 1)[0], exist_ok=True)
-    with open(path, "a+b") as handle:
-        if msvcrt is not None:
-            handle.seek(0, os.SEEK_END)
-            if handle.tell() == 0:
-                handle.write(b"\0")
-                handle.flush()
-            handle.seek(0)
-            while True:
-                try:
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    time.sleep(0.05)
-        elif fcntl is not None:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            if msvcrt is not None:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            elif fcntl is not None:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+_EXAMPLE_INDEX_NAME = EXAMPLE_INDEX_NAME
 
 
 def _open_example_index(vector_index: type[VectorStoreBase], embed_dim: int):
@@ -98,7 +48,7 @@ class GremlinExampleIndexQuery:
     ):
         self.embedding = embedding or Embeddings().get_embedding()
         self.num_examples = num_examples
-        with _EXAMPLE_INDEX_INIT_LOCK, _example_index_file_lock():
+        with gremlin_example_index_lock(resource_path):
             if not vector_index.exist(_EXAMPLE_INDEX_NAME):
                 log.warning("No gremlin example index found, will generate one.")
                 self.vector_index = _open_example_index(vector_index, self.embedding.get_embedding_dim())

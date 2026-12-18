@@ -62,11 +62,12 @@ class AnswerSynthesize:
 
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
         context_head_str, context_tail_str = self.init_llm(context)
+        question = self._resolve_question(context)
 
         if self._context_body is not None:
             context_str = f"{context_head_str}\n{self._context_body}\n{context_tail_str}".strip("\n")
 
-            final_prompt = self._prompt_template.format(context_str=context_str, query_str=self._question)
+            final_prompt = self._prompt_template.format(context_str=context_str, query_str=question)
             response = self._llm.generate(prompt=final_prompt)
             return {"answer": response}
 
@@ -78,16 +79,20 @@ class AnswerSynthesize:
                 context_tail_str,
                 vector_result_context,
                 graph_result_context,
+                question=question,
             )
         )
         return context
 
+    def _resolve_question(self, context: Dict[str, Any]) -> str:
+        question = self._question if self._question is not None else (context.get("query") or None)
+        assert question is not None, "No question for synthesizing."
+        return question
+
     def init_llm(self, context):
         if self._llm is None:
             self._llm = LLMs().get_chat_llm()
-        if self._question is None:
-            self._question = context.get("query") or None
-        assert self._question is not None, "No question for synthesizing."
+        self._resolve_question(context)
         context_head_str = context.get("synthesize_context_head") or self._context_head or ""
         context_tail_str = context.get("synthesize_context_tail") or self._context_tail or ""
         return context_head_str, context_tail_str
@@ -113,20 +118,42 @@ class AnswerSynthesize:
 
     async def run_streaming(self, context: Dict[str, Any]) -> AsyncGenerator[Dict[str, Any], None]:
         context_head_str, context_tail_str = self.init_llm(context)
+        question = self._resolve_question(context)
 
         if self._context_body is not None:
+            assert self._llm is not None, "LLM client must be initialized before streaming."
             context_str = f"{context_head_str}\n{self._context_body}\n{context_tail_str}".strip("\n")
 
-            final_prompt = self._prompt_template.format(context_str=context_str, query_str=self._question)
-            response = self._llm.generate(prompt=final_prompt)
-            yield {"answer": response}
+            final_prompt = self._prompt_template.format(context_str=context_str, query_str=question)
+            context["call_count"] = context.get("call_count", 0) + 1
+            stream = self._llm.agenerate_streaming(prompt=final_prompt)
+            answer = ""
+            context["answer"] = answer
+            yielded = False
+            try:
+                async for token in stream:
+                    answer += token
+                    context["answer"] = answer
+                    yielded = True
+                    yield context
+                if not yielded:
+                    yield context
+            finally:
+                aclose = getattr(stream, "aclose", None)
+                if callable(aclose):
+                    await aclose()
             return
 
         graph_result_context, vector_result_context = self.handle_vector_graph(context)
 
         async with aclosing(
             self.async_streaming_generate(
-                context, context_head_str, context_tail_str, vector_result_context, graph_result_context
+                context,
+                context_head_str,
+                context_tail_str,
+                vector_result_context,
+                graph_result_context,
+                question=question,
             )
         ) as stream:
             async for updated_context in stream:
@@ -139,21 +166,23 @@ class AnswerSynthesize:
         context_tail_str: str,
         vector_result_context: str,
         graph_result_context: str,
+        question: Optional[str] = None,
     ):
+        resolved_question = self._resolve_question(context) if question is None else question
         # async_tasks stores the async tasks for different answer types
         async_tasks = {}
         if self._raw_answer:
-            final_prompt = self._question
+            final_prompt = resolved_question
             async_tasks["raw_task"] = asyncio.create_task(self._llm.agenerate(prompt=final_prompt))
         if self._vector_only_answer:
             context_str = f"{context_head_str}\n{vector_result_context}\n{context_tail_str}".strip("\n")
 
-            final_prompt = self._prompt_template.format(context_str=context_str, query_str=self._question)
+            final_prompt = self._prompt_template.format(context_str=context_str, query_str=resolved_question)
             async_tasks["vector_only_task"] = asyncio.create_task(self._llm.agenerate(prompt=final_prompt))
         if self._graph_only_answer:
             context_str = f"{context_head_str}\n{graph_result_context}\n{context_tail_str}".strip("\n")
 
-            final_prompt = self._prompt_template.format(context_str=context_str, query_str=self._question)
+            final_prompt = self._prompt_template.format(context_str=context_str, query_str=resolved_question)
             async_tasks["graph_only_task"] = asyncio.create_task(self._llm.agenerate(prompt=final_prompt))
         if self._graph_vector_answer:
             context_body_str = f"{vector_result_context}\n{graph_result_context}"
@@ -161,7 +190,7 @@ class AnswerSynthesize:
                 context_body_str = f"{graph_result_context}\n{vector_result_context}"
             context_str = f"{context_head_str}\n{context_body_str}\n{context_tail_str}".strip("\n")
 
-            final_prompt = self._prompt_template.format(context_str=context_str, query_str=self._question)
+            final_prompt = self._prompt_template.format(context_str=context_str, query_str=resolved_question)
             async_tasks["graph_vector_task"] = asyncio.create_task(self._llm.agenerate(prompt=final_prompt))
 
         async_tasks_mapping = {
@@ -171,11 +200,20 @@ class AnswerSynthesize:
             "graph_vector_task": "graph_vector_answer",
         }
 
-        for task_key, context_key in async_tasks_mapping.items():
-            if async_tasks.get(task_key):
-                response = await async_tasks[task_key]
-                context[context_key] = response
-                log.debug("Query Answer: %s", response)
+        try:
+            task_keys = [task_key for task_key in async_tasks_mapping if task_key in async_tasks]
+            if task_keys:
+                results = await asyncio.gather(*(async_tasks[task_key] for task_key in task_keys))
+                for task_key, response in zip(task_keys, results):
+                    context[async_tasks_mapping[task_key]] = response
+                    log.debug("Query Answer: %s", response)
+        except BaseException:
+            for task in async_tasks.values():
+                if not task.done():
+                    task.cancel()
+            if async_tasks:
+                await asyncio.gather(*async_tasks.values(), return_exceptions=True)
+            raise
 
         ops = sum(
             [
@@ -195,12 +233,14 @@ class AnswerSynthesize:
         context_tail_str: str,
         vector_result_context: str,
         graph_result_context: str,
+        question: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
+        resolved_question = self._resolve_question(context) if question is None else question
         # async_tasks stores the async tasks for different answer types
         async_generators = []
         auto_id = 0
         if self._raw_answer:
-            final_prompt = self._question
+            final_prompt = resolved_question
             async_generators.append(
                 self.__llm_generate_with_meta_info(task_id=auto_id, target_key="raw_answer", prompt=final_prompt)
             )
@@ -208,7 +248,7 @@ class AnswerSynthesize:
         if self._vector_only_answer:
             context_str = f"{context_head_str}\n{vector_result_context}\n{context_tail_str}".strip("\n")
 
-            final_prompt = self._prompt_template.format(context_str=context_str, query_str=self._question)
+            final_prompt = self._prompt_template.format(context_str=context_str, query_str=resolved_question)
             async_generators.append(
                 self.__llm_generate_with_meta_info(
                     task_id=auto_id, target_key="vector_only_answer", prompt=final_prompt
@@ -218,7 +258,7 @@ class AnswerSynthesize:
         if self._graph_only_answer:
             context_str = f"{context_head_str}\n{graph_result_context}\n{context_tail_str}".strip("\n")
 
-            final_prompt = self._prompt_template.format(context_str=context_str, query_str=self._question)
+            final_prompt = self._prompt_template.format(context_str=context_str, query_str=resolved_question)
             async_generators.append(
                 self.__llm_generate_with_meta_info(task_id=auto_id, target_key="graph_only_answer", prompt=final_prompt)
             )
@@ -229,7 +269,7 @@ class AnswerSynthesize:
                 context_body_str = f"{graph_result_context}\n{vector_result_context}"
             context_str = f"{context_head_str}\n{context_body_str}\n{context_tail_str}".strip("\n")
 
-            final_prompt = self._prompt_template.format(context_str=context_str, query_str=self._question)
+            final_prompt = self._prompt_template.format(context_str=context_str, query_str=resolved_question)
             async_generators.append(
                 self.__llm_generate_with_meta_info(
                     task_id=auto_id, target_key="graph_vector_answer", prompt=final_prompt

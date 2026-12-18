@@ -278,3 +278,151 @@ def test_async_streaming_supports_bare_async_iterator_without_aclose():
     chunks = asyncio.run(asyncio.wait_for(_collect(), timeout=2.0))
 
     assert [c["raw_answer"] for c in chunks] == ["hello ", "hello world"]
+
+
+def test_run_and_run_streaming_do_not_mutate_question_across_calls():
+    class _EchoLLM:
+        def __init__(self):
+            self.prompts: List[str] = []
+
+        async def agenerate(self, prompt: str):
+            self.prompts.append(prompt)
+            return f"ans:{prompt}"
+
+        async def agenerate_streaming(self, prompt: str):
+            self.prompts.append(prompt)
+            yield f"stream:{prompt}"
+
+    llm = _EchoLLM()
+    op = AnswerSynthesize(
+        llm=cast(BaseLLM, llm),
+        raw_answer=True,
+        vector_only_answer=False,
+        graph_only_answer=False,
+        graph_vector_answer=False,
+    )
+
+    first = op.run({"query": "first question"})
+    second = op.run({"query": "second question"})
+    assert first["raw_answer"] == "ans:first question"
+    assert second["raw_answer"] == "ans:second question"
+
+    async def _collect(query: str):
+        return [dict(item) async for item in op.run_streaming({"query": query})]
+
+    streamed = asyncio.run(asyncio.wait_for(_collect("third question"), timeout=2.0))
+    assert [c["raw_answer"] for c in streamed] == ["stream:third question"]
+    assert llm.prompts == ["first question", "second question", "third question"]
+
+
+def test_async_generate_error_cancels_sibling_tasks():
+    events: List[str] = []
+
+    class _FailingAsyncLLM:
+        async def agenerate(self, prompt: str):
+            if "Phrases related to the query:" in prompt:
+                try:
+                    await asyncio.sleep(10)
+                    return "late"
+                except asyncio.CancelledError:
+                    events.append("vector_cancelled")
+                    raise
+            await asyncio.sleep(0.01)
+            raise RuntimeError("raw failed")
+
+    op = AnswerSynthesize(
+        llm=cast(BaseLLM, _FailingAsyncLLM()),
+        question="test?",
+        raw_answer=True,
+        vector_only_answer=True,
+        graph_only_answer=False,
+        graph_vector_answer=False,
+    )
+
+    async def _run():
+        with pytest.raises(RuntimeError, match="raw failed"):
+            await op.async_generate(
+                {"query": "test?", "vector_result": ["fact"]},
+                "",
+                "",
+                "Phrases related to the query:\n1. fact",
+                "",
+                question="test?",
+            )
+        assert events == ["vector_cancelled"]
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=2.0))
+
+
+def test_run_streaming_with_context_body_streams_async_and_closes():
+    events: List[str] = []
+
+    class _ContextBodyStreamingLLM:
+        def generate(self, prompt: str):
+            raise AssertionError("run_streaming must not call synchronous generate()")
+
+        async def agenerate_streaming(self, prompt: str):
+            try:
+                yield f"chunk1({prompt})"
+                yield " chunk2"
+            finally:
+                events.append("closed")
+
+    op = AnswerSynthesize(
+        llm=cast(BaseLLM, _ContextBodyStreamingLLM()),
+        prompt_template="{context_str}|{query_str}",
+        context_body="body text",
+        context_head="head",
+        context_tail="tail",
+    )
+
+    async def _collect(ctx):
+        return [dict(item) async for item in op.run_streaming(ctx)]
+
+    reused_context: Dict[str, object] = {"query": "q1", "answer": "stale"}
+    chunks = asyncio.run(asyncio.wait_for(_collect(reused_context), timeout=2.0))
+    assert [c["answer"] for c in chunks] == [
+        "chunk1(head\nbody text\ntail|q1)",
+        "chunk1(head\nbody text\ntail|q1) chunk2",
+    ]
+    assert chunks[-1]["call_count"] == 1
+    assert events == ["closed"]
+
+    # Reusing a context whose answer is None also starts fresh without TypeError.
+    reused_context["answer"] = None
+    chunks2 = asyncio.run(asyncio.wait_for(_collect(reused_context), timeout=2.0))
+    assert [c["answer"] for c in chunks2] == [
+        "chunk1(head\nbody text\ntail|q1)",
+        "chunk1(head\nbody text\ntail|q1) chunk2",
+    ]
+    assert chunks2[-1]["call_count"] == 2
+
+
+def test_run_streaming_with_context_body_empty_stream_clears_and_yields():
+    events: List[str] = []
+
+    class _EmptyStreamingLLM:
+        async def agenerate_streaming(self, prompt: str):
+            try:
+                if False:
+                    yield ""
+            finally:
+                events.append("closed")
+
+    op = AnswerSynthesize(
+        llm=cast(BaseLLM, _EmptyStreamingLLM()),
+        prompt_template="{context_str}|{query_str}",
+        context_body="body text",
+        context_head="head",
+        context_tail="tail",
+    )
+
+    async def _collect(ctx):
+        return [dict(item) async for item in op.run_streaming(ctx)]
+
+    reused_context: Dict[str, object] = {"query": "q1", "answer": "stale"}
+    chunks = asyncio.run(asyncio.wait_for(_collect(reused_context), timeout=2.0))
+    assert len(chunks) == 1
+    assert chunks[0]["answer"] == ""
+    assert reused_context["answer"] == ""
+    assert events == ["closed"]

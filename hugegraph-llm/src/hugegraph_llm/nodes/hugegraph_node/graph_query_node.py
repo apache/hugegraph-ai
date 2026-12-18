@@ -21,6 +21,8 @@ from pyhugegraph.client import PyHugeClient
 from hugegraph_llm.config import huge_settings, prompt
 from hugegraph_llm.nodes.base_node import BaseNode
 from hugegraph_llm.operators.operator_list import OperatorList
+from hugegraph_llm.utils.gremlin_guard import gremlin_readonly_rejection_reason
+from hugegraph_llm.utils.gremlin_literal import gremlin_literal, gremlin_literal_list
 from hugegraph_llm.utils.log import log
 
 # TODO: remove 'as('subj)' step
@@ -50,8 +52,9 @@ g.V({keywords})
 .toList()
 """
 
+
 PROPERTY_QUERY_NEIGHBOR_TPL = """\
-g.V().has('{prop}', within({keywords}))
+g.V().has({prop}, within({keywords}))
 .repeat(
    bothE({edge_labels}).limit({edge_limit}).otherV().dedup()
 ).times({max_deep}).emit()
@@ -63,8 +66,8 @@ g.V().has('{prop}', within({keywords}))
 )
 .by(project('label', 'inV', 'outV', 'props')
    .by(label())
-   .by(inV().values('{prop}'))
-   .by(outV().values('{prop}'))
+   .by(inV().values({prop}))
+   .by(outV().values({prop}))
    .by(valueMap().by(unfold()))
 )
 .limit({max_items})
@@ -149,6 +152,13 @@ class GraphQueryNode(BaseNode):
             gremlin = gremlin_response["raw_result"]
         log.info("Generated gremlin: %s", gremlin)
         context["gremlin"] = gremlin
+        if huge_settings.graph_gremlin_read_only:
+            rejection_reason = gremlin_readonly_rejection_reason(gremlin)
+            if rejection_reason is not None:
+                log.error("Refusing to execute non-read-only generated Gremlin: %s", rejection_reason)
+                context["graph_result"] = []
+                context["graph_result_flag"] = -1
+                return context
         try:
             result = self._client.gremlin().exec(gremlin=gremlin)["data"]
             if result == [None]:
@@ -346,7 +356,7 @@ class GraphQueryNode(BaseNode):
 
         # 2. Extract edge_labels from graph schema
         _, edge_labels = self._extract_labels_from_schema()
-        edge_labels_str = ",".join("'" + label + "'" for label in edge_labels)
+        edge_labels_str = ",".join(gremlin_literal(label) for label in edge_labels)
         # TODO: enhance the limit logic later
         edge_limit_amount = len(edge_labels) * huge_settings.edge_limit_pre_label
 
@@ -355,7 +365,7 @@ class GraphQueryNode(BaseNode):
             if not matched_vids:
                 return context
 
-            gremlin_query = VERTEX_QUERY_TPL.format(keywords=matched_vids)
+            gremlin_query = VERTEX_QUERY_TPL.format(keywords=gremlin_literal_list(matched_vids))
             vertexes = self._client.gremlin().exec(gremlin=gremlin_query)["data"]
             log.debug("Vids gremlin query: %s", gremlin_query)
 
@@ -364,7 +374,7 @@ class GraphQueryNode(BaseNode):
             # TODO: use generator or asyncio to speed up the query logic
             for matched_vid in matched_vids:
                 gremlin_query = VID_QUERY_NEIGHBOR_TPL.format(
-                    keywords=f"'{matched_vid}'",
+                    keywords=gremlin_literal(matched_vid),
                     max_deep=self._max_deep,
                     edge_labels=edge_labels_str,
                     edge_limit=edge_limit_amount,
@@ -390,9 +400,11 @@ class GraphQueryNode(BaseNode):
             # WARN: When will the query enter here?
             keywords = context.get("keywords")
             assert keywords, "No related property(keywords) for graph query."
-            keywords_str = ",".join("'" + kw + "'" for kw in keywords)
+            if not isinstance(keywords, (list, tuple)):
+                raise ValueError("Graph query keywords must be a list or tuple")
+            keywords_str = ",".join(gremlin_literal(kw) for kw in keywords)
             gremlin_query = PROPERTY_QUERY_NEIGHBOR_TPL.format(
-                prop=self._prop_to_match,
+                prop=gremlin_literal(self._prop_to_match),
                 keywords=keywords_str,
                 edge_labels=edge_labels_str,
                 edge_limit=edge_limit_amount,

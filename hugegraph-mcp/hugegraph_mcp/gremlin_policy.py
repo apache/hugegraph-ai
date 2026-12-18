@@ -33,8 +33,77 @@ GremlinSafety = GremlinClassification  # Compatibility alias.
 # ========== Classifier constants ==========
 
 _DYNAMIC_MARKERS = ("${", "#{", "->")
+# Groovy expands unicode escapes before lexing, so ``'`` can close a
+# string/comment and expose a following mutation to the server while the raw
+# token scanner still sees it as literal text.
+_UNICODE_ESCAPE = re.compile(r"\\u+[0-9a-fA-F]{4}")
+# Supported Groovy numeric literal forms: decimal, hex, binary, scientific
+# notation, digit separators, and numeric type suffixes (long, float, double,
+# BigDecimal, BigInteger, Integer).  Unknown forms remain separate tokens and
+# are rejected by the adjacency check.
+_GROOVY_NUMBER = re.compile(
+    r"""
+    (?:
+        0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*[lLgG]?
+      | 0[bB][01](?:_?[01])*[lLgG]?
+      | \d(?:_?\d)*(?:\.\d(?:_?\d)*)?(?:[eE][+-]?\d(?:_?\d)*)?[fFdDlLgGiI]?
+    )
+    """,
+    re.VERBOSE,
+)
 _MAX_REPEAT_TIMES = 10
-_ALLOWED_ARG_TOKENS = {"true", "false", "null"}
+_ALLOWED_ARG_TOKENS = {"true", "false", "null", "asc", "desc"}
+# TinkerPop enum constants can appear as bare statically imported names or as
+# members of ``T``/``P``/``Pop``/``Order``/``Scope``/``Column``.  Only read-only
+# enum members are accepted; an unknown member (for example ``P.drop``) stays
+# uncertain.
+_ALLOWED_BARE_ENUM_TOKENS = frozenset(
+    {
+        "label",
+        "id",
+        "key",
+        "value",
+        "keys",
+        "values",
+        "local",
+        "global",
+        "first",
+        "last",
+        "all",
+        "mixed",
+        "shuffle",
+    }
+)
+_ENUM_NAMESPACE_MEMBERS = {
+    "t": frozenset({"label", "id", "key", "value"}),
+    "p": frozenset(
+        {
+            "eq",
+            "neq",
+            "lt",
+            "lte",
+            "gt",
+            "gte",
+            "within",
+            "without",
+            "between",
+            "inside",
+            "outside",
+            "startingwith",
+            "endingwith",
+            "containing",
+            "textcontains",
+            "textstartswith",
+            "textendswith",
+            "regex",
+            "not",
+        }
+    ),
+    "pop": frozenset({"first", "last", "all", "mixed"}),
+    "order": frozenset({"asc", "desc", "shuffle"}),
+    "scope": frozenset({"local", "global"}),
+    "column": frozenset({"keys", "values"}),
+}
 _WRITE_METHODS = {
     "addv",
     "adde",
@@ -47,6 +116,8 @@ _WRITE_METHODS = {
     "io",
     "call",
     "program",
+    "mergev",
+    "mergee",
 }
 _READ_METHODS = {
     "v",
@@ -57,13 +128,20 @@ _READ_METHODS = {
     "has",
     "haslabel",
     "hasid",
+    "haskey",
+    "hasvalue",
+    "hasnot",
     "values",
     "valuemap",
+    "propertymap",
+    "elementmap",
     "id",
     "label",
+    "key",
+    "value",
     "keys",
-    "elementmap",
     "properties",
+    "element",
     "out",
     "in",
     "both",
@@ -75,35 +153,123 @@ _READ_METHODS = {
     "bothv",
     "otherv",
     "path",
-    "order",
-    "group",
-    "groupcount",
-    "by",
-    "dedup",
-    "sample",
+    "simplepath",
+    "cyclicpath",
+    "tree",
     "where",
     "not",
     "and",
     "or",
-    "as",
-    "select",
+    "filter",
+    "is",
+    "coin",
+    "dedup",
+    "sample",
+    "order",
+    "by",
+    "group",
+    "groupcount",
+    "sum",
+    "max",
+    "min",
+    "mean",
+    "aggregate",
+    "store",
+    "sack",
+    "cap",
+    "fold",
     "unfold",
+    "project",
+    "match",
+    "skip",
+    "tail",
+    "math",
+    "format",
+    "choose",
+    "option",
+    "branch",
+    "union",
     "coalesce",
     "optional",
+    "local",
     "repeat",
     "times",
     "until",
     "emit",
-    "simplepath",
-    "cyclicpath",
-    "skip",
-    "tail",
+    "loops",
+    "barrier",
+    "map",
+    "flatmap",
+    "identity",
+    "constant",
+    "as",
+    "select",
+    "from",
+    "to",
+    "with",
+    "timelimit",
     "tolist",
     "toset",
+    "next",
+    "hasnext",
     "explain",
     "profile",
+    "inject",
+    "index",
+    "subgraph",
+    "pagerank",
+    "peerpressure",
+    "connectedcomponent",
+    "shortestpath",
+    "all",
+    "any",
+    "asbool",
+    "asdate",
+    "asnumber",
+    "asstring",
+    "combine",
+    "concat",
+    "conjoin",
+    "dateadd",
+    "datediff",
+    "difference",
+    "discard",
+    "disjunct",
+    "intersect",
+    "length",
+    "ltrim",
+    "merge",
+    "none",
+    "product",
+    "replace",
+    "reverse",
+    "rtrim",
+    "split",
+    "substring",
+    "tolower",
+    "toupper",
+    "trim",
+    # Predicates are pure value filters and only appear as call arguments.
+    "containing",
+    "lt",
+    "lte",
+    "gt",
+    "gte",
+    "eq",
+    "neq",
+    "within",
+    "without",
+    "between",
+    "inside",
+    "outside",
+    "startingwith",
+    "endingwith",
+    "textcontains",
+    "textstartswith",
+    "textendswith",
+    "regex",
 }
-_ANONYMOUS_READ_METHODS = {"outv", "inv", "bothv", "otherv"}
+_ANONYMOUS_READ_METHODS = frozenset(_READ_METHODS)
 
 
 @dataclass(frozen=True)
@@ -260,20 +426,12 @@ def _lex_gremlin_query(query: str) -> _GremlinLexResult:
 
         if char.isascii() and char.isdigit():
             start = index
-            index += 1
-            seen_dot = False
-            while index < length:
-                current = query[index]
-                if current.isascii() and current.isdigit():
-                    index += 1
-                elif current == "." and not seen_dot:
-                    seen_dot = True
-                    index += 1
-                else:
-                    break
-            value = query[start:index]
-            tokens.append(_GremlinToken("number", value, start, index))
+            match = _GROOVY_NUMBER.match(query, index)
+            end = match.end() if match is not None else index + 1
+            value = query[start:end]
+            tokens.append(_GremlinToken("number", value, start, end))
             normalized.extend(value)
+            index = end
             continue
 
         if char in _SAFE_PUNCTUATION:
@@ -399,11 +557,18 @@ def _analyze_tokens(lexed: _GremlinLexResult) -> _GremlinTokenAnalysis:
             uncertain = True
             continue
 
-        if token.kind == "string" and any(marker in token.value for marker in _DYNAMIC_MARKERS):
-            # GStrings can interpolate arbitrary Groovy expressions.  Treat
-            # them as ambiguous even though their contents are not code tokens.
-            uncertain = True
-            continue
+        if token.kind == "string":
+            # GStrings can interpolate arbitrary Groovy expressions.  Besides
+            # ``${...}`` Groovy also interpolates bare ``$name``/``$a.b`` in
+            # double-quoted strings, so any dollar sign there is ambiguous.
+            # Single-quoted strings do not interpolate, but existing dynamic
+            # markers remain rejected there for compatibility.
+            if token.value.startswith('"') and "$" in token.value:
+                uncertain = True
+                continue
+            if any(marker in token.value for marker in _DYNAMIC_MARKERS):
+                uncertain = True
+                continue
 
         if token.kind == "punctuation":
             if token.value in _OPEN_TO_CLOSE:
@@ -424,7 +589,29 @@ def _analyze_tokens(lexed: _GremlinLexResult) -> _GremlinTokenAnalysis:
         is_member = previous is not None and previous.value == "."
         is_call = following is not None and following.value == "("
 
+        if lowered == "__":
+            # The anonymous traversal root is only meaningful when it starts a
+            # chain (``__.out()``).  A bare ``__`` value is not explainable.
+            if following is not None and following.value == ".":
+                continue
+            uncertain = True
+            continue
+
+        if lowered in _ENUM_NAMESPACE_MEMBERS and not is_member and following is not None and following.value == ".":
+            # ``T.label``/``P.gt(...)``: the namespace is a static import and
+            # the member is validated when it is visited below.
+            continue
+
         if is_member:
+            owner = tokens[index - 2] if index >= 2 else None
+            if (
+                owner is not None
+                and owner.kind == "identifier"
+                and lowered in _ENUM_NAMESPACE_MEMBERS.get(owner.value.lower(), ())
+            ):
+                if is_call:
+                    methods.append(lowered)
+                continue
             # A member must be a call.  This closes the old gap where a bare
             # write identifier was consumed by a separate loose regex.
             if not is_call:
@@ -453,7 +640,7 @@ def _analyze_tokens(lexed: _GremlinLexResult) -> _GremlinTokenAnalysis:
 
         if index == 0 and lowered == "g":
             continue
-        if lowered in _ALLOWED_ARG_TOKENS:
+        if lowered in _ALLOWED_ARG_TOKENS or lowered in _ALLOWED_BARE_ENUM_TOKENS:
             continue
         # Every remaining identifier is an unexplained variable, enum, map key,
         # or dynamic expression.  It must not be silently ignored.
@@ -505,6 +692,8 @@ def classify_gremlin_read_safety(gremlin_query: str) -> GremlinSafety:
     """
 
     if not isinstance(gremlin_query, str) or not gremlin_query.strip():
+        return "uncertain"
+    if _UNICODE_ESCAPE.search(gremlin_query):
         return "uncertain"
 
     lexed = _lex_gremlin_query(gremlin_query)
@@ -627,6 +816,61 @@ def _parse_repeat_threshold() -> int:
     return parsed
 
 
+def _parse_groovy_number(value: str) -> int | float | None:
+    """Convert a token matched by ``_GROOVY_NUMBER`` to its numeric value."""
+
+    text = value.replace("_", "")
+    try:
+        if text.startswith(("0x", "0X")):
+            digits = text[2:]
+            if digits and digits[-1] in "lLgG":
+                digits = digits[:-1]
+            return int(digits, 16)
+        if text.startswith(("0b", "0B")):
+            digits = text[2:]
+            if digits and digits[-1] in "lLgG":
+                digits = digits[:-1]
+            return int(digits, 2)
+        if any(char in text for char in ".eE"):
+            if text[-1] in "fFdDgG":
+                text = text[:-1]
+            return float(text)
+        if text[-1] in "lLgGiI":
+            text = text[:-1]
+        return int(text, 10)
+    except (ValueError, IndexError):
+        return None
+
+
+def _times_depths(gremlin_query: str) -> list[int | float | None]:
+    """Extract ``times(...)`` numeric depths, using the shared token scanner.
+
+    ``None`` marks a call whose depth is not a single numeric literal and
+    therefore cannot be compared with the advisory threshold.
+    """
+
+    tokens = _lex_gremlin_query(gremlin_query).tokens
+    depths: list[int | float | None] = []
+    for index, token in enumerate(tokens):
+        if token.kind != "identifier" or token.value.lower() != "times":
+            continue
+        if index == 0 or tokens[index - 1].value != ".":
+            continue
+        if index + 1 >= len(tokens) or tokens[index + 1].value != "(":
+            continue
+        end = index + 2
+        while end < len(tokens) and tokens[end].value != ")":
+            end += 1
+        if end >= len(tokens):
+            continue
+        arguments = tokens[index + 2 : end]
+        if len(arguments) == 1 and arguments[0].kind == "number":
+            depths.append(_parse_groovy_number(arguments[0].value))
+        else:
+            depths.append(None)
+    return depths
+
+
 def gremlin_cost_warnings(gremlin_query: str) -> list[str]:
     """轻量成本边界检查：只产 warning 不阻断。非完整 parser，仅挡明显风险。"""
 
@@ -643,10 +887,19 @@ def gremlin_cost_warnings(gremlin_query: str) -> list[str]:
             warnings.append("repeat() without times() may recurse without an explicit depth bound.")
         else:
             max_times = _parse_repeat_threshold()
-            match = re.search(r"times\(\s*(\d+)\s*\)", query_without_strings)
-            if match is not None:
-                depth = int(match.group(1))
-                if depth > max_times:
+            depths = _times_depths(gremlin_query)
+            if not depths:
+                warnings.append(
+                    "repeat().times(n) depth could not be read from a call argument; "
+                    f"cannot compare with recommended maximum {max_times}."
+                )
+            for depth in depths:
+                if depth is None:
+                    warnings.append(
+                        "repeat().times(n) depth cannot be interpreted from a numeric literal; "
+                        f"cannot compare with recommended maximum {max_times}."
+                    )
+                elif depth > max_times:
                     warnings.append(f"repeat().times(n) depth {depth} exceeds recommended maximum {max_times}.")
 
     if any(method in method_set for method in ("path", "group", "profile")) and method_set.isdisjoint(

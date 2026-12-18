@@ -224,3 +224,13 @@ def test_config_import_does_not_mutate_existing_config_files(tmp_path):
     assert result.returncode == 0, result.stderr
     after = {path.name: path.read_bytes() for path in home.iterdir()}
     assert after == before
+
+
+def test_graph_gremlin_read_only_defaults_true_and_can_be_disabled(monkeypatch):
+    from hugegraph_llm.config.hugegraph_config import HugeGraphConfig
+
+    monkeypatch.delenv("GRAPH_GREMLIN_READ_ONLY", raising=False)
+    assert HugeGraphConfig().graph_gremlin_read_only is True
+
+    monkeypatch.setenv("GRAPH_GREMLIN_READ_ONLY", "false")
+    assert HugeGraphConfig().graph_gremlin_read_only is False

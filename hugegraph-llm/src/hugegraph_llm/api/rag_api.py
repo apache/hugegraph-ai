@@ -243,9 +243,21 @@ def rag_http_api(
 
     @router.post("/config/graph", status_code=status.HTTP_201_CREATED)
     def graph_config_api(req: GraphConfigRequest):
-        # Accept status code
-        res = apply_graph_conf(req.url, req.graph, req.user, req.pwd, req.gs, origin_call="http")
-        return generate_response(RAGResponse(status_code=res, message="Missing Value"))
+        try:
+            res = apply_graph_conf(req.url, req.graph, req.user, req.pwd, req.gs, origin_call="http")
+        except ValueError:
+            raise HTTPException(400, detail="Invalid graph configuration. Check the server URL and password.") from None
+        except OSError:
+            raise HTTPException(503, detail="Configuration could not be saved. Check storage permissions.") from None
+
+        if res == -1:
+            raise HTTPException(400, detail="Could not connect to HugeGraph. Check the server URL and availability.")
+        message = {
+            401: "HugeGraph authentication failed. Check the username and password.",
+            403: "HugeGraph denied access to the graph.",
+            404: "HugeGraph could not find the graph. Check the graph and graphspace names.",
+        }.get(res, "HugeGraph connection check failed.")
+        return generate_response(RAGResponse(status_code=res, message=message))
 
     def save_model(callback, *args, **kwargs):
         try:

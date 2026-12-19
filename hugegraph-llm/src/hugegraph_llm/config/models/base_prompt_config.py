@@ -15,13 +15,15 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import logging
 import os
 from pathlib import Path
 
 import yaml
 
-from hugegraph_llm.utils.log import log
-
+# The server configures this named logger at startup. Importing settings must
+# also work in applications that manage their own handlers and working directory.
+log = logging.getLogger("llm")
 dir_name = os.path.dirname
 F_NAME = "config_prompt.yaml"
 PROMPT_CONFIG_PATH_ENV_VAR = "HUGEGRAPH_LLM_PROMPT_CONFIG_PATH"
@@ -68,7 +70,11 @@ def literal_str_representer(dumper, data):
     return dumper.represent_scalar("tag:yaml.org,2002:str", data, style="|")
 
 
-yaml.add_representer(LiteralStr, literal_str_representer)
+class _PromptDumper(yaml.Dumper):
+    """Keep prompt-specific formatting local to prompt files."""
+
+
+_PromptDumper.add_representer(LiteralStr, literal_str_representer)
 
 
 class BasePromptConfig:
@@ -166,7 +172,7 @@ class BasePromptConfig:
         data["_language_generated"] = str(self.llm_settings.language).lower().strip()
         Path(yaml_file_path).parent.mkdir(parents=True, exist_ok=True)
         with open(yaml_file_path, "w", encoding="utf-8") as file:
-            yaml.dump(data, file, allow_unicode=True, sort_keys=False, default_flow_style=False)
+            yaml.dump(data, file, Dumper=_PromptDumper, allow_unicode=True, sort_keys=False, default_flow_style=False)
 
     def _set_language_defaults(self):
         if self.llm_settings.language.lower() == "cn":

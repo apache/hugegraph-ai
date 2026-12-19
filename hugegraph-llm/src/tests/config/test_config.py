@@ -74,6 +74,23 @@ class TestConfig(unittest.TestCase):
 
             self.assertTrue(prompt_path.exists())
 
+    def test_prompt_save_keeps_multiline_text_in_literal_blocks(self):
+        import yaml
+
+        from hugegraph_llm.config.models import base_prompt_config
+        from hugegraph_llm.config.prompt_config import PromptConfig
+
+        with TemporaryDirectory() as temp_dir:
+            prompt_path = Path(temp_dir) / "prompts.yaml"
+            prompt = PromptConfig(SimpleNamespace(language="en"))
+            prompt.answer_prompt = "First line\nSecond line\n"
+            with patch.object(base_prompt_config, "yaml_file_path", str(prompt_path)):
+                prompt.save_to_yaml()
+
+            saved = prompt_path.read_text(encoding="utf-8")
+            self.assertIn("answer_prompt: |\n", saved)
+            self.assertEqual(yaml.safe_load(saved)["answer_prompt"], prompt.answer_prompt)
+
     def test_env_path_is_project_root_independent(self):
         from hugegraph_llm.config.models import base_config
 
@@ -143,9 +160,11 @@ def _config_import_env(home: Path) -> dict:
     return env
 
 
-def _run_config_import(tmp_path: Path, home: Path) -> subprocess.CompletedProcess:
+def _run_config_import(
+    tmp_path: Path, home: Path, script: str = "import hugegraph_llm.config"
+) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, "-c", "import hugegraph_llm.config"],
+        [sys.executable, "-c", script],
         env=_config_import_env(home),
         cwd=tmp_path,
         capture_output=True,
@@ -198,10 +217,7 @@ def test_scrub_config_env_clears_field_aliases(monkeypatch):
     assert environ.get("UNRELATED_TEST_VAR") == "keep"
 
 
-# FIXME: importing hugegraph_llm.config still writes logs/llm-server.log into the working
-# directory through hugegraph_llm.utils.log. The import tests below guard config-home only,
-# so this import-time side effect stays tracked here.
-def test_config_import_creates_no_config_files(tmp_path):
+def test_config_import_creates_no_config_or_log_files(tmp_path):
     home = tmp_path / "config-home"
     home.mkdir()
 
@@ -209,6 +225,37 @@ def test_config_import_creates_no_config_files(tmp_path):
 
     assert result.returncode == 0, result.stderr
     assert list(home.iterdir()) == []
+    assert not (tmp_path / "logs").exists()
+
+
+def test_config_import_works_when_logs_is_a_file(tmp_path):
+    logs = tmp_path / "logs"
+    logs.write_text("unrelated file", encoding="utf-8")
+
+    result = _run_config_import(tmp_path, tmp_path / "config-home")
+
+    assert result.returncode == 0, result.stderr
+    assert logs.read_text(encoding="utf-8") == "unrelated file"
+
+
+def test_config_import_preserves_host_logging_and_yaml_settings(tmp_path):
+    script = """
+import logging
+import yaml
+
+root = logging.getLogger()
+root.addHandler(logging.NullHandler())
+handlers = root.handlers.copy()
+representers = yaml.Dumper.yaml_representers.copy()
+
+import hugegraph_llm.config
+
+assert root.handlers == handlers
+assert yaml.Dumper.yaml_representers == representers
+"""
+    result = _run_config_import(tmp_path, tmp_path / "config-home", script)
+
+    assert result.returncode == 0, result.stderr
 
 
 def test_config_import_does_not_mutate_existing_config_files(tmp_path):

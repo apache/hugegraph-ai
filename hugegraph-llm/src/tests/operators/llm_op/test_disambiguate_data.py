@@ -16,6 +16,7 @@
 # under the License.
 
 import unittest
+from unittest.mock import Mock
 
 import pytest
 
@@ -83,3 +84,38 @@ class TestDisambiguateData(unittest.TestCase):
     def test_run(self):
         result = self.disambiguate_data.run(self.triples_with_schema)
         self.assertDictEqual(result, self.triples_with_schema)
+
+    def test_run_keeps_original_triples_when_response_cannot_be_parsed(self):
+        for response in (" \n", "No relation changes are needed."):
+            with self.subTest(response=response):
+                original_triples = [('"Alice"', '"is friends with"', '"Bob"')]
+                data = {"triples": original_triples.copy(), "call_count": 2}
+                llm = Mock()
+                llm.generate.return_value = response
+
+                result = DisambiguateData(llm).run(data)
+
+                self.assertEqual(result["triples"], original_triples)
+                self.assertEqual(result["call_count"], 3)
+                llm.generate.assert_called_once()
+
+    def test_run_uses_disambiguated_triples_when_response_has_triples(self):
+        data = {"triples": [('"Alice"', '"is friends with"', '"Bob"')]}
+        llm = Mock()
+        llm.generate.return_value = '[("Alice", "friend", "Bob")]'
+
+        result = DisambiguateData(llm).run(data)
+
+        self.assertEqual(result["triples"], [('"Alice"', '"friend"', '"Bob"')])
+        self.assertEqual(result["call_count"], 1)
+
+    def test_run_accepts_an_explicit_empty_list(self):
+        for response in ("[]", "\n[ ]\n", "```python\n[]\n```"):
+            with self.subTest(response=response):
+                data = {"triples": [('"Alice"', '"friend"', '"Bob"')]}
+                llm = Mock()
+                llm.generate.return_value = response
+
+                result = DisambiguateData(llm).run(data)
+
+                self.assertEqual(result["triples"], [])

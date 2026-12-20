@@ -34,7 +34,7 @@ class BuildSemanticIndex:
         self.sm = SchemaManager(huge_settings.graph_name)
 
     def _extract_names(self, vertices: list[str]) -> list[str]:
-        return [v.split(":")[1] for v in vertices]
+        return [(v.split(":", 1)[1] if ":" in v else v).replace("`:", ":") for v in vertices]
 
     async def _get_embeddings_parallel(self, vids: list[str]) -> list[Any]:
         sem = asyncio.Semaphore(10)

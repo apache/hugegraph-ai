@@ -56,25 +56,41 @@ class SemanticIdQuery:
             graphspace=huge_settings.graph_space,
         )
 
+    @staticmethod
+    def _escape_gremlin_string(value: str) -> str:
+        return (
+            value.replace("\\", "\\\\")
+            .replace("'", "\\'")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\t", "\\t")
+        )
+
     def _exact_match_vids(self, keywords: List[str]) -> Tuple[List[str], List[str]]:
         assert keywords, "keywords can't be empty, please check the logic"
         # TODO: we should add a global GraphSchemaCache to avoid calling the server every time
         vertex_label_num = len(self._client.schema().get_vertex_labels())
-        possible_vids = set(keywords)
-        for i in range(vertex_label_num):
-            possible_vids.update([f"{i + 1}:{keyword}" for keyword in keywords])
+        candidate_vids_by_keyword: Dict[str, set[str]] = {}
+        possible_vids: List[str] = []
+        seen_vids: set[str] = set()
 
-        vids_str = ",".join([f"'{vid}'" for vid in possible_vids])
+        for keyword in dict.fromkeys(keywords):
+            candidates = [keyword, *(f"{i + 1}:{keyword}" for i in range(vertex_label_num))]
+            candidate_vids_by_keyword[keyword] = set(candidates)
+            for vid in candidates:
+                if vid not in seen_vids:
+                    seen_vids.add(vid)
+                    possible_vids.append(vid)
+
+        vids_str = ",".join(f"'{self._escape_gremlin_string(vid)}'" for vid in possible_vids)
         resp = self._client.gremlin().exec(SemanticIdQuery.ID_QUERY_TEMPL.format(vids_str=vids_str))
         searched_vids = [v["id"] for v in resp["data"]]
+        searched_vid_set = set(searched_vids)
 
-        unsearched_keywords = set(keywords)
-        for vid in searched_vids:
-            for keyword in unsearched_keywords:
-                if keyword in vid:
-                    unsearched_keywords.remove(keyword)
-                    break
-        return searched_vids, list(unsearched_keywords)
+        unsearched_keywords = [
+            keyword for keyword, candidates in candidate_vids_by_keyword.items() if not (candidates & searched_vid_set)
+        ]
+        return searched_vids, unsearched_keywords
 
     def _fuzzy_match_vids(self, keywords: List[str]) -> List[str]:
         fuzzy_match_result = []

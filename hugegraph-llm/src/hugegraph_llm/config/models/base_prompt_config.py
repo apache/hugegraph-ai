@@ -190,11 +190,9 @@ class BasePromptConfig:
 
     def generate_yaml_file(self):
         if os.path.exists(yaml_file_path):
-            log.info(
-                "%s already exists, do you want to override with the default configuration? (y/n)",
-                yaml_file_path,
+            update = input(
+                f"{yaml_file_path} already exists, do you want to override with the default configuration? (y/n) "
             )
-            update = input()
             if update.lower() != "y":
                 return
 

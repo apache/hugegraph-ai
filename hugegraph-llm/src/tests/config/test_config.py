@@ -74,6 +74,25 @@ class TestConfig(unittest.TestCase):
 
             self.assertTrue(prompt_path.exists())
 
+    def test_overwrite_question_is_visible_without_logging(self):
+        from hugegraph_llm.config.models import base_prompt_config
+        from hugegraph_llm.config.prompt_config import PromptConfig
+
+        with TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "prompts.yaml"
+            path.write_text("custom", encoding="utf-8")
+            prompt = PromptConfig(SimpleNamespace(language="en"))
+            with (
+                patch.object(base_prompt_config, "yaml_file_path", str(path)),
+                patch("builtins.input", return_value="n") as ask,
+            ):
+                prompt.generate_yaml_file()
+
+            question = ask.call_args.args[0]
+            self.assertIn(str(path), question)
+            self.assertIn("(y/n)", question)
+            self.assertEqual(path.read_text(encoding="utf-8"), "custom")
+
     def test_prompt_save_keeps_multiline_text_in_literal_blocks(self):
         import yaml
 

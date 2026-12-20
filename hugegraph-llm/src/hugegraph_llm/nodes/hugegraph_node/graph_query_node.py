@@ -86,7 +86,6 @@ class GraphQueryNode(BaseNode):
     _limit_property: bool = False
     _max_v_prop_len: int = 2048
     _max_e_prop_len: int = 256
-    _schema: str = ""
     operator_list: Optional[OperatorList] = None
 
     def node_init(self):
@@ -110,7 +109,6 @@ class GraphQueryNode(BaseNode):
         self._limit_property = huge_settings.limit_property.lower() == "true"
         self._max_v_prop_len = self.wk_input.max_v_prop_len or 2048
         self._max_e_prop_len = self.wk_input.max_e_prop_len or 256
-        self._schema = ""
         self.operator_list = OperatorList(None, None)
 
         return super().node_init()
@@ -291,41 +289,6 @@ class GraphQueryNode(BaseNode):
 
         return subgraph, vertex_degree_list, subgraph_with_degree
 
-    def _get_graph_schema(self, refresh: bool = False) -> str:
-        if self._schema and not refresh:
-            return self._schema
-
-        schema = self._client.schema()
-        vertex_schema = schema.get_vertex_labels()
-        edge_schema = schema.get_edge_labels()
-        relationships = schema.get_relations()
-
-        self._schema = (
-            f"Vertex properties: {vertex_schema}\nEdge properties: {edge_schema}\nRelationships: {relationships}\n"
-        )
-        log.debug("Link(Relation): %s", relationships)
-        return self._schema
-
-    @staticmethod
-    def _extract_label_names(source: str, head: str = "name: ", tail: str = ", ") -> List[str]:
-        result = []
-        for s in source.split(head):
-            end = s.find(tail)
-            label = s[:end]
-            if label:
-                result.append(label)
-        return result
-
-    def _extract_labels_from_schema(self) -> Tuple[List[str], List[str]]:
-        schema = self._get_graph_schema()
-        vertex_props_str, edge_props_str = schema.split("\n")[:2]
-        # TODO: rename to vertex (also need update in the schema)
-        vertex_props_str = vertex_props_str[len("Vertex properties: ") :].strip("[").strip("]")
-        edge_props_str = edge_props_str[len("Edge properties: ") :].strip("[").strip("]")
-        vertex_labels = self._extract_label_names(vertex_props_str)
-        edge_labels = self._extract_label_names(edge_props_str)
-        return vertex_labels, edge_labels
-
     def _format_graph_from_vertex(self, query_result: List[Any]) -> Set[str]:
         knowledge = set()
         for item in query_result:
@@ -344,17 +307,17 @@ class GraphQueryNode(BaseNode):
         if isinstance(context.get("prop_to_match"), str):
             self._prop_to_match = context["prop_to_match"]
 
-        # 2. Extract edge_labels from graph schema
-        _, edge_labels = self._extract_labels_from_schema()
+        use_id_to_match = self._prop_to_match is None
+        if use_id_to_match and not matched_vids:
+            return context
+
+        # Read the labels directly. A label may contain the same delimiters as its display string.
+        edge_labels = [label.name for label in self._client.schema().get_edge_labels() or []]
         edge_labels_str = ",".join("'" + label + "'" for label in edge_labels)
         # TODO: enhance the limit logic later
         edge_limit_amount = len(edge_labels) * huge_settings.edge_limit_pre_label
 
-        use_id_to_match = self._prop_to_match is None
         if use_id_to_match:
-            if not matched_vids:
-                return context
-
             gremlin_query = VERTEX_QUERY_TPL.format(keywords=matched_vids)
             vertexes = self._client.gremlin().exec(gremlin=gremlin_query)["data"]
             log.debug("Vids gremlin query: %s", gremlin_query)

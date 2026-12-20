@@ -418,9 +418,10 @@ def batch_callbacks(tmp_path, monkeypatch):
         rag_block.create_rag_block()
     callbacks = {function.fn.__name__: function.fn for function in ui.fns.values() if function.fn}
 
-    def submit(question):
+    def submit(*questions):
         source = tmp_path / "input.csv"
-        source.write_text(f"Question,Expected Answer,Basic,Vector,Graph,Combined\n{question},expected,,,,\n")
+        rows = "".join(f"{question},expected,,,,\n" for question in questions)
+        source.write_text(f"Question,Expected Answer,Basic,Vector,Graph,Combined\n{rows}")
         return callbacks["read_file_to_excel"](SimpleNamespace(name=str(source)))
 
     def generate():
@@ -491,7 +492,8 @@ def test_batch_upload_leaves_legacy_files_untouched(batch_callbacks, tmp_path):
         assert pd.read_excel(legacy / name).iloc[0, 0] == "legacy"
 
 
-def test_batch_switch_during_generation_does_not_save_mixed_answers(batch_callbacks, tmp_path, monkeypatch):
+@pytest.mark.parametrize("questions", [("original",), ("original", "second")], ids=["before-save", "between-rows"])
+def test_batch_switch_during_generation_does_not_save_mixed_answers(batch_callbacks, tmp_path, monkeypatch, questions):
     import gradio as gr
 
     def switch_graph(*args):
@@ -499,9 +501,10 @@ def test_batch_switch_during_generation_does_not_save_mixed_answers(batch_callba
         return "wrong graph", "", "", ""
 
     batch_callbacks.answer.side_effect = switch_graph
-    batch_callbacks.submit("original")
+    batch_callbacks.submit(*questions)
     with pytest.raises(gr.Error, match="graph changed"):
         batch_callbacks.generate()
+    batch_callbacks.answer.assert_called_once()
     assert not list(tmp_path.rglob("questions_answers.xlsx"))
 
 

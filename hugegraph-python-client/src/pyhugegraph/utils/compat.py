@@ -35,6 +35,10 @@ class ServerAdapter:
             raise UnsupportedOperationError("This operation requires a graphspace-enabled server")
         return path
 
+    def requires_json_graph_config(self) -> bool:
+        # All graphspace routes accept JSON, including explicit spaces that skip the version probe.
+        return self.cfg.gs_supported
+
     def resolve(self, path: str) -> str:
         # Leading '/' means server-scoped, while preserving a reverse-proxy prefix.
         if path.startswith("/"):

@@ -186,11 +186,19 @@ class TestSemanticIdQuery(unittest.TestCase):
 
         with patch("os.path.join", return_value=self.test_dir):
             query = SemanticIdQuery(self.embedding, self.mock_vector_store_class, by="keywords", topk_per_keyword=2)
-            query._client.gremlin().exec.return_value = {"data": [{"id": "1:openai", "properties": {"name": "openai"}}]}
+            query._client.gremlin().exec.return_value = {
+                "data": [
+                    {"id": "1:openai", "properties": {"name": "openai"}},
+                    {"id": "2:openai", "properties": {"name": "openai"}},
+                ]
+            }
             query.vector_index.search.return_value = ["2:artificial_intelligence"]
 
             result_context = query.run({"keywords": ["ai", "openai"]})
 
-            # "ai" is a substring of "1:openai", so it must still be fuzzy-matched
+            # "ai" is a substring of both "1:openai" and "2:openai", so it must still be fuzzy-matched
             self.assertEqual(query.vector_index.search.call_count, 1)
-            self.assertEqual(set(result_context["match_vids"]), {"1:openai", "2:artificial_intelligence"})
+            self.assertEqual(
+                set(result_context["match_vids"]),
+                {"1:openai", "2:openai", "2:artificial_intelligence"},
+            )

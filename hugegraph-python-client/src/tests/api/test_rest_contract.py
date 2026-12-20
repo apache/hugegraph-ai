@@ -547,6 +547,48 @@ def test_gremlin_get_forwards_uri_parameters_missing_from_openapi():
     assert query(http.calls[0][0]) == {"gremlin": ["x + y"], "bindings.x": ["1"], "bindings.y": ["2"]}
 
 
+@pytest.mark.parametrize("version, media_type", [("1.7.0", "application/json"), ("1.8.0", "text/plain")])
+def test_graph_creation_preserves_json_text_for_detected_server(monkeypatch, version, media_type):
+    http = RecordingHTTP([{"versions": {"core": version}}, {"name": "new_graph"}])
+    monkeypatch.setattr("pyhugegraph.utils.huge_config.requests.get", http.get)
+    cfg = HGraphConfig("https://example.test/proxy", "admin", "password", "g")
+    graphs = GraphsManager(HGraphSession(cfg, session=http))
+    config = '{"backend":"rocksdb","serializer":"binary","store":"new_graph"}'
+
+    assert graphs.create_by_text("new_graph", body=config) == {"name": "new_graph"}
+    request = http.calls[1][0]
+    assert request.method == "POST"
+    assert request.url == "https://example.test/proxy/graphspaces/DEFAULT/graphs/new_graph"
+    assert request.headers["Content-Type"] == media_type
+    assert request.body == config
+
+
+@pytest.mark.parametrize("method", ["create", "create_by_text"])
+def test_graph_clone_on_170_sends_config_even_without_overrides(method):
+    session, http = transport()
+    session.cfg.version = [1, 7, 0]
+    create = getattr(RestManager(session).graphs, method)
+    create("target", clone_graph_name="source")
+    request = http.calls[0][0]
+    assert query(request) == {"clone_graph_name": ["source"]}
+    assert request.headers["Content-Type"] == "application/json"
+    assert request.body == "{}"
+
+    overrides = {"nickname": "Copy"}
+    create("target", clone_graph_name="source", body=json.dumps(overrides) if method == "create_by_text" else overrides)
+    assert json.loads(http.calls[1][0].body) == overrides
+
+
+def test_graph_creation_on_170_preserves_omitted_body_and_explicit_null():
+    session, http = transport()
+    session.cfg.version = [1, 7, 0]
+    graphs = RestManager(session).graphs
+    graphs.create("target")
+    graphs.create("target", clone_graph_name="source", body=None)
+    assert http.calls[0][0].body is None
+    assert http.calls[1][0].body == "null"
+
+
 def test_text_graph_creation_uses_text_content_type():
     session, http = transport()
     RestManager(session).graphs.create_by_text("new graph", body="backend=rocksdb\nstore=test")

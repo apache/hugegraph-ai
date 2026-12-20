@@ -35,6 +35,11 @@ class ServerAdapter:
             raise UnsupportedOperationError("This operation requires a graphspace-enabled server")
         return path
 
+    def requires_json_graph_config(self) -> bool:
+        # Explicit graphspaces skip the version probe. Preserve the requested
+        # media type unless the server is known to lack the text overload.
+        return getattr(self.cfg, "version", None) == [1, 7, 0]
+
     def resolve(self, path: str) -> str:
         # Leading '/' means server-scoped, while preserving a reverse-proxy prefix.
         if path.startswith("/"):

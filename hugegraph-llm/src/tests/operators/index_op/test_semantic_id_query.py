@@ -156,3 +156,41 @@ class TestSemanticIdQuery(unittest.TestCase):
 
             # Verify search was not called for empty keywords
             query.vector_index.search.assert_not_called()
+
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.resource_path")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.huge_settings")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient)
+    def test_exact_match_escapes_gremlin_quotes_and_backslashes(self, mock_settings, mock_resource_path):
+        mock_settings.graph_name = "test_graph"
+        mock_settings.topk_per_keyword = 2
+        mock_settings.vector_dis_threshold = 1.5
+
+        with patch("os.path.join", return_value=self.test_dir):
+            query = SemanticIdQuery(self.embedding, self.mock_vector_store_class, by="keywords")
+            query._client.gremlin().exec.return_value = {"data": []}
+
+            query.run({"keywords": ["O'Brien", "a\\b"]})
+
+            gremlin_query = query._client.gremlin().exec.call_args[0][0]
+            self.assertIn(r"'O\'Brien'", gremlin_query)
+            self.assertIn(r"'1:O\'Brien'", gremlin_query)
+            self.assertIn(r"'a\\b'", gremlin_query)
+
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.resource_path")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.huge_settings")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient)
+    def test_exact_match_does_not_drop_substring_keyword_from_fuzzy_search(self, mock_settings, mock_resource_path):
+        mock_settings.graph_name = "test_graph"
+        mock_settings.topk_per_keyword = 2
+        mock_settings.vector_dis_threshold = 1.5
+
+        with patch("os.path.join", return_value=self.test_dir):
+            query = SemanticIdQuery(self.embedding, self.mock_vector_store_class, by="keywords", topk_per_keyword=2)
+            query._client.gremlin().exec.return_value = {"data": [{"id": "1:openai", "properties": {"name": "openai"}}]}
+            query.vector_index.search.return_value = ["2:artificial_intelligence"]
+
+            result_context = query.run({"keywords": ["ai", "openai"]})
+
+            # "ai" is a substring of "1:openai", so it must still be fuzzy-matched
+            self.assertEqual(query.vector_index.search.call_count, 1)
+            self.assertEqual(set(result_context["match_vids"]), {"1:openai", "2:artificial_intelligence"})

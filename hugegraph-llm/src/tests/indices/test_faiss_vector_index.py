@@ -80,6 +80,15 @@ class TestVectorIndex(unittest.TestCase):
         self.assertGreater(len(results), 0)
         self.assertEqual(results[0], "doc1")  # Most similar to first vector
 
+    def test_search_top_k_exceeds_ntotal_skips_sentinel_indices(self):
+        index = FaissVectorIndex(self.embed_dim)
+        index.add([self.vectors[0]], ["only_doc"])
+
+        results = index.search(self.vectors[0], top_k=5, dis_threshold=float("inf"))
+
+        self.assertEqual(results, ["only_doc"])
+        self.assertEqual(index.search(self.vectors[0], top_k=0), [])
+
     def test_search_empty_index(self):
         """Test searching in an empty index"""
         index = FaissVectorIndex(self.embed_dim)

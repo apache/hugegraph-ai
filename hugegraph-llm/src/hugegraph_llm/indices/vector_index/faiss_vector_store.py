@@ -55,28 +55,30 @@ class FaissVectorIndex(VectorStoreBase):
     def remove(self, props: Union[Set[Any], List[Any]]) -> int:
         if isinstance(props, list):
             props = set(props)
-        indices = []
-        remove_num = 0
+        if not props or self.index.ntotal == 0:
+            return 0
+        indices = [i for i, p in enumerate(self.properties) if p in props]
+        if not indices:
+            return 0
 
-        for i, p in enumerate(self.properties):
-            if p in props:
-                indices.append(i)
-                remove_num += 1
-        self.index.remove_ids(np.array(indices))
+        self.index.remove_ids(np.array(indices, dtype=np.int64))
         removed = set(indices)
         self.properties = [p for i, p in enumerate(self.properties) if i not in removed]
-        return remove_num
+        return len(indices)
 
     def search(self, query_vector: List[float], top_k: int, dis_threshold: float = 0.9) -> List[Any]:
-        if self.index.ntotal == 0:
+        if self.index.ntotal == 0 or top_k <= 0:
             return []
 
         if len(query_vector) != self.index.d:
             raise ValueError("Query vector dimension does not match index dimension!")
 
-        distances, indices = self.index.search(np.array([query_vector]), top_k)
+        k = min(top_k, self.index.ntotal)
+        distances, indices = self.index.search(np.array([query_vector]), k)
         results = []
         for dist, i in zip(distances[0], indices[0]):
+            if i < 0 or i >= len(self.properties):
+                continue
             if dist < dis_threshold:
                 results.append(deepcopy(self.properties[i]))
                 log.debug("[✓] Add valid distance %s to results.", dist)

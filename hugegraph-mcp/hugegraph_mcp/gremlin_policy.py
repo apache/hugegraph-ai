@@ -115,9 +115,8 @@ _ENUM_NAMESPACE_MEMBERS = {
             "notregex",
         }
     ),
-    "withoptions": frozenset(
-        {"tokens", "none", "ids", "labels", "keys", "values", "all", "indexer", "list", "map"}
-    ),
+    "withoptions": frozenset({"tokens", "none", "ids", "labels", "keys", "values", "all", "indexer", "list", "map"}),
+    "text": frozenset({"contains"}),
 }
 _WRITE_METHODS = {
     "addv",
@@ -287,6 +286,7 @@ _READ_METHODS = {
     "notstartingwith",
     "notendingwith",
     "notregex",
+    "contains",
 }
 _ANONYMOUS_READ_METHODS = frozenset(_READ_METHODS)
 

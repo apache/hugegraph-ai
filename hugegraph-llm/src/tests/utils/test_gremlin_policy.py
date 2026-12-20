@@ -478,3 +478,14 @@ def test_text_predicates_and_with_options_are_safe():
 
         assert decision.allowed is True, query
         assert decision.classification == "safe", query
+
+
+def test_text_contains_predicate_is_safe():
+    for query in [
+        "g.V().has('address', Text.contains('building'))",
+        "g.V().has('address', contains('building'))",
+    ]:
+        decision = check_gremlin_read(query)
+
+        assert decision.allowed is True, query
+        assert decision.classification == "safe", query

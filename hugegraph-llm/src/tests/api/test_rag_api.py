@@ -400,44 +400,128 @@ def test_streaming_inference_does_not_persist_request_prompts(tmp_path, monkeypa
     assert mounted.read_text() == "# operator-owned prompt\n"
 
 
-def test_batch_upload_creates_output_directory_on_fresh_volume(tmp_path, monkeypatch):
+@pytest.fixture
+def batch_callbacks(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     import gradio as gr
-    import pandas as pd
 
     from hugegraph_llm.demo.rag_demo import rag_block
 
-    root = tmp_path / "fresh-resource-root"
-    monkeypatch.setattr(rag_block, "resource_path", str(root))
+    monkeypatch.setattr(rag_block, "resource_path", str(tmp_path / "resources"))
+    monkeypatch.setattr(huge_settings, "graph_url", "http://server:8080")
+    monkeypatch.setattr(huge_settings, "graph_space", None)
+    monkeypatch.setattr(huge_settings, "graph_name", "demo")
+    answer = Mock(return_value=("original answer", "", "", ""))
+    monkeypatch.setattr(rag_block, "rag_answer", answer)
     with gr.Blocks() as ui:
         rag_block.create_rag_block()
-    upload = next(function.fn for function in ui.fns.values() if function.fn.__name__ == "read_file_to_excel")
-    csv = tmp_path / "questions.csv"
-    csv.write_text("Question,Expected Answer,Basic,Vector,Graph,Combined\nquestion,expected,,,,\n")
-    assert not root.exists()
-    frame, count = upload(SimpleNamespace(name=str(csv)))
-    assert count == 1
-    assert frame.iloc[0, 0] == "question"
-    assert pd.read_excel(root / "demo/questions.xlsx").iloc[0, 0] == "question"
+    callbacks = {function.fn.__name__: function.fn for function in ui.fns.values() if function.fn}
+
+    def submit(question):
+        source = tmp_path / "input.csv"
+        source.write_text(f"Question,Expected Answer,Basic,Vector,Graph,Combined\n{question},expected,,,,\n")
+        return callbacks["read_file_to_excel"](SimpleNamespace(name=str(source)))
+
+    def generate():
+        return callbacks["several_rag_answer"](
+            True, False, False, False, 0.5, "bleu", False, "", "", "", progress=Mock()
+        )
+
+    return SimpleNamespace(
+        upload=callbacks["read_file_to_excel"],
+        submit=submit,
+        preview=callbacks["change_showing_excel"],
+        generate=generate,
+        answer=answer,
+    )
 
 
-@pytest.fixture
-def batch_upload(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("graph_name", "other"), ("graph_space", "other"), ("graph_url", "http://other:8080")],
+)
+def test_batch_switch_uses_only_the_active_graph(batch_callbacks, tmp_path, monkeypatch, field, value):
+    from pathlib import Path
+
     import gradio as gr
     import pandas as pd
 
-    from hugegraph_llm.demo.rag_demo import rag_block
+    batch = batch_callbacks
+    batch.submit("original")
+    _, path = batch.generate()
+    assert pd.read_excel(path).iloc[0, 2] == "original answer"
+    assert batch.preview(1).iloc[0, 2] == "original answer"
+
+    with monkeypatch.context() as changed:
+        changed.setattr(huge_settings, field, value)
+        assert "original" not in batch.preview(1).to_string()
+        with pytest.raises(gr.Error, match="upload"):
+            batch.generate()
+        batch.answer.assert_called_once()
+        batch.submit("other")
+        assert batch.preview(1).iloc[0, 0] == "other"
+        _, other_path = batch.generate()
+        assert Path(other_path).parent != Path(path).parent
+
+    assert batch.preview(1).iloc[0, 0] == "original"
+    assert pd.read_excel(path).iloc[0, 0] == "original"
+    assert not (tmp_path / "resources" / "demo").exists()
+
+
+def test_batch_switch_keeps_equivalent_default_targets(batch_callbacks, monkeypatch):
+    batch_callbacks.submit("original")
+    monkeypatch.setattr(huge_settings, "graph_url", "http://server:8080/")
+    for space in ("", " ", "DEFAULT"):
+        monkeypatch.setattr(huge_settings, "graph_space", space)
+        assert batch_callbacks.preview(1).iloc[0, 0] == "original"
+
+
+def test_batch_upload_leaves_legacy_files_untouched(batch_callbacks, tmp_path):
+    import pandas as pd
+
+    legacy = tmp_path / "resources" / "demo"
+    legacy.mkdir(parents=True)
+    for name in ("questions.xlsx", "questions_answers.xlsx"):
+        pd.DataFrame([["legacy"]]).to_excel(legacy / name, index=False)
+    assert "legacy" not in batch_callbacks.preview(1).to_string()
+    batch_callbacks.submit("new")
+    assert batch_callbacks.preview(1).iloc[0, 0] == "new"
+    for name in ("questions.xlsx", "questions_answers.xlsx"):
+        assert pd.read_excel(legacy / name).iloc[0, 0] == "legacy"
+
+
+def test_batch_switch_during_generation_does_not_save_mixed_answers(batch_callbacks, tmp_path, monkeypatch):
+    import gradio as gr
+
+    def switch_graph(*args):
+        monkeypatch.setattr(huge_settings, "graph_name", "other")
+        return "wrong graph", "", "", ""
+
+    batch_callbacks.answer.side_effect = switch_graph
+    batch_callbacks.submit("original")
+    with pytest.raises(gr.Error, match="graph changed"):
+        batch_callbacks.generate()
+    assert not list(tmp_path.rglob("questions_answers.xlsx"))
+
+
+def test_batch_upload_creates_output_directory_on_fresh_volume(batch_callbacks, tmp_path):
+    import pandas as pd
 
     root = tmp_path / "resources"
-    monkeypatch.setattr(rag_block, "resource_path", str(root))
-    with gr.Blocks() as ui:
-        rag_block.create_rag_block()
-    upload = next(function.fn for function in ui.fns.values() if function.fn.__name__ == "read_file_to_excel")
-    questions = root / "demo" / "questions.xlsx"
-    questions.parent.mkdir(parents=True)
-    pd.DataFrame([["previous question", "expected", "", "", "", ""]]).to_excel(questions, index=False)
-    return upload, questions
+    assert not root.exists()
+    frame, count = batch_callbacks.submit("question")
+    assert count == 1
+    assert frame.iloc[0, 0] == "question"
+    (saved,) = root.rglob("questions.xlsx")
+    assert pd.read_excel(saved).iloc[0, 0] == "question"
+
+
+@pytest.fixture
+def batch_upload(batch_callbacks, tmp_path):
+    batch_callbacks.submit("previous question")
+    (questions,) = (tmp_path / "resources").rglob("questions.xlsx")
+    return batch_callbacks.upload, questions
 
 
 @pytest.mark.parametrize("extension", [".csv", ".xlsx"])

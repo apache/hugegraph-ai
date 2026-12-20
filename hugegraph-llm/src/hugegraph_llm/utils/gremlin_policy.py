@@ -100,6 +100,21 @@ _ENUM_NAMESPACE_MEMBERS = {
     "order": frozenset({"asc", "desc", "shuffle"}),
     "scope": frozenset({"local", "global"}),
     "column": frozenset({"keys", "values"}),
+    "textp": frozenset(
+        {
+            "containing",
+            "notcontaining",
+            "startingwith",
+            "notstartingwith",
+            "endingwith",
+            "notendingwith",
+            "regex",
+            "notregex",
+        }
+    ),
+    "withoptions": frozenset(
+        {"tokens", "none", "ids", "labels", "keys", "values", "all", "indexer", "list", "map"}
+    ),
 }
 _WRITE_METHODS = {
     "addv",
@@ -265,6 +280,10 @@ _READ_METHODS = {
     "textstartswith",
     "textendswith",
     "regex",
+    "notcontaining",
+    "notstartingwith",
+    "notendingwith",
+    "notregex",
 }
 _ANONYMOUS_READ_METHODS = frozenset(_READ_METHODS)
 

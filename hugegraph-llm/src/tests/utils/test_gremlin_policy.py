@@ -450,3 +450,31 @@ def test_groovy_unicode_escapes_are_uncertain(query):
 
     assert decision.allowed is False
     assert decision.classification == "uncertain"
+
+
+def test_text_predicates_and_with_options_are_safe():
+    queries = [
+        "g.V().has('name', containing('x'))",
+        "g.V().has('name', startingWith('x'))",
+        "g.V().has('name', endingWith('x'))",
+        "g.V().has('name', regex('x'))",
+        "g.V().has('name', notContaining('x'))",
+        "g.V().has('name', notStartingWith('x'))",
+        "g.V().has('name', notEndingWith('x'))",
+        "g.V().has('name', notRegex('x'))",
+        "g.V().has('name', TextP.containing('x'))",
+        "g.V().has('name', TextP.startingWith('x'))",
+        "g.V().has('name', TextP.endingWith('x'))",
+        "g.V().has('name', TextP.regex('x'))",
+        "g.V().has('name', TextP.notContaining('x'))",
+        "g.V().has('name', TextP.notStartingWith('x'))",
+        "g.V().has('name', TextP.notEndingWith('x'))",
+        "g.V().has('name', TextP.notRegex('x'))",
+        "g.V().valueMap().with(WithOptions.tokens)",
+        "g.V().valueMap().with(WithOptions.all)",
+    ]
+    for query in queries:
+        decision = check_gremlin_read(query)
+
+        assert decision.allowed is True, query
+        assert decision.classification == "safe", query

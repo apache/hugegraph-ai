@@ -17,7 +17,10 @@
 
 # pylint: disable=E1101
 
+import hashlib
+import json
 import os
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import AsyncGenerator, Literal, Optional, Tuple
 
@@ -25,7 +28,7 @@ import gradio as gr
 import pandas as pd
 from gradio.utils import NamedString
 
-from hugegraph_llm.config import llm_settings, prompt, resource_file, resource_path
+from hugegraph_llm.config import huge_settings, llm_settings, prompt, resource_file, resource_path, runtime_config_lock
 from hugegraph_llm.flows import FlowName
 from hugegraph_llm.flows.scheduler import SchedulerSingleton
 from hugegraph_llm.utils.decorators import with_task_id
@@ -189,6 +192,20 @@ async def rag_answer_streaming(
         raise gr.Error(f"An unexpected error occurred: {str(e)}")
 
 
+def _batch_directory() -> Path:
+    """Resolve the current graph on each callback, independently of graph index directories."""
+    with runtime_config_lock:
+        space = huge_settings.graph_space
+        target = (
+            huge_settings.graph_url.rstrip("/"),
+            space if space and space.strip() else "DEFAULT",
+            huge_settings.graph_name,
+        )
+    # Keep URL components and user-supplied names out of filesystem paths.
+    key = hashlib.sha256(json.dumps(target).encode()).hexdigest()
+    return Path(resource_path) / ".rag-batches" / key
+
+
 @with_task_id
 def create_rag_block():
     # pylint: disable=R0915 (too-many-statements),C0301
@@ -319,14 +336,12 @@ def create_rag_block():
         "Graph-only Answer",
         "Graph-Vector Answer",
     ]
-    # FIXME: "demo" might conflict with the graph name, it should be modified.
-    answers_path = os.path.join(resource_path, "demo", "questions_answers.xlsx")
-    questions_path = os.path.join(resource_path, "demo", "questions.xlsx")
     questions_template_path = resource_file("demo", "questions_template.xlsx", root=resource_path)
 
     def read_file_to_excel(file: NamedString, line_count: Optional[int] = None):
         if not file:
             return pd.DataFrame(), 1
+        output_dir = _batch_directory()
         extension = os.path.splitext(file.name)[1].lower()
         if extension not in {".xlsx", ".csv"}:
             raise gr.Error("Please upload a .xlsx or .csv file using the downloaded template.")
@@ -343,13 +358,12 @@ def create_rag_block():
                 "Please use the downloaded template."
             )
         df.columns = tests_df_headers
-        output_dir = os.path.dirname(questions_path)
-        os.makedirs(output_dir, exist_ok=True)
+        output_dir.mkdir(parents=True, exist_ok=True)
         # Stage on the same filesystem so failed writes leave the previous upload intact.
         with TemporaryDirectory(prefix=".questions-upload-", dir=output_dir) as temp_dir:
             staged_path = os.path.join(temp_dir, "questions.xlsx")
             df.to_excel(staged_path, index=False)
-            os.replace(staged_path, questions_path)
+            os.replace(staged_path, output_dir / "questions.xlsx")
         if df.empty:
             df = pd.DataFrame([[""] * len(tests_df_headers)], columns=tests_df_headers)
         # truncate the dataframe if it's too long
@@ -358,13 +372,11 @@ def create_rag_block():
         return df, len(df)
 
     def change_showing_excel(line_count):
-        if os.path.exists(answers_path):
-            df = pd.read_excel(answers_path, nrows=line_count)
-        elif os.path.exists(questions_path):
-            df = pd.read_excel(questions_path, nrows=line_count)
-        else:
-            df = pd.read_excel(questions_template_path, nrows=line_count)
-        return df
+        output_dir = _batch_directory()
+        for name in ("questions_answers.xlsx", "questions.xlsx"):
+            if (path := output_dir / name).is_file():
+                return pd.read_excel(path, nrows=line_count)
+        return pd.read_excel(questions_template_path, nrows=line_count)
 
     def several_rag_answer(
         is_raw_answer: bool,
@@ -380,9 +392,19 @@ def create_rag_block():
         answer_max_line_count_ui: int = 1,
         progress=gr.Progress(track_tqdm=True),
     ):
+        output_dir = _batch_directory()
+
+        def check_graph():
+            if _batch_directory() != output_dir:
+                raise gr.Error("The graph changed during the batch. Please run it again.")
+
+        questions_path = output_dir / "questions.xlsx"
+        if not questions_path.is_file():
+            raise gr.Error("Please upload a question file for the current graph before generating answers.")
         df = pd.read_excel(questions_path, dtype=str)
         total_rows = len(df)
         for index, row in df.iterrows():
+            check_graph()
             question = row.iloc[0]
             (
                 basic_llm_answer,
@@ -407,16 +429,16 @@ def create_rag_block():
             df.at[index, "Graph-only Answer"] = graph_only_answer
             df.at[index, "Graph-Vector Answer"] = graph_vector_answer
             progress((index + 1, total_rows))
-        answers_path_ui = os.path.join(resource_path, "demo", "questions_answers.xlsx")
-        df.to_excel(answers_path_ui, index=False)
-        return df.head(answer_max_line_count_ui), answers_path_ui
+        check_graph()
+        answers_path = output_dir / "questions_answers.xlsx"
+        df.to_excel(answers_path, index=False)
+        return df.head(answer_max_line_count_ui), str(answers_path)
 
     with gr.Row():
         with gr.Column():
             questions_file = gr.File(file_types=[".xlsx", ".csv"], label="Questions File (.xlsx & csv)")
         with gr.Column():
-            test_template_file = resource_file("demo", "questions_template.xlsx", root=resource_path)
-            gr.File(value=test_template_file, label="Download Template File")
+            gr.File(value=questions_template_path, label="Download Template File")
             answer_max_line_count = gr.Number(1, label="Max Lines To Show", minimum=1, maximum=40)
             answers_btn = gr.Button("Generate Answer (Batch)", variant="primary")
     # TODO: Set individual progress bars for dataframe

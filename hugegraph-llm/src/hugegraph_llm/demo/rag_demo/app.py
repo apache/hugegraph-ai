@@ -25,6 +25,11 @@ import uvicorn
 from fastapi import APIRouter, Depends, FastAPI
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+# Configure logging before the API imports prompt settings.
+from hugegraph_llm.utils.log import log
+
+# isort: split
+
 from hugegraph_llm.api.admin_api import admin_http_api
 from hugegraph_llm.api.graph_extract_api import graph_extract_http_api
 from hugegraph_llm.api.rag_api import rag_http_api
@@ -48,7 +53,6 @@ from hugegraph_llm.demo.rag_demo.text2gremlin_block import (
 )
 from hugegraph_llm.demo.rag_demo.vector_graph_block import create_vector_graph_block
 from hugegraph_llm.resources.demo.css import CSS
-from hugegraph_llm.utils.log import log
 
 sec = HTTPBearer()
 

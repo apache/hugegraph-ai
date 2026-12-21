@@ -127,8 +127,8 @@ def test_tinkerpop_read_steps_are_safe():
         "g.V().values('name').combine('x')",
         "g.V().values('name').concat('x')",
         "g.V().values('name').conjoin('x')",
-        "g.V().values('name').dateAdd('day', 1)",
-        "g.V().values('name').dateDiff('day', 'x')",
+        "g.V().values('name').dateAdd(DT.day, 1)",
+        "g.V().values('name').dateDiff(DT.day, 1)",
         "g.V().values('name').difference('x')",
         "g.V().values('name').discard('x')",
         "g.V().values('name').disjunct('x')",
@@ -450,6 +450,24 @@ def test_text_contains_predicate_is_safe():
     for query in [
         "g.V().has('address', Text.contains('building'))",
         "g.V().has('address', contains('building'))",
+    ]:
+        decision = check_gremlin_read(query)
+
+        assert decision.allowed is True, query
+        assert decision.classification == "safe", query
+
+
+def test_enum_date_direction_and_toe_forms_are_safe():
+    for query in [
+        "g.V().values('name').dateAdd(DT.day, 1)",
+        "g.V().values('name').dateAdd(DT.hour, 1)",
+        "g.V().values('name').dateDiff(DT.day, 1)",
+        "g.V().choose(has('age')).option(none, constant(1))",
+        "g.V().choose(has('age')).option(Pick.none, constant(1))",
+        "g.V().outE().toE(Direction.OUT, 'knows')",
+        "g.V().toV(Direction.OUT, 'knows')",
+        "g.V().toE(Direction.IN, 'knows')",
+        "g.V().toV(Direction.BOTH, 'knows')",
     ]:
         decision = check_gremlin_read(query)
 

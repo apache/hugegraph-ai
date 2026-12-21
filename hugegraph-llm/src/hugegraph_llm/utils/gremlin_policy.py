@@ -69,6 +69,7 @@ _ALLOWED_BARE_ENUM_TOKENS = frozenset(
         "all",
         "mixed",
         "shuffle",
+        "none",
     }
 )
 _ENUM_NAMESPACE_MEMBERS = {
@@ -114,6 +115,9 @@ _ENUM_NAMESPACE_MEMBERS = {
     ),
     "withoptions": frozenset({"tokens", "none", "ids", "labels", "keys", "values", "all", "indexer", "list", "map"}),
     "text": frozenset({"contains"}),
+    "dt": frozenset({"second", "minute", "hour", "day"}),
+    "pick": frozenset({"any", "none", "unproductive"}),
+    "direction": frozenset({"out", "in", "both", "proper", "from", "to"}),
 }
 _WRITE_METHODS = {
     "addv",
@@ -217,6 +221,8 @@ _READ_METHODS = {
     "select",
     "from",
     "to",
+    "toe",
+    "tov",
     "with",
     "timelimit",
     "tolist",

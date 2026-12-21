@@ -199,3 +199,7 @@ ruff check . && ruff format --check .
 ## License
 
 Apache 2.0 — see [LICENSE](../LICENSE).
+
+The console build bundles [Orbitron](https://github.com/theleagueof/orbitron) Black under the SIL Open Font License 1.1.
+`npm ci` installs the font through `@fontsource/orbitron`. Vite serves it locally and includes the copyright and license in `web/dist/licenses/orbitron-OFL.txt`.
+Keep that file with any distribution of the built console.

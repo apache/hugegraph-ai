@@ -80,16 +80,13 @@ header: # `header` section is configurations for source codes license header.
     - '.repository/**'
     - '**/uv.lock'
     - '**/package-lock.json'
-    - '**/resources/**'
+    # Raw datasets are parsed as-is. Check the Python sources under resources/.
+    - 'hugegraph-llm/src/hugegraph_llm/resources/demo/text2gremlin.csv'
+    - 'hugegraph-llm/src/hugegraph_llm/resources/nltk_data/corpora/stopwords/chinese'
+    - 'hugegraph-llm/src/hugegraph_llm/resources/nltk_data/corpora/stopwords/english'
     - '**/poetry.lock'
     - '.github/**/*'
     - 'docker/**/*'
-    - 'ontogeny/**/*.cedar'
-    - 'ontogeny/**/*.sql'
-    - 'ontogeny/**/*.svg'
-    - 'ontogeny/.dockerignore'
-    - 'ontogeny/deploy/Dockerfile'
-    - '**/py.typed'
 
   comment: on-failure
   # on what condition license-eye will comment on the pull request, `on-failure`, `always`, `never`.

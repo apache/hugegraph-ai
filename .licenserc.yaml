@@ -80,16 +80,12 @@ header: # `header` section is configurations for source codes license header.
     - '.repository/**'
     - '**/uv.lock'
     - '**/package-lock.json'
+    - '**/py.typed'
+    - 'ontogeny/**/*.svg'
     - '**/resources/**'
     - '**/poetry.lock'
     - '.github/**/*'
     - 'docker/**/*'
-    - 'ontogeny/**/*.cedar'
-    - 'ontogeny/**/*.sql'
-    - 'ontogeny/**/*.svg'
-    - 'ontogeny/.dockerignore'
-    - 'ontogeny/deploy/Dockerfile'
-    - '**/py.typed'
 
   comment: on-failure
   # on what condition license-eye will comment on the pull request, `on-failure`, `always`, `never`.

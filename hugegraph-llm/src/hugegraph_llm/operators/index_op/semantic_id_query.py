@@ -19,7 +19,7 @@
 import os
 import threading
 import time
-from typing import Any, Dict, List, Literal, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from pyhugegraph.client import PyHugeClient
 
@@ -31,9 +31,9 @@ from hugegraph_llm.utils.log import log
 
 class SemanticIdQuery:
     ID_QUERY_TEMPL = "g.V({vids_str}).limit(8)"
-    _schema_cache_lock = threading.RLock()
-    _vertex_label_count_cache: dict[tuple[str, str, str | None], tuple[int, float]] = {}
-    _SCHEMA_CACHE_TTL_SECONDS = 300.0
+    _SCHEMA_CACHE_TTL_SECONDS = 5.0
+    _schema_cache_lock = threading.Lock()
+    _vertex_label_count_cache: Dict[Tuple[str, str, Optional[str]], Tuple[int, float]] = {}
 
     def __init__(
         self,
@@ -61,21 +61,36 @@ class SemanticIdQuery:
             graphspace=huge_settings.graph_space,
         )
 
-    def _get_vertex_label_count(self) -> int:
-        cache_key = (
+    @classmethod
+    def _current_cache_key(cls) -> Tuple[str, str, Optional[str]]:
+        return (
             huge_settings.graph_url,
             huge_settings.graph_name,
             huge_settings.graph_space,
         )
+
+    @classmethod
+    def clear_vertex_label_count_cache(
+        cls, cache_key: Optional[Tuple[str, str, Optional[str]]] = None
+    ) -> None:
+        with cls._schema_cache_lock:
+            if cache_key is None:
+                cls._vertex_label_count_cache.clear()
+            else:
+                cls._vertex_label_count_cache.pop(cache_key, None)
+
+    def _get_vertex_label_count(self) -> int:
+        cache_key = self._current_cache_key()
         now = time.monotonic()
         with self._schema_cache_lock:
             cached = self._vertex_label_count_cache.get(cache_key)
             if cached is not None and (now - cached[1]) < self._SCHEMA_CACHE_TTL_SECONDS:
                 return cached[0]
-        count = len(self._client.schema().get_vertex_labels())
+
+        vertex_label_num = len(self._client.schema().get_vertex_labels())
         with self._schema_cache_lock:
-            self._vertex_label_count_cache[cache_key] = (count, time.monotonic())
-        return count
+            self._vertex_label_count_cache[cache_key] = (vertex_label_num, now)
+        return vertex_label_num
 
     def _exact_match_vids(self, keywords: List[str]) -> Tuple[List[str], List[str]]:
         assert keywords, "keywords can't be empty, please check the logic"

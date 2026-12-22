@@ -24,6 +24,7 @@ from hugegraph_llm.config import huge_settings
 from hugegraph_llm.enums.property_cardinality import PropertyCardinality
 from hugegraph_llm.enums.property_data_type import PropertyDataType, default_value_map
 from hugegraph_llm.utils.log import log
+from hugegraph_llm.operators.index_op.semantic_id_query import SemanticIdQuery
 
 
 class Commit2Graph:
@@ -51,6 +52,7 @@ class Commit2Graph:
             log.warning("Using schema_free mode, could try schema_define mode for better effect!")
         else:
             self.init_schema_if_need(schema)
+            SemanticIdQuery.clear_vertex_label_count_cache()
             self.load_into_graph(vertices, edges, schema)
         return data
 

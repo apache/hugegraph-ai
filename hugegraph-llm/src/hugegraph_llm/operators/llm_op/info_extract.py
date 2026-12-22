@@ -23,39 +23,6 @@ from hugegraph_llm.document.chunk_split import ChunkSplitter
 from hugegraph_llm.models.llms.base import BaseLLM
 from hugegraph_llm.utils.log import log
 
-SCHEMA_EXAMPLE_PROMPT = """## Main Task
-Extract Triples from the given text and graph schema
-
-## Basic Rules
-1. The output format must be: (X,Y,Z) - LABEL
-In this format, Y must be a value from "properties" or "edge_label",
-and LABEL must be X's vertex_label or Y's edge_label.
-2. Don't extract attribute/property fields that do not exist in the given schema
-3. Ensure the extract property is in the same type as the schema (like 'age' should be a number)
-4. Translate the given schema filed into Chinese if the given text is Chinese but the schema is in English (Optional)
-
-## Example (Note: Update the example to correspond to the given text and schema)
-### Input example:
-Graph schema:
-{"vertices":[{"vertex_label":"person","properties":["name","age","occupation"]}], "edges":[{"edge_label":"roommate",
-"source_vertex_label":"person","target_vertex_label":"person","properties":["date"]]}
-Text:
-Meet Sarah, a 30-year-old attorney, and her roommate,
-James, whom she's shared a home with since 2010. James,
-in his professional life, works as a journalist.
-
-### Output example:
-(Sarah, name, Sarah) - person
-(Sarah, age, 30) - person
-(Sarah, occupation, attorney) - person
-(James, name, James) - person
-(James, occupation, journalist) - person
-(Sarah, roommate, James) - roommate
-(James, roommate, Sarah) - roommate
-(Sarah, date, 2010) - roommate
-"""
-
-
 def generate_extract_triple_prompt(text, schema=None) -> str:
     text_based_prompt = f"""
 Extract subject-verb-object (SPO) triples from text strictly according to the

@@ -18,6 +18,7 @@ This directory indexes cross-module architecture, quality and release documentat
 | Configure MCP clients and toolsets | [`hugegraph-mcp/`](../hugegraph-mcp/) |
 | Use the Python client | [`hugegraph-python-client/`](../hugegraph-python-client/) |
 | Follow the staged workflow for complex AI-assisted changes | [`rules/README.md`](../rules/README.md) |
+| Add type hints as a first contribution | [type-hints-good-first.md](type-hints-good-first.md) |
 
 ## Source-of-truth hierarchy
 

@@ -23,6 +23,7 @@ from hugegraph_llm.document.chunk_split import ChunkSplitter
 from hugegraph_llm.models.llms.base import BaseLLM
 from hugegraph_llm.utils.log import log
 
+
 def generate_extract_triple_prompt(text, schema=None) -> str:
     text_based_prompt = f"""
 Extract subject-verb-object (SPO) triples from text strictly according to the

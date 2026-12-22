@@ -81,10 +81,8 @@ header: # `header` section is configurations for source codes license header.
     - '**/uv.lock'
     - '**/package-lock.json'
     - '**/py.typed'
-    # Raw datasets are parsed as-is. Check the Python sources under resources/.
-    - 'hugegraph-llm/src/hugegraph_llm/resources/demo/text2gremlin.csv'
-    - 'hugegraph-llm/src/hugegraph_llm/resources/nltk_data/corpora/stopwords/chinese'
-    - 'hugegraph-llm/src/hugegraph_llm/resources/nltk_data/corpora/stopwords/english'
+    - 'ontogeny/**/*.svg'
+    - '**/resources/**'
     - '**/poetry.lock'
     - '.github/**/*'
     - 'docker/**/*'

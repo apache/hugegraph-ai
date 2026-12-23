@@ -23,8 +23,8 @@ from pyhugegraph.utils.exceptions import CreateError, NotFoundError
 from hugegraph_llm.config import huge_settings
 from hugegraph_llm.enums.property_cardinality import PropertyCardinality
 from hugegraph_llm.enums.property_data_type import PropertyDataType, default_value_map
-from hugegraph_llm.utils.log import log
 from hugegraph_llm.operators.index_op.semantic_id_query import SemanticIdQuery
+from hugegraph_llm.utils.log import log
 
 
 class Commit2Graph:

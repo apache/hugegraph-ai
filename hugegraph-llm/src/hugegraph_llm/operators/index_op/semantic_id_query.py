@@ -70,9 +70,7 @@ class SemanticIdQuery:
         )
 
     @classmethod
-    def clear_vertex_label_count_cache(
-        cls, cache_key: Optional[Tuple[str, str, Optional[str]]] = None
-    ) -> None:
+    def clear_vertex_label_count_cache(cls, cache_key: Optional[Tuple[str, str, Optional[str]]] = None) -> None:
         with cls._schema_cache_lock:
             if cache_key is None:
                 cls._vertex_label_count_cache.clear()

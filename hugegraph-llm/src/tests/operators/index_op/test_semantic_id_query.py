@@ -162,9 +162,7 @@ class TestSemanticIdQuery(unittest.TestCase):
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.resource_path")
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.huge_settings")
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient)
-    def test_vertex_label_count_cache_hit_and_ttl_expiry(
-        self, mock_settings, mock_resource_path, mock_monotonic
-    ):
+    def test_vertex_label_count_cache_hit_and_ttl_expiry(self, mock_settings, mock_resource_path, mock_monotonic):
         mock_settings.graph_url = "http://localhost:8080"
         mock_settings.graph_name = "test_graph"
         mock_settings.graph_space = "DEFAULT"
@@ -194,9 +192,7 @@ class TestSemanticIdQuery(unittest.TestCase):
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.resource_path")
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.huge_settings")
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient)
-    def test_vertex_label_count_cache_separate_graph_keys(
-        self, mock_settings, mock_resource_path, mock_monotonic
-    ):
+    def test_vertex_label_count_cache_separate_graph_keys(self, mock_settings, mock_resource_path, mock_monotonic):
         mock_settings.graph_url = "http://localhost:8080"
         mock_settings.graph_space = "DEFAULT"
         mock_settings.topk_per_keyword = 5
@@ -220,9 +216,7 @@ class TestSemanticIdQuery(unittest.TestCase):
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.resource_path")
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.huge_settings")
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient)
-    def test_clear_vertex_label_count_cache(
-        self, mock_settings, mock_resource_path, mock_monotonic
-    ):
+    def test_clear_vertex_label_count_cache(self, mock_settings, mock_resource_path, mock_monotonic):
         mock_settings.graph_url = "http://localhost:8080"
         mock_settings.graph_name = "test_graph"
         mock_settings.graph_space = "DEFAULT"

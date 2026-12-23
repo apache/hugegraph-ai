@@ -23,6 +23,7 @@ import pytest
 from pyhugegraph.utils.exceptions import CreateError, NotFoundError
 
 from hugegraph_llm.operators.hugegraph_op.commit_to_hugegraph import Commit2Graph
+from hugegraph_llm.operators.index_op.semantic_id_query import SemanticIdQuery
 
 pytestmark = [pytest.mark.unit]
 
@@ -125,6 +126,9 @@ class TestCommit2Graph(unittest.TestCase):
         mock_init_schema.return_value = None
         mock_load_into_graph.return_value = None
 
+        # Populate cache to verify run clears it
+        SemanticIdQuery._vertex_label_count_cache[("http://127.0.0.1:8080", "hugegraph", None)] = (1, 0.0)
+
         # Create input data
         data = {"schema": self.schema, "vertices": self.vertices, "edges": self.edges}
 
@@ -133,6 +137,9 @@ class TestCommit2Graph(unittest.TestCase):
 
         # Verify that init_schema_if_need was called
         mock_init_schema.assert_called_once_with(self.schema)
+
+        # Verify that the vertex label count cache was cleared
+        self.assertEqual(SemanticIdQuery._vertex_label_count_cache, {})
 
         # Verify that load_into_graph was called
         mock_load_into_graph.assert_called_once_with(self.vertices, self.edges, self.schema)

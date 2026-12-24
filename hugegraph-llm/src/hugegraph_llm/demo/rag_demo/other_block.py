@@ -17,6 +17,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from functools import partial
 
 import gradio as gr
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -34,7 +35,9 @@ def create_other_block():
         inp = gr.Textbox(value="g.V().limit(10)", label="Gremlin query", buttons=["copy"], lines=8)
         out = gr.Code(label="Output", language="json", elem_classes="code-container-show")
     btn = gr.Button("Run Gremlin query")
-    btn.click(fn=run_gremlin_query, inputs=[inp], outputs=out)  # pylint: disable=no-member
+    # This operator console intentionally keeps full Gremlin access; the
+    # read-only guard only protects model-generated execution paths.
+    btn.click(fn=partial(run_gremlin_query, read_only=False), inputs=[inp], outputs=out)  # pylint: disable=no-member
 
     gr.Markdown("---")
     with gr.Row():

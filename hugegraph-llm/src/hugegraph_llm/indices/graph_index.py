@@ -21,6 +21,7 @@ from typing import Optional
 from pyhugegraph.client import PyHugeClient
 
 from hugegraph_llm.config import huge_settings
+from hugegraph_llm.utils.gremlin_guard import gremlin_readonly_rejection_reason
 
 
 class GraphIndex:
@@ -48,4 +49,8 @@ class GraphIndex:
         pass
 
     def execute_gremlin_query(self, query: str):
+        if huge_settings.graph_gremlin_read_only:
+            rejection_reason = gremlin_readonly_rejection_reason(query)
+            if rejection_reason is not None:
+                raise ValueError(f"Refusing to execute non-read-only Gremlin: {rejection_reason}")
         return self.client.gremlin().exec(query)

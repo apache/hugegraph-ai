@@ -398,6 +398,20 @@ def test_gremlin_cost_warnings_allows_depth_at_threshold(monkeypatch):
         assert not any("depth" in warning for warning in warnings), depth
 
 
+def test_gremlin_cost_warnings_uses_groovy_octal_depths(monkeypatch):
+    monkeypatch.setenv("HUGEGRAPH_MCP_MAX_REPEAT_TIMES", "10")
+    for depth in ["011", "012"]:
+        warnings = gremlin_cost_warnings(f"g.V().repeat(out()).times({depth}).limit(10)")
+
+        assert not any("depth" in warning for warning in warnings), depth
+
+    warnings = gremlin_cost_warnings("g.V().repeat(out()).times(013).limit(10)")
+    assert any("depth" in warning or "maximum" in warning for warning in warnings)
+
+    warnings = gremlin_cost_warnings("g.V().repeat(out()).times(08).limit(10)")
+    assert any("interpreted" in warning for warning in warnings)
+
+
 def test_gremlin_cost_warnings_warns_when_depth_cannot_be_interpreted(monkeypatch):
     monkeypatch.setenv("HUGEGRAPH_MCP_MAX_REPEAT_TIMES", "10")
 

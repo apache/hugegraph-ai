@@ -71,14 +71,6 @@ class SemanticIdQuery:
         )
 
     @classmethod
-    def _current_cache_key(cls) -> Tuple[str, str, Optional[str]]:
-        return (
-            huge_settings.graph_url,
-            huge_settings.graph_name,
-            huge_settings.graph_space,
-        )
-
-    @classmethod
     def clear_vertex_label_count_cache(cls, cache_key: Optional[Tuple[str, str, Optional[str]]] = None) -> None:
         with cls._schema_cache_lock:
             cls._cache_generation += 1

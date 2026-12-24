@@ -548,6 +548,22 @@ def test_invalid_uuids_are_blocked_before_review_and_preserved(schema, graph, ta
     assert _uuid_case_value(result.graph, target) == value
 
 
+@pytest.mark.parametrize("alias", ["A8098C1A-F86E-11DA-BD1A-00112444BE1E", "a8098c1af86e11dabd1a00112444be1e"])
+@pytest.mark.parametrize("data_type,cardinality", [("UUID", "SET"), ("UUID", "LIST"), ("TEXT", "SET")])
+def test_uuid_aliases_are_duplicates_only_in_uuid_sets(schema, graph, data_type, cardinality, alias):
+    schema["propertykeys"][2].update(data_type=data_type, cardinality=cardinality)
+    values = ["a8098c1a-f86e-11da-bd1a-00112444be1e", alias]
+    graph["vertices"][0]["properties"]["tags"] = values.copy()
+
+    issues = bundle(schema).validate(graph, CHUNK)
+
+    if data_type == "UUID" and cardinality == "SET":
+        assert issues == [Issue("vertices[0].properties.tags", "SET property contains duplicates")]
+    else:
+        assert issues == []
+    assert graph["vertices"][0]["properties"]["tags"] == values
+
+
 @pytest.mark.parametrize("cardinality", ["LIST", "SET"])
 @pytest.mark.parametrize("valid", [False, True])
 def test_uuid_collection_elements_are_validated(schema, graph, cardinality, valid):

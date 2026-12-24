@@ -400,8 +400,13 @@ class PropertyGraphBundle:
                 if not isinstance(value, list):
                     issues.append(Issue(property_path, f"Expected an array for {cardinality} cardinality"))
                     continue
-                if cardinality == "SET" and len({json.dumps(v, sort_keys=True) for v in value}) != len(value):
-                    issues.append(Issue(property_path, "SET property contains duplicates"))
+                if cardinality == "SET":
+                    identities = {
+                        UUID(v).int if data_type == "UUID" and _valid_uuid(v) else json.dumps(v, sort_keys=True)
+                        for v in value
+                    }
+                    if len(identities) != len(value):
+                        issues.append(Issue(property_path, "SET property contains duplicates"))
                 values = value
             else:
                 values = value if cardinality is None and isinstance(value, list) else [value]

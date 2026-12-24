@@ -254,6 +254,9 @@ def test_modeled_single_properties_still_reject_containers(schema, graph, data_t
     [
         ("DATE", "LIST", ["2024-02-29 12:34:56", 0, "2024-02-29 12:34:56"]),
         ("DATE", "SET", ["2024-02-29", 0]),
+        ("DATE", "SET", ["2024-1-1", "2024-01-02"]),
+        ("FLOAT", "SET", [1.0, 1.0000001192092896]),
+        ("DOUBLE", "SET", [1.0, 1.00000001]),
         ("OBJECT", "LIST", [{"value": 1}, {"value": 1}]),
         ("OBJECT", "SET", [{"value": 1}, {"value": 2}]),
         ("BLOB", "LIST", [[1, 2], [1, 2]]),
@@ -271,6 +274,9 @@ def test_compatible_collection_properties(schema, graph, data_type, cardinality,
     [
         ("DATE", "LIST", "2024-02-29", "Expected an array"),
         ("DATE", "LIST", ["2024-02-30"], "data type DATE"),
+        ("DATE", "SET", ["2024-1-1", "2024-01-01"], "contains duplicates"),
+        ("FLOAT", "SET", [1.0, 1.00000001], "contains duplicates"),
+        ("DOUBLE", "SET", [1, 1.0], "contains duplicates"),
         ("OBJECT", "LIST", {"value": 1}, "Expected an array"),
         ("OBJECT", "SET", [{"value": 1}, {"value": 1}], "contains duplicates"),
         ("BLOB", "SET", "AQID", "Expected an array"),
@@ -281,10 +287,10 @@ def test_compatible_collection_properties(schema, graph, data_type, cardinality,
 )
 def test_collection_constraints_still_apply(schema, graph, data_type, cardinality, value, message):
     schema["propertykeys"][1].update(data_type=data_type, cardinality=cardinality)
-    graph["vertices"][0]["properties"]["age"] = value
+    graph["vertices"][0]["properties"]["age"] = deepcopy(value)
     issues = bundle(schema).validate(graph, CHUNK)
     assert any(issue.path == "vertices[0].properties.age" and message in issue.message for issue in issues)
-    assert graph["vertices"][0]["properties"]["age"] == value
+    assert json.dumps(graph["vertices"][0]["properties"]["age"]) == json.dumps(value)
 
 
 @pytest.mark.parametrize("data_type", ["DATE", "OBJECT", "BLOB"])
@@ -546,6 +552,22 @@ def test_invalid_uuids_are_blocked_before_review_and_preserved(schema, graph, ta
     assert (result.reviews_used, result.fixes_used, result.llm_calls) == (0, 0, 1)
     assert any(issue.path == path for issue in result.issues)
     assert _uuid_case_value(result.graph, target) == value
+
+
+@pytest.mark.parametrize("alias", ["A8098C1A-F86E-11DA-BD1A-00112444BE1E", "a8098c1af86e11dabd1a00112444be1e"])
+@pytest.mark.parametrize("data_type,cardinality", [("UUID", "SET"), ("UUID", "LIST"), ("TEXT", "SET")])
+def test_uuid_aliases_are_duplicates_only_in_uuid_sets(schema, graph, data_type, cardinality, alias):
+    schema["propertykeys"][2].update(data_type=data_type, cardinality=cardinality)
+    values = ["a8098c1a-f86e-11da-bd1a-00112444be1e", alias]
+    graph["vertices"][0]["properties"]["tags"] = values.copy()
+
+    issues = bundle(schema).validate(graph, CHUNK)
+
+    if data_type == "UUID" and cardinality == "SET":
+        assert issues == [Issue("vertices[0].properties.tags", "SET property contains duplicates")]
+    else:
+        assert issues == []
+    assert graph["vertices"][0]["properties"]["tags"] == values
 
 
 @pytest.mark.parametrize("cardinality", ["LIST", "SET"])

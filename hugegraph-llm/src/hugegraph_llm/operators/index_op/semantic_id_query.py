@@ -34,6 +34,7 @@ class SemanticIdQuery:
     _SCHEMA_CACHE_TTL_SECONDS = 5.0
     _schema_cache_lock = threading.Lock()
     _vertex_label_count_cache: Dict[Tuple[str, str, Optional[str]], Tuple[int, float]] = {}
+    _cache_generation: int = 0
 
     def __init__(
         self,
@@ -53,12 +54,20 @@ class SemanticIdQuery:
         self.topk_per_query = topk_per_query
         self.topk_per_keyword = topk_per_keyword
         self.vector_dis_threshold = vector_dis_threshold
+        graph_url = huge_settings.graph_url
+        graph_name = huge_settings.graph_name
+        graph_space = huge_settings.graph_space
+        self._cache_key: Tuple[str, str, Optional[str]] = (
+            graph_url,
+            graph_name,
+            graph_space,
+        )
         self._client = PyHugeClient(
-            url=huge_settings.graph_url,
-            graph=huge_settings.graph_name,
+            url=graph_url,
+            graph=graph_name,
             user=huge_settings.graph_user,
             pwd=huge_settings.graph_pwd,
-            graphspace=huge_settings.graph_space,
+            graphspace=graph_space,
         )
 
     @classmethod
@@ -72,22 +81,28 @@ class SemanticIdQuery:
     @classmethod
     def clear_vertex_label_count_cache(cls, cache_key: Optional[Tuple[str, str, Optional[str]]] = None) -> None:
         with cls._schema_cache_lock:
+            cls._cache_generation += 1
             if cache_key is None:
                 cls._vertex_label_count_cache.clear()
             else:
                 cls._vertex_label_count_cache.pop(cache_key, None)
 
     def _get_vertex_label_count(self) -> int:
-        cache_key = self._current_cache_key()
+        cache_key = self._cache_key
         now = time.monotonic()
         with self._schema_cache_lock:
             cached = self._vertex_label_count_cache.get(cache_key)
             if cached is not None and (now - cached[1]) < self._SCHEMA_CACHE_TTL_SECONDS:
                 return cached[0]
+            fetch_generation = self._cache_generation
 
         vertex_label_num = len(self._client.schema().get_vertex_labels())
         with self._schema_cache_lock:
-            self._vertex_label_count_cache[cache_key] = (vertex_label_num, now)
+            if self._cache_generation == fetch_generation:
+                self._vertex_label_count_cache[cache_key] = (
+                    vertex_label_num,
+                    time.monotonic(),
+                )
         return vertex_label_num
 
     def _exact_match_vids(self, keywords: List[str]) -> Tuple[List[str], List[str]]:

@@ -254,6 +254,9 @@ def test_modeled_single_properties_still_reject_containers(schema, graph, data_t
     [
         ("DATE", "LIST", ["2024-02-29 12:34:56", 0, "2024-02-29 12:34:56"]),
         ("DATE", "SET", ["2024-02-29", 0]),
+        ("DATE", "SET", ["2024-1-1", "2024-01-02"]),
+        ("FLOAT", "SET", [1.0, 1.0000001192092896]),
+        ("DOUBLE", "SET", [1.0, 1.00000001]),
         ("OBJECT", "LIST", [{"value": 1}, {"value": 1}]),
         ("OBJECT", "SET", [{"value": 1}, {"value": 2}]),
         ("BLOB", "LIST", [[1, 2], [1, 2]]),
@@ -271,6 +274,9 @@ def test_compatible_collection_properties(schema, graph, data_type, cardinality,
     [
         ("DATE", "LIST", "2024-02-29", "Expected an array"),
         ("DATE", "LIST", ["2024-02-30"], "data type DATE"),
+        ("DATE", "SET", ["2024-1-1", "2024-01-01"], "contains duplicates"),
+        ("FLOAT", "SET", [1.0, 1.00000001], "contains duplicates"),
+        ("DOUBLE", "SET", [1, 1.0], "contains duplicates"),
         ("OBJECT", "LIST", {"value": 1}, "Expected an array"),
         ("OBJECT", "SET", [{"value": 1}, {"value": 1}], "contains duplicates"),
         ("BLOB", "SET", "AQID", "Expected an array"),
@@ -281,10 +287,10 @@ def test_compatible_collection_properties(schema, graph, data_type, cardinality,
 )
 def test_collection_constraints_still_apply(schema, graph, data_type, cardinality, value, message):
     schema["propertykeys"][1].update(data_type=data_type, cardinality=cardinality)
-    graph["vertices"][0]["properties"]["age"] = value
+    graph["vertices"][0]["properties"]["age"] = deepcopy(value)
     issues = bundle(schema).validate(graph, CHUNK)
     assert any(issue.path == "vertices[0].properties.age" and message in issue.message for issue in issues)
-    assert graph["vertices"][0]["properties"]["age"] == value
+    assert json.dumps(graph["vertices"][0]["properties"]["age"]) == json.dumps(value)
 
 
 @pytest.mark.parametrize("data_type", ["DATE", "OBJECT", "BLOB"])

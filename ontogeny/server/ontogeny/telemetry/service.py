@@ -179,7 +179,9 @@ class TelemetryService:
         unmapped_min = int(th.get("unmapped_filter_min", 5))
         hot_min = int(th.get("hot_query_min", 3))
         for q in qrows:
-            for field in _filter_fields(q.filter):
+            # A range or a disjunction can mention the same field several times
+            # in one query. Its outcome should count only once for that field.
+            for field in set(_filter_fields(q.filter)):
                 obj = self.compiled.objects.get(q.object_type)
                 if obj is not None and field not in obj.spec.properties and not field.startswith("_"):
                     key = (q.object_type, field)

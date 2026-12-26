@@ -185,7 +185,7 @@ class TestAgentEval:
         assert not report["cases"][0]["ok"]
         assert "incompatible eval snapshot" in report["cases"][0]["error"]
 
-    async def test_scripted_replay_passes_and_detects_double_apply(self, sc):
+    async def test_scripted_replay_passes_on_rule_rejection(self, sc):
         suite = sc.compiled.eval_suites["planning-suite"]
         async with sc.sessionmaker() as s:
             report = await sc.eval_runner.run(s, suite)
@@ -197,6 +197,33 @@ class TestAgentEval:
         # (TO-A1 is FAB after the first run, and only PLANNED versions tape out)
         assert "replay" in case
         assert case["replay"][1] == "rejected"
+
+    async def test_scripted_replay_detects_double_apply(self, sc):
+        suite = sc.compiled.eval_suites["planning-suite"]
+        candidate = load_package(sc.package_root)
+        # Leave the version PLANNED so the same action can execute again.
+        del candidate.find("Action", "tapeout").spec.effects[0].set["status"]
+        async with sc.sessionmaker() as s:
+            report = await sc.eval_runner.run(s, suite, candidate_pkg=candidate)
+        case = report["cases"][0]
+        assert not case["ok"]
+        assert case["replay"][1] == "ok"
+        assert "executed twice" in case["error"]
+
+    async def test_exhausted_step_budget_does_not_prove_idempotency(self, sc):
+        suite = sc.compiled.eval_suites["planning-suite"].model_copy(deep=True)
+        # Request only the idempotency check. The search consumes the one
+        # available step, so neither run reaches the tapeout action.
+        suite.spec.agents[0].expect.outcomes = []
+        candidate = load_package(sc.package_root)
+        candidate.find("AgentPlugin", "product-copilot").spec.budget.steps = 1
+        async with sc.sessionmaker() as s:
+            report = await sc.eval_runner.run(s, suite, candidate_pkg=candidate)
+        case = report["cases"][0]
+        assert case["outcomes"] == case["replay"] == ["ok", "agent_budget_exceeded"]
+        assert not case["ok"]
+        assert not report["passed"]
+        assert "act_tapeout" in case["error"]
 
     async def test_outcome_mismatch_fails_the_case(self, sc):
         """A candidate that changes behaviour (here: the write tool leaves the

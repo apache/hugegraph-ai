@@ -33,9 +33,9 @@ class SemanticIdQuery:
     ID_QUERY_TEMPL = "g.V({vids_str}).limit(8)"
     _SCHEMA_CACHE_TTL_SECONDS = 5.0
     _schema_cache_lock = threading.Lock()
-    _vertex_label_count_cache: Dict[Tuple[str, str, Optional[str], Optional[str]], Tuple[int, float, int]] = {}
+    _schema_fetch_locks: Dict[Tuple[str, str, Optional[str], Optional[str]], threading.Lock] = {}
+    _vertex_label_count_cache: Dict[Tuple[str, str, Optional[str], Optional[str]], Tuple[int, float]] = {}
     _cache_generation: int = 0
-    _fetch_seq: int = 0
 
     def __init__(
         self,
@@ -91,21 +91,24 @@ class SemanticIdQuery:
             cached = self._vertex_label_count_cache.get(cache_key)
             if cached is not None and (now - cached[1]) < self._SCHEMA_CACHE_TTL_SECONDS:
                 return cached[0]
-            fetch_generation = self._cache_generation
-            self.__class__._fetch_seq += 1
-            fetch_seq = self.__class__._fetch_seq
+            fetch_lock = self._schema_fetch_locks.setdefault(cache_key, threading.Lock())
 
-        vertex_label_num = len(self._client.schema().get_vertex_labels())
-        with self._schema_cache_lock:
-            if self._cache_generation == fetch_generation:
-                existing = self._vertex_label_count_cache.get(cache_key)
-                if existing is None or fetch_seq >= existing[2]:
+        with fetch_lock:
+            now = time.monotonic()
+            with self._schema_cache_lock:
+                cached = self._vertex_label_count_cache.get(cache_key)
+                if cached is not None and (now - cached[1]) < self._SCHEMA_CACHE_TTL_SECONDS:
+                    return cached[0]
+                fetch_generation = self._cache_generation
+
+            vertex_label_num = len(self._client.schema().get_vertex_labels())
+            with self._schema_cache_lock:
+                if self._cache_generation == fetch_generation:
                     self._vertex_label_count_cache[cache_key] = (
                         vertex_label_num,
                         time.monotonic(),
-                        fetch_seq,
                     )
-        return vertex_label_num
+            return vertex_label_num
 
     def _exact_match_vids(self, keywords: List[str]) -> Tuple[List[str], List[str]]:
         assert keywords, "keywords can't be empty, please check the logic"

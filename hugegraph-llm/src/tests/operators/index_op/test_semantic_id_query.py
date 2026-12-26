@@ -336,7 +336,7 @@ class TestSemanticIdQuery(unittest.TestCase):
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.resource_path")
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.huge_settings")
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient)
-    def test_vertex_label_count_cache_out_of_order_fetch_does_not_overwrite_newer(
+    def test_vertex_label_count_cache_coalesces_concurrent_misses(
         self, mock_settings, mock_resource_path, mock_monotonic
     ):
         mock_settings.graph_url = "http://localhost:8080"
@@ -350,27 +350,23 @@ class TestSemanticIdQuery(unittest.TestCase):
         allow_first_finish = threading.Event()
         results = []
 
-        def fake_get_vertex_labels():
-            if not first_started.is_set():
-                first_started.set()
-                allow_first_finish.wait(timeout=5.0)
-                return ["person"]  # older, delayed response (count=1)
-            return ["person", "movie"]  # newer response (count=2)
+        def slow_get_vertex_labels():
+            first_started.set()
+            allow_first_finish.wait(timeout=5.0)
+            return ["person", "movie"]
 
         with patch("os.path.join", return_value=self.test_dir):
             query = SemanticIdQuery(self.embedding, self.mock_vector_store_class, by="keywords")
-            query._client.schema().get_vertex_labels.side_effect = fake_get_vertex_labels
+            query._client.schema().get_vertex_labels.side_effect = slow_get_vertex_labels
 
-            older_worker = threading.Thread(target=lambda: results.append(query._get_vertex_label_count()))
-            older_worker.start()
-
+            t1 = threading.Thread(target=lambda: results.append(query._get_vertex_label_count()))
+            t2 = threading.Thread(target=lambda: results.append(query._get_vertex_label_count()))
+            t1.start()
             self.assertTrue(first_started.wait(timeout=5.0))
-            # Newer request starts and finishes while older request is still in-flight
-            self.assertEqual(query._get_vertex_label_count(), 2)
+            t2.start()
             allow_first_finish.set()
-            older_worker.join(timeout=5.0)
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
 
-            self.assertEqual(results, [1])
-            # Cache must retain the newer count (2), not the delayed older count (1)
-            self.assertEqual(query._get_vertex_label_count(), 2)
-            self.assertEqual(query._client.schema().get_vertex_labels.call_count, 2)
+            self.assertEqual(results, [2, 2])
+            self.assertEqual(query._client.schema().get_vertex_labels.call_count, 1)

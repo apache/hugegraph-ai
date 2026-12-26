@@ -197,7 +197,7 @@ class MilvusVectorIndex(VectorStoreBase):
                 output_fields=["property"],
             )
 
-            return [self._serialize_property(item["property"]) for item in results]
+            return [self._deserialize_property(item["property"]) for item in results]
 
         finally:
             self.collection.release()

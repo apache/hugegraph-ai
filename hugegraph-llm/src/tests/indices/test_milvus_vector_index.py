@@ -19,7 +19,7 @@ import importlib
 import json
 import sys
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -69,13 +69,13 @@ def test_remove_escapes_quotes_backslashes_and_handles_dict_props(milvus_vector_
     collection.release.assert_called_once()
 
 
-def test_get_all_properties_parses_json_serialized_values(milvus_vector_store):
+def test_get_all_properties_preserves_json_shaped_string_ids(milvus_vector_store):
     collection = Mock()
     collection.num_entities = 3
     collection.query.return_value = [
         {"property": "plain text"},
-        {"property": '{"name": "Alice"}'},
-        {"property": '["tag1", "tag2"]'},
+        {"property": "[1]"},
+        {"property": '{"id": 1}'},
     ]
 
     index = milvus_vector_store.MilvusVectorIndex.__new__(milvus_vector_store.MilvusVectorIndex)
@@ -83,6 +83,44 @@ def test_get_all_properties_parses_json_serialized_values(milvus_vector_store):
 
     props = index.get_all_properties()
 
-    assert props == ["plain text", {"name": "Alice"}, ["tag1", "tag2"]]
+    assert props == ["plain text", "[1]", '{"id": 1}']
+    assert all(isinstance(prop, str) for prop in props)
     collection.load.assert_called_once()
     collection.release.assert_called_once()
+
+
+def test_build_semantic_index_refresh_preserves_json_shaped_string_vids(milvus_vector_store):
+    from hugegraph_llm.operators.index_op.build_semantic_index import BuildSemanticIndex
+
+    collection = Mock()
+    collection.num_entities = 3
+    collection.query.return_value = [
+        {"property": "[1]"},
+        {"property": '{"id": 1}'},
+        {"property": 'say "hi"'},
+    ]
+    collection.delete.return_value = SimpleNamespace(delete_count=1)
+
+    index = milvus_vector_store.MilvusVectorIndex.__new__(milvus_vector_store.MilvusVectorIndex)
+    index.collection = collection
+
+    mock_embedding = Mock()
+    mock_embedding.get_embedding_dim.return_value = 3
+    mock_embedding.get_texts_embeddings.return_value = [[0.1, 0.2, 0.3]]
+
+    mock_vector_cls = Mock()
+    mock_vector_cls.from_name.return_value = index
+
+    mock_sm = Mock()
+    mock_sm.schema.get_schema.return_value = {"vertexlabels": [{"id_strategy": "CUSTOMIZE_STRING"}]}
+
+    with patch("hugegraph_llm.operators.index_op.build_semantic_index.SchemaManager", return_value=mock_sm):
+        builder = BuildSemanticIndex(embedding=mock_embedding, vector_index=mock_vector_cls)
+        result = builder.run({"vertices": ["[1]", '{"id": 1}', r"a\b"]})
+
+    assert result["removed_vid_vector_num"] == 1
+    assert result["added_vid_vector_num"] == 1
+    collection.delete.assert_called_once_with(f"property == {json.dumps('say "hi"', ensure_ascii=False)}")
+    collection.insert.assert_called_once()
+    inserted_props = [row["property"] for row in collection.insert.call_args.args[0]]
+    assert inserted_props == [r"a\b"]

@@ -24,6 +24,7 @@ from __future__ import annotations
 import shutil
 
 import httpx
+import pytest
 import pytest_asyncio
 from sqlalchemy import func, select
 
@@ -224,6 +225,24 @@ class TestAgentEval:
         assert not case["ok"]
         assert not report["passed"]
         assert "act_tapeout" in case["error"]
+
+    @pytest.mark.parametrize("refusal", ["denied", "rejected"])
+    async def test_refusal_on_both_runs_does_not_prove_idempotency(self, sc, refusal):
+        suite = sc.compiled.eval_suites["planning-suite"].model_copy(deep=True)
+        suite.spec.agents[0].expect.outcomes = []
+        candidate = load_package(sc.package_root)
+        if refusal == "denied":
+            candidate.find("AgentPlugin", "product-copilot").spec.tools.allow.remove("act_tapeout")
+        else:
+            candidate.find("Action", "tapeout").spec.rules[0].expr = "false"
+        async with sc.sessionmaker() as s:
+            report = await sc.eval_runner.run(s, suite, candidate_pkg=candidate)
+        case = report["cases"][0]
+        assert case["outcomes"] == case["replay"] == ["ok", refusal]
+        assert not case["ok"]
+        assert not report["passed"]
+        assert "act_tapeout" in case["error"]
+        assert "first run" in case["error"]
 
     async def test_outcome_mismatch_fails_the_case(self, sc):
         """A candidate that changes behaviour (here: the write tool leaves the

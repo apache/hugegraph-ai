@@ -385,14 +385,20 @@ class EvalRunner:
         details["outcomes"] = first
 
         if second is not None:
-            # Only a rule or policy refusal demonstrates idempotency. The
-            # broker also returns outcomes for errors such as exhausted budgets.
+            # A refusal on replay only counts if the first write succeeded.
             details["replay"] = second
             for idx, step in enumerate(case.script):
                 tool = str(step.get("tool", ""))
-                if not tool.startswith("act_") or second[idx] in {"rejected", "denied"}:
+                if not tool.startswith("act_"):
                     continue
-                if first[idx] == second[idx] == "ok":
+                if first[idx] != "ok":
+                    return False, {
+                        **details,
+                        "error": f"step {idx} ({tool}) expected success on first run, got {first[idx]!r}",
+                    }
+                if second[idx] in {"rejected", "denied"}:
+                    continue
+                if second[idx] == "ok":
                     return False, {**details, "error": f"step {idx} ({tool}) executed twice"}
                 return False, {
                     **details,

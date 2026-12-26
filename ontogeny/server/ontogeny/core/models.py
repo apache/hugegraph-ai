@@ -518,8 +518,8 @@ class AgentCaseExpect(_Model):
 
     ``outcomes`` compares per-step outcome classes (mapped through the same
     ok/denied/rejected classifier the demo story uses). ``idempotent`` replays
-    the whole script in a fresh session and requires every write step to be
-    refused by rules/policy the second time -- a double-apply is a red.
+    the whole script in a fresh session. Each write must succeed on the
+    first run and be refused by a rule or policy on replay.
     """
 
     outcomes: list[str] = Field(default_factory=list)

@@ -199,6 +199,30 @@ class TestAgentEval:
         assert "replay" in case
         assert case["replay"][1] == "rejected"
 
+    async def test_replay_of_archive_and_keyed_create(self, sc):
+        candidate = load_package(sc.package_root)
+        plugin = candidate.find("AgentPlugin", "product-copilot").spec
+        plugin.principal.Role.append("fab")
+        tools = ["act_retract_wafer_test", "act_create_tapeout_version"]
+        plugin.tools.allow.extend(tools)
+        plugin.approval.auto_actions.extend(tools)
+        # Use a caller-supplied key instead of generating a fresh ID on replay.
+        create = candidate.find("Action", "create-tapeout-version")
+        create.spec.effects[0].properties["version_id"] = "parameters.project"
+
+        suite = sc.compiled.eval_suites["planning-suite"].model_copy(deep=True)
+        suite.spec.agents[0].script = [
+            {"tool": tools[0], "args": {"target_id": "WT-501", "parameters": {"reason": "duplicate"}}},
+            {"tool": tools[1], "args": {"parameters": {"project": "TO-EVAL"}}},
+        ]
+        async with sc.sessionmaker() as s:
+            report = await sc.eval_runner.run(s, suite, candidate_pkg=candidate)
+        case = report["cases"][0]
+        assert case["outcomes"] == ["ok", "ok"], case
+        assert case["replay"] == ["not_found", "revision_conflict"]
+        assert case["ok"], case
+        assert report["passed"]
+
     async def test_scripted_replay_detects_double_apply(self, sc):
         suite = sc.compiled.eval_suites["planning-suite"]
         candidate = load_package(sc.package_root)

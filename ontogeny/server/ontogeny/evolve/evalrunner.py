@@ -396,13 +396,15 @@ class EvalRunner:
                         **details,
                         "error": f"step {idx} ({tool}) expected success on first run, got {first[idx]!r}",
                     }
-                if second[idx] in {"rejected", "denied"}:
+                # An archived target is gone, and a caller-supplied create
+                # key already exists. Both can stop replay before rule checks.
+                if second[idx] in {"rejected", "denied", "not_found", "revision_conflict"}:
                     continue
                 if second[idx] == "ok":
                     return False, {**details, "error": f"step {idx} ({tool}) executed twice"}
                 return False, {
                     **details,
-                    "error": f"step {idx} ({tool}) expected rejection or denial on replay, got {second[idx]!r}",
+                    "error": f"step {idx} ({tool}) unexpected replay outcome {second[idx]!r}",
                 }
         return True, details
 

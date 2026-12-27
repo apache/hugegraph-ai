@@ -21,132 +21,61 @@
 # ============================================================================
 
 CONTEXT_PRECISION_PROMPT = """\
-Given a question and a ground truth answer, determine whether the following \
-context passage is useful for correctly answering the question.
+Decide whether each passage in contexts helps answer the question. Use ground_truth as a reference when provided.
+Return only a JSON object with one verdict per supplied context_index. Keep each index and give a brief reason.
 
-Example 1:
-Question: What can you tell me about Albert Einstein?
-Ground Truth: Albert Einstein, born on 14 March 1879, was a German-born \
-theoretical physicist, widely held to be one of the greatest scientists of \
-all time. He received the 1921 Nobel Prize in Physics.
-Context: Albert Einstein (14 March 1879 - 18 April 1955) was a German-born \
-theoretical physicist, widely held to be one of the greatest and most \
-influential scientists of all time. Best known for developing the theory of \
-relativity, he also made important contributions to quantum mechanics.
-
-Output: {{"verdict": "Yes"}}
-
-Example 2:
-Question: What is the tallest mountain in the world?
-Ground Truth: Mount Everest is the tallest mountain in the world.
-Context: The Andes is the longest continental mountain range in the world, \
-located in South America. It features many of the highest peaks in the \
-Western Hemisphere.
-
-Output: {{"verdict": "No"}}
-
-Now evaluate:
-Question: {question}
-Ground Truth Answer: {ground_truth}
-Context Passage: {context}
-
-Output format: Return a JSON object with a single key "verdict" \
-containing "Yes" or "No".
-Return no explanation, additional keys, or additional text.
+Example input:
+{"question":"When does the library open?","ground_truth":"At nine.","contexts":[
+  {"context_index":2,"text":"The library opens at nine."},
+  {"context_index":3,"text":"The library has two floors."}]}
+Example output:
+{"verdicts":[
+  {"context_index":2,"relevant":true,"reason":"The passage gives the opening time."},
+  {"context_index":3,"relevant":false,"reason":"Floor count gives no opening time."}]}
 """
 
 _CONTEXT_PRECISION_PROMPT_ZH = """\
-给定一个问题和对应的标准答案，请判断下面的上下文段落是否有助于正确回答该问题。
+分别判断 contexts 中的每个段落是否有助于回答问题。如果提供了 ground_truth，请以它为参考。
+只返回含 verdicts 的 JSON 对象。每个输入的 context_index 恰好出现一次，保留原编号并简述理由。
 
-示例 1：
-问题：你能告诉我关于阿尔伯特·爱因斯坦的什么信息？
-标准答案：阿尔伯特·爱因斯坦，1879 年 3 月 14 日出生，是一位出生于德国的理论物理学家，\
-被广泛认为是有史以来最伟大的科学家之一。他获得了 1921 年的诺贝尔物理学奖。
-上下文：阿尔伯特·爱因斯坦（1879 年 3 月 14 日—1955 年 4 月 18 日）是一位出生于德国的理论物理学家，\
-被广泛认为是有史以来最伟大、最具影响力的科学家之一。他因提出相对论而闻名，\
-还对量子力学做出了重要贡献。
-
-输出：{{"verdict": "Yes"}}
-
-示例 2：
-问题：世界上最高的山是什么？
-标准答案：珠穆朗玛峰是世界上最高的山。
-上下文：安第斯山脉是世界上最长的陆地山脉，位于南美洲。它拥有西半球许多最高的山峰。
-
-输出：{{"verdict": "No"}}
-
-现在请评估：
-问题：{question}
-标准答案：{ground_truth}
-上下文段落：{context}
-
-输出格式：返回一个 JSON 对象，包含唯一的键 "verdict"，其值为 "Yes" 或 "No"。
-不得返回解释、其他键或其他文本。
+示例输入：
+{"question":"图书馆几点开门？","ground_truth":"九点。","contexts":[
+  {"context_index":2,"text":"图书馆九点开门。"},
+  {"context_index":3,"text":"图书馆有两层。"}]}
+示例输出：
+{"verdicts":[
+  {"context_index":2,"relevant":true,"reason":"段落给出了开门时间。"},
+  {"context_index":3,"relevant":false,"reason":"楼层数与开门时间无关。"}]}
 """
 
-# ============================================================================
-# Context Relevancy: Per-context graded relevance score (0-2)
 # Reference: GraphRAG-Benchmark context_relevance.py
-# ============================================================================
-
 CONTEXT_RELEVANCE_PROMPT = """\
-### Instructions
-You are a world class expert designed to evaluate the relevance score of a \
-Context in order to answer the Question.
-Your task is to determine if the Context contains proper information to \
-answer the Question.
-Do not rely on your previous knowledge about the Question.
-Use only what is written in the Context and in the Question.
+Score each passage independently using only its text and the question.
+Use 0 for no relevant information, 1 for a partial answer and 2 for a complete answer.
+Return only a JSON object with one verdict per supplied context_index. Keep each index and give a brief reason.
 
-Scoring rules:
-0. If the context does not contain any relevant information to answer the \
-question, score 0.
-1. If the context partially contains relevant information to answer the \
-question, score 1.
-2. If the context fully contains relevant information to answer the question, \
-score 2.
-
-Output format:
-You must output strictly in JSON format with a single key "score".
-No explanation, no additional text.
-The score must be exactly one of 0, 1, or 2.
-
-Example:
-Question: What is the capital of France?
-Context: Paris is the capital of France.
-Output:
-{{ "score": 2 }}
-
-Now evaluate the following:
-Question: {question}
-Context: {context}
+Example input:
+{"question":"When does the library open and close?","contexts":[
+  {"context_index":2,"text":"The library opens at nine."},
+  {"context_index":3,"text":"The library is open from nine to six."}]}
+Example output:
+{"verdicts":[
+  {"context_index":2,"score":1,"reason":"Only the opening time is given."},
+  {"context_index":3,"score":2,"reason":"Both times are given."}]}
 """
 
 _CONTEXT_RELEVANCE_PROMPT_ZH = """\
-### 指令
-你是一位顶尖专家，负责评估“上下文”对回答“问题”的相关性得分。
-你的任务是判断上下文是否包含回答该问题的恰当信息。
-请不要依赖你对该问题的先验知识，仅使用上下文和问题中明确写出的内容。
+只根据问题和段落本身，分别给 contexts 中的段落打分。无相关信息记 0 分，能部分回答记 1 分，能完整回答记 2 分。
+只返回含 verdicts 的 JSON 对象。每个输入的 context_index 恰好出现一次，保留原编号并简述理由。
 
-评分规则：
-0. 如果上下文不包含任何回答问题的相关信息，得分为 0。
-1. 如果上下文包含部分回答问题的相关信息，得分为 1。
-2. 如果上下文包含完整回答问题的相关信息，得分为 2。
-
-输出格式：
-你必须严格以 JSON 格式输出，只包含一个键 "score"。
-不要解释，不要附加任何其他文本。
-得分必须严格为 0、1 或 2 之一。
-
-示例：
-问题：法国的首都是哪里？
-上下文：巴黎是法国的首都。
-输出：
-{{ "score": 2 }}
-
-现在请评估以下内容：
-问题：{question}
-上下文：{context}
+示例输入：
+{"question":"图书馆几点开门，几点关门？","contexts":[
+  {"context_index":2,"text":"图书馆上午九点开门。"},
+  {"context_index":3,"text":"图书馆从上午九点开放到下午六点。"}]}
+示例输出：
+{"verdicts":[
+  {"context_index":2,"score":1,"reason":"只给出了开门时间。"},
+  {"context_index":3,"score":2,"reason":"给出了开门和关门时间。"}]}
 """
 
 # ============================================================================
@@ -209,86 +138,32 @@ _ENTITY_EXTRACT_PROMPT_ZH = """\
 # Reference: GraphRAG-Bench evidence_recall.py
 # ============================================================================
 EVIDENCE_RECALL_PROMPT = """\
-### Task
-You are given a list of evidences and a Context. For each evidence, determine \
-whether it can be attributed to the Context.
+For each evidence item, decide whether the supplied contexts support its text. Use the question only as background.
+Return only a JSON object with one verdict per supplied evidence_index. Keep each index and give a brief reason.
 
-Respond ONLY with a JSON object containing a "classifications" list. Each \
-item should include:
-- "statement": the exact evidence string
-- "reason": a brief explanation (1 sentence)
-- "attributed": 1 if the evidence can be attributed to the Context, otherwise 0
-Return exactly one classification for each evidence item, preserve each \
-statement verbatim, and return no additional keys or text.
-
-### Example
-Input:
-Context: "Einstein won the Nobel Prize in 1921 for physics."
-Evidence: ["Einstein received the Nobel Prize", "He was born in Germany"]
-
-Output:
-{{
-  "classifications": [
-    {{
-      "statement": "Einstein received the Nobel Prize",
-      "reason": "Matches context about Nobel Prize for physics in 1921.",
-      "attributed": 1
-    }},
-    {{
-      "statement": "He was born in Germany",
-      "reason": "Birth information not present in context.",
-      "attributed": 0
-    }}
-  ]
-}}
-
-### Actual Input
-Context: "{context}"
-Evidence: {evidence}
-Question: "{question}" (for reference only)
-
-### Your Response:
+Example input:
+{"question":"When is the library open?","contexts":["The library opens at nine."],"evidence":[
+  {"evidence_index":4,"text":"The library opens at nine."},
+  {"evidence_index":5,"text":"The library closes at six."}]}
+Example output:
+{"verdicts":[
+  {"evidence_index":4,"attributed":true,"reason":"The opening time is stated."},
+  {"evidence_index":5,"attributed":false,"reason":"The closing time is missing."}]}
 """
 
 _EVIDENCE_RECALL_PROMPT_ZH = """\
-### 任务
-给定一组证据和一个上下文，请判断每条证据是否可以从该上下文中得到归因。
+逐条判断 contexts 中的内容是否支持 evidence 中的陈述。问题只提供背景。
+只返回含 verdicts 的 JSON 对象。每个输入的 evidence_index 恰好出现一次，保留原编号并简述理由。
 
-请只返回一个 JSON 对象，其中包含 "classifications" 列表。每个条目包括：
-- "statement"：证据的原文
-- "reason"：简要说明（一句话）
-- "attributed"：如果证据可以从上下文中得到归因则为 1，否则为 0
-必须为每条证据恰好返回一个分类，保留每条证据原文，不得返回其他键或文本。
-
-### 示例
-输入：
-上下文："爱因斯坦于 1921 年获得了诺贝尔物理学奖。"
-证据：["爱因斯坦获得了诺贝尔奖", "他出生于德国"]
-
-输出：
-{{
-  "classifications": [
-    {{
-      "statement": "爱因斯坦获得了诺贝尔奖",
-      "reason": "与上下文中关于 1921 年获得诺贝尔物理学奖的信息一致。",
-      "attributed": 1
-    }},
-    {{
-      "statement": "他出生于德国",
-      "reason": "上下文中没有关于出生地的信息。",
-      "attributed": 0
-    }}
-  ]
-}}
-
-### 实际输入
-上下文："{context}"
-证据：{evidence}
-问题："{question}"（仅供参考）
-
-### 你的回答：
+示例输入：
+{"question":"图书馆的开放时间是什么？","contexts":["图书馆上午九点开门。"],"evidence":[
+  {"evidence_index":4,"text":"图书馆上午九点开门。"},
+  {"evidence_index":5,"text":"图书馆下午六点关门。"}]}
+示例输出：
+{"verdicts":[
+  {"evidence_index":4,"attributed":true,"reason":"明确给出了开门时间。"},
+  {"evidence_index":5,"attributed":false,"reason":"没有给出关门时间。"}]}
 """
-
 
 # ============================================================================
 # Claim Decomposition (Factual Correctness — bidirectional precision/recall)

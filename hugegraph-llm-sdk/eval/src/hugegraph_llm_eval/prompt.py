@@ -15,7 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# Prompt text stays on one line so the rendered instruction remains auditable.
 # ruff: noqa: E501
 
 """Stable prompt selection and semantic-judge protocol adaptation."""
@@ -76,7 +75,7 @@ _PROMPT_REGISTRY: Final[dict[str, dict[str, str]]] = {
 
 
 def get_prompt(name: str, language: str = "zh") -> str:
-    """Return the requested historical prompt, defaulting to Chinese."""
+    """Return the requested prompt, defaulting to Chinese."""
     variants = _PROMPT_REGISTRY.get(name)
     if variants is None:
         raise KeyError(f"Unknown LLM-Judge prompt: {name}")
@@ -84,7 +83,7 @@ def get_prompt(name: str, language: str = "zh") -> str:
 
 
 def answer_judge_prompt(kind: str, language: str = "zh") -> str:
-    """Adapt the historical answer-evaluation prompt to the current typed protocol."""
+    """Return an answer prompt with an example of the task's JSON request and response."""
     prompt_name = {
         "decompose": "STATEMENT_DECOMPOSE_PROMPT",
         "verify": "NLI_STATEMENT_PROMPT",
@@ -92,25 +91,7 @@ def answer_judge_prompt(kind: str, language: str = "zh") -> str:
     }.get(kind)
     if prompt_name is None:
         raise ValueError(f"Unsupported answer judge prompt kind: {kind}")
-    historical = get_prompt(prompt_name, language)
-    protocol = {
-        "decompose": """\
-当前运行时协议覆盖上面的历史输出格式：下一条 JSON 中的 question 和 text 是待拆分内容。
-只返回 {\"claims\": [\"原子主张 1\", \"原子主张 2\"]}，不得返回 statements 或其他键。""",
-        "verify": """\
-当前运行时协议覆盖上面的历史输出格式：下一条 JSON 中包含 context，以及带零基
-statement_index 的 statements。必须为每个 statement_index 恰好返回一项 verdict：
-{\"verdicts\": [{\"statement_index\": 0, \"entailed\": true, \"reason\": \"上下文支持该主张。\"}]}。
-不得返回 statement 或 Yes/No verdict 字段，也不得遗漏任一索引。""",
-        "correctness": """\
-当前运行时协议覆盖上面的历史输出格式：下一条 JSON 中的 candidate 与 reference 都带零基
-statement_index。返回 {\"matches\": [{\"candidate_index\": 0, \"reference_index\": 1, \"reason\": \"语义等价。\"}],
-\"false_positives\": [{\"statement_index\": 2, \"reason\": \"标准答案不支持。\"}],
-\"false_negatives\": [{\"statement_index\": 3, \"reason\": \"候选答案遗漏。\"}]}。
-每个 candidate index 必须恰好出现在 matches 或 false_positives，每个 reference index 必须恰好出现在
-matches 或 false_negatives；不得返回 tp、fp、fn 或其他键。""",
-    }[kind]
-    return f"{historical}\n\n---\n\n{protocol}"
+    return get_prompt(prompt_name, language)
 
 
 def answer_judge_prompt_digest(language: str = "zh") -> str:
@@ -120,7 +101,7 @@ def answer_judge_prompt_digest(language: str = "zh") -> str:
 
 
 def retrieval_judge_prompt(kind: str, language: str = "zh") -> str:
-    """Adapt Chinese retrieval few-shot prompts to the current batched verdict protocols."""
+    """Return a retrieval prompt for the requested batch verdict schema."""
     prompt_name = {
         "context_precision": "CONTEXT_PRECISION_PROMPT",
         "context_relevancy": "CONTEXT_RELEVANCE_PROMPT",
@@ -128,28 +109,7 @@ def retrieval_judge_prompt(kind: str, language: str = "zh") -> str:
     }.get(kind)
     if prompt_name is None:
         raise ValueError(f"Unsupported retrieval judge prompt kind: {kind}")
-    historical = get_prompt(prompt_name, language)
-    protocol = {
-        "context_precision": (
-            "当前运行时协议覆盖上面的历史输出格式：下一条 JSON 中的 contexts 带零基 context_index。"
-            "必须为每个 context_index 恰好返回一项 verdict："
-            '{"verdicts":[{"context_index":0,"relevant":true,"reason":"该段能支持回答问题。"}]}。'
-            "不得返回单个 verdict、Yes/No 字段或其他键。"
-        ),
-        "context_relevancy": (
-            "当前运行时协议覆盖上面的历史输出格式：下一条 JSON 中的 contexts 带零基 context_index。"
-            "必须为每个 context_index 恰好返回一项 verdict："
-            '{"verdicts":[{"context_index":0,"score":2,"reason":"该段完整回答问题。"}]}。'
-            "score 只能为 0、1 或 2；不得返回单个 score 或其他键。"
-        ),
-        "evidence_recall": (
-            "当前运行时协议覆盖上面的历史输出格式：下一条 JSON 中的 evidence 带零基 evidence_index。"
-            "必须为每个 evidence_index 恰好返回一项 verdict："
-            '{"verdicts":[{"evidence_index":0,"attributed":true,"reason":"上下文直接支持该证据。"}]}。'
-            "attributed 必须是布尔值；不得返回 classifications、statement 或其他键。"
-        ),
-    }[kind]
-    return f"{historical}\n\n---\n\n{protocol}"
+    return get_prompt(prompt_name, language)
 
 
 _FAITHFULNESS_PROMPT_ZH: Final = """\

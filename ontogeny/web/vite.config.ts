@@ -32,13 +32,28 @@ limitations under the License.
  * limitations under the License.
  */
 /// <reference types="vitest" />
+import { readFileSync } from 'node:fs'
 import { defineConfig } from 'vitest/config'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    {
+      name: 'orbitron-license',
+      apply: 'build',
+      generateBundle() {
+        this.emitFile({
+          type: 'asset',
+          fileName: 'licenses/orbitron-OFL.txt',
+          source: readFileSync(new URL(import.meta.resolve('@fontsource/orbitron/LICENSE'))),
+        })
+      },
+    },
+  ],
   // AntV G6 (+dagre) is only needed on graph views: split it out of the entry
   // chunk so first paint never waits on it (loaded on demand by the canvas).
   // Every route is lazy too (see App.tsx), so each page is its own chunk.

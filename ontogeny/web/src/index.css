@@ -33,16 +33,11 @@ limitations under the License.
  */
 @import "tailwindcss";
 
-/* ------------------------------------------------------------------ fonts
-   Orbitron Black, self-hosted. The woff2 is a glyph subset (the ONTOGENY
-   wordmark's letters only, ~1.9 KB) fetched from the Google Fonts API and
-   committed here, so the UI never loads anything from the network. The
-   tagline sentence intentionally does NOT use this font: the subset has no
-   glyphs beyond the wordmark's letters.
-   License: SIL Open Font License 1.1 — see src/assets/fonts/OFL.txt. */
+/* Self-host the unchanged Orbitron Black webfont from the locked npm package.
+   The production build includes its SIL OFL 1.1 license in dist/licenses. */
 @font-face {
   font-family: "Orbitron";
-  src: url("./assets/fonts/orbitron-900-subset.woff2") format("woff2");
+  src: url("@fontsource/orbitron/files/orbitron-latin-900-normal.woff2") format("woff2");
   font-weight: 900;
   font-style: normal;
   font-display: swap;

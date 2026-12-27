@@ -362,8 +362,10 @@ def create_rag_block():
             df = pd.read_excel(answers_path, nrows=line_count)
         elif os.path.exists(questions_path):
             df = pd.read_excel(questions_path, nrows=line_count)
-        else:
+        elif os.path.isfile(questions_template_path):
             df = pd.read_excel(questions_template_path, nrows=line_count)
+        else:
+            df = pd.DataFrame(columns=tests_df_headers)
         return df
 
     def several_rag_answer(
@@ -415,8 +417,14 @@ def create_rag_block():
         with gr.Column():
             questions_file = gr.File(file_types=[".xlsx", ".csv"], label="Questions File (.xlsx & csv)")
         with gr.Column():
-            test_template_file = resource_file("demo", "questions_template.xlsx", root=resource_path)
-            gr.File(value=test_template_file, label="Download Template File")
+            if os.path.isfile(questions_template_path):
+                gr.File(value=questions_template_path, label="Download Template File")
+            else:
+                # Source releases exclude workbooks. Gradio caches the file during component creation.
+                with TemporaryDirectory(prefix="rag-template-") as tmp:
+                    template = os.path.join(tmp, "questions_template.xlsx")
+                    pd.DataFrame(columns=tests_df_headers).to_excel(template, index=False)
+                    gr.File(value=template, label="Download Template File")
             answer_max_line_count = gr.Number(1, label="Max Lines To Show", minimum=1, maximum=40)
             answers_btn = gr.Button("Generate Answer (Batch)", variant="primary")
     # TODO: Set individual progress bars for dataframe

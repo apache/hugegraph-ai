@@ -400,6 +400,42 @@ def test_streaming_inference_does_not_persist_request_prompts(tmp_path, monkeypa
     assert mounted.read_text() == "# operator-owned prompt\n"
 
 
+@pytest.mark.parametrize("provided", [False, True])
+def test_batch_template_download_and_preview_without_upload(tmp_path, monkeypatch, provided):
+    import gradio as gr
+    import pandas as pd
+
+    from hugegraph_llm.config import paths
+    from hugegraph_llm.demo.rag_demo import rag_block
+
+    root = tmp_path / "resources"
+    monkeypatch.setattr(rag_block, "resource_path", str(root))
+    monkeypatch.setattr(paths, "PACKAGED_RESOURCES", tmp_path / "unpacked")
+    columns = [
+        "Question",
+        "Expected Answer",
+        "Basic LLM Answer",
+        "Vector-only Answer",
+        "Graph-only Answer",
+        "Graph-Vector Answer",
+    ]
+    expected = pd.DataFrame(columns=columns)
+    if provided:
+        (root / "demo").mkdir(parents=True)
+        expected.loc[0] = ["custom question", "expected", "basic", "vector", "graph", "both"]
+        expected.to_excel(root / "demo/questions_template.xlsx", index=False)
+
+    with gr.Blocks() as ui:
+        rag_block.create_rag_block()
+    download = next(block for block in ui.blocks.values() if getattr(block, "label", None) == "Download Template File")
+    preview = next(fn.fn for fn in ui.fns.values() if fn.fn.__name__ == "change_showing_excel")
+    assert download.value["orig_name"] == "questions_template.xlsx"
+    assert pd.read_excel(download.value["path"]).equals(expected)
+    assert preview(1).equals(expected)
+    assert not (tmp_path / "unpacked").exists()
+    assert root.exists() is provided
+
+
 def test_batch_upload_creates_output_directory_on_fresh_volume(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

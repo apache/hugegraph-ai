@@ -130,11 +130,17 @@ source text.
   Model-extracted inventories can still omit entities; fixing the inventory does
   not turn an LLM extraction into ground truth. Entity text is retained in findings.
 - Judged answer metrics treat `references` as cumulative reference content.
-  ROUGE-L instead selects the best lexical reference. For alternative correct
+  ROUGE-L selects the best lexical reference. A blank candidate scores 1 when
+  any reference is blank after trimming and 0 otherwise. For alternative correct
   answers, evaluate the alternatives separately and choose an aggregation in the
-  calling application. Factual correctness counts decomposed claims, so repeated
-  or differently split claims can change their weight; it does not deduplicate
-  unique facts.
+  calling application.
+- Factual correctness uses the harmonic mean of candidate precision and reference
+  recall. Precision is the fraction of candidate claims supported by the reference.
+  Recall is the fraction of reference claims covered by the candidate. The score
+  is 1 when neither side has claims and 0 when only one side has claims.
+  The `tp` and `fp` counts track supported and unsupported candidate claims.
+  The `fn` count tracks uncovered reference claims. Repeated or differently
+  split claims can change their weight.
 - `noise_sensitivity` measures incorrect answer claims attributed to contexts that
   also support reference claims (the **relevant-context** mode). It does not
   measure all errors caused by irrelevant contexts or regenerate an answer after

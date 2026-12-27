@@ -197,16 +197,22 @@ def test_rouge_l_evaluator_chooses_best_reference_and_emits_typed_measurements(t
     }
 
 
-@requires_rouge
-def test_empty_candidate_and_reference_keep_v1_vacuous_match_semantics(tmp_path: Path) -> None:
-    """test_empty_candidate_and_reference_keep_v1_vacuous_match_semantics."""
+@pytest.mark.parametrize(
+    ("references", "expected"),
+    [(("",), 1.0), (("", "Paris"), 1.0), (("Paris", " "), 1.0), (("Paris",), 0.0)],
+)
+def test_empty_candidate_uses_best_rouge_reference(references: tuple[str, ...], expected: float) -> None:
     store = _store()
     materializer = AnswerArtifactMaterializer(store)
-    evaluation_input = _input(store, candidate="", references=("",))
+    evaluation_input = _input(store, candidate="", references=references)
 
     rouge = RougeLEvaluator(materializer, clock=lambda: NOW).evaluate(evaluation_input, _context())
 
-    assert _measurements(rouge)["rouge_l_f1"] == 1.0
+    assert _measurements(rouge) == {
+        "rouge_l_precision": expected,
+        "rouge_l_recall": expected,
+        "rouge_l_f1": expected,
+    }
 
 
 @requires_rouge
@@ -326,6 +332,42 @@ def test_factual_correctness_runs_bidirectional_claim_verification(tmp_path: Pat
         "Paris is the capital",
     ]
     assert "Apply the factual_correctness_prompt instructions" in judge.requests[1].messages[0].content
+
+
+@pytest.mark.parametrize(
+    ("candidate", "reference", "expected"),
+    [
+        ((True,), (False,), 0.0),
+        ((True, True), (True, False), 0.6667),
+        ((), (), 1.0),
+        ((), (False,), 0.0),
+        ((False,), (), 0.0),
+    ],
+)
+def test_factual_correctness_uses_both_support_rates(
+    candidate: tuple[bool, ...], reference: tuple[bool, ...], expected: float
+) -> None:
+    store = _store()
+    responses = []
+    for verdicts in (candidate, reference):
+        responses.append(_claims(*(f"Claim {index}" for index in range(len(verdicts)))))
+        if verdicts:
+            responses.append(_nli(*((index, supported, "checked") for index, supported in enumerate(verdicts))))
+    judge = ScriptedJudge(tuple(responses))
+    draft = FactualCorrectnessEvaluator(
+        AnswerArtifactMaterializer(store),
+        judge=judge,
+        prompt=_content("factual_correctness_prompt"),
+        rubric=_content("factual_correctness_rubric"),
+        clock=lambda: NOW,
+    ).evaluate(_input(store), _context())
+
+    assert _measurements(draft) == {
+        "factual_correctness": expected,
+        "factual_correctness_tp": candidate.count(True),
+        "factual_correctness_fp": candidate.count(False),
+        "factual_correctness_fn": reference.count(False),
+    }
 
 
 def test_answer_faithfulness_keeps_every_claim_verdict(tmp_path: Path) -> None:

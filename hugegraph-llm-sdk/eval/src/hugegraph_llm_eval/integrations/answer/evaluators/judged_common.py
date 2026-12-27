@@ -63,6 +63,8 @@ class JudgedAnswerEvaluator(JudgedEvaluatorLifecycle):
             "use_default_task_prompts": use_default_task_prompts,
             "claim_evidence_version": 1,
         }
+        if invocation_key == "factual_correctness":
+            implementation["scoring_version"] = 2
         if use_default_task_prompts:
             implementation["default_prompt_digest"] = answer_judge_prompt_digest()
         super().__init__(

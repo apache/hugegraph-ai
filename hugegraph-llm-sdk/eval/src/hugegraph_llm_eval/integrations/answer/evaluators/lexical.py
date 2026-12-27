@@ -71,7 +71,7 @@ class _LexicalEvaluator:
         self._clock = clock
         self.descriptor = EvaluatorDescriptor(
             evaluator=spec.evaluator,
-            implementation_digest=canonical_digest({"algorithm": spec.algorithm, "version": 2}),
+            implementation_digest=canonical_digest({"algorithm": spec.algorithm, "version": 3}),
             input_schema=ANSWER_COMPARISON_INPUT_SCHEMA,
             output_schema=SchemaRef(namespace="answer", name=f"{spec.algorithm}_record", version=1),
         )
@@ -149,10 +149,9 @@ def _rouge_scorer():
 
 
 def _rouge_scores(value: AnswerComparisonInput) -> Mapping[str, float]:
-    if not value.candidate.text.strip() and not any(answer.strip() for answer in value.reference.answers):
-        return {"rouge_l_precision": 1.0, "rouge_l_recall": 1.0, "rouge_l_f1": 1.0}
     if not value.candidate.text.strip():
-        return {"rouge_l_precision": 0.0, "rouge_l_recall": 0.0, "rouge_l_f1": 0.0}
+        score = 1.0 if any(not answer.strip() for answer in value.reference.answers) else 0.0
+        return {"rouge_l_precision": score, "rouge_l_recall": score, "rouge_l_f1": score}
     if value.source.language == "zh":
         scores = tuple(_chinese_rouge(value.candidate.text, answer) for answer in value.reference.answers)
     else:

@@ -19,6 +19,7 @@
 
 from collections.abc import Callable
 from datetime import datetime
+from statistics import harmonic_mean
 
 from pydantic import Field, JsonValue, model_validator
 
@@ -192,10 +193,16 @@ class FactualCorrectnessEvaluator(JudgedAnswerEvaluator):
             )
         precision_ordered = ordered_verdicts(precision)
         recall_ordered = ordered_verdicts(recall)
+        candidate_count = len(precision_ordered)
+        reference_count = len(recall_ordered)
         tp = sum(item.entailed for item in precision_ordered)
-        fp = len(precision_ordered) - tp
-        fn = sum(not item.entailed for item in recall_ordered)
-        score = _f1(tp, fp, fn)
+        covered = sum(item.entailed for item in recall_ordered)
+        fp = candidate_count - tp
+        fn = reference_count - covered
+        if candidate_count and reference_count:
+            score = harmonic_mean((tp / candidate_count, covered / reference_count))
+        else:
+            score = 1.0 if not candidate_count and not reference_count else 0.0
         artifacts = {item.port.value: item.artifact for item in evaluation_input.subjects}
         findings = tuple(
             _nli_finding("factual_correctness", item, artifacts["answer_candidate"], "text", candidate)
@@ -207,7 +214,8 @@ class FactualCorrectnessEvaluator(JudgedAnswerEvaluator):
         return self.completed(
             _count_measurements("factual_correctness", "factual_correctness", score, tp, fp, fn),
             findings,
-            f"factual correctness found {tp} supported, {fp} unsupported, and {fn} missing claims",
+            f"factual correctness found {tp}/{candidate_count} supported candidate claims "
+            f"and {covered}/{reference_count} covered reference claims",
             session,
         )
 

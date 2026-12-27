@@ -17,12 +17,17 @@
 
 import asyncio
 from collections import deque
+from collections.abc import Callable
 
 import gradio as gr
+from pyhugegraph.utils.log import init_logger
 
 from hugegraph_llm.api.admin_api import _is_configured_admin_token
 from hugegraph_llm.config import admin_settings
 from hugegraph_llm.utils.log import log
+
+# The application logger writes to the file these actions protect.
+denial_log = init_logger(logger_name="admin.log_access")
 
 
 async def log_stream(log_path: str, lines: int = 125):
@@ -69,42 +74,48 @@ def clear_llm_server_log():
         return "Failed to clear LLM Server log."
 
 
-# Function to validate password and control access to logs
-def check_password(password, request: gr.Request | None = None):
-    client_ip = request.client.host if request else "Unknown IP"
+def _run_log_action(password: str, request: gr.Request | None, action: Callable[[], str]):
     admin_token = admin_settings.admin_token
-
     if not _is_configured_admin_token(admin_token):
-        log.error("Rejected admin log access with insecure token from IP: %s", client_ip)
+        error = "Admin token is not configured securely."
+    elif password != admin_token:
+        error = "Incorrect password. Access denied."
+    else:
         return (
-            "",
-            gr.update(visible=False),
-            gr.update(visible=False),
-            gr.update(visible=False),
-            gr.update(value="Admin token is not configured securely.", visible=True),
-        )
-
-    if password == admin_token:
-        # Return logs and update visibility
-        llm_log = read_llm_server_log()
-        # Log the successful access with the IP address
-        log.info("Logs accessed successfully from IP: %s", client_ip)
-        return (
-            llm_log,
+            action(),
             gr.update(visible=True),
             gr.update(visible=True),
             gr.update(visible=True),
             gr.update(visible=False),
         )
-    # Log the failed attempt with IP address
-    log.error("Incorrect password attempt from IP: %s", client_ip)
+
+    denial_log.warning(
+        "Rejected admin log access from IP %s: %s", request.client.host if request else "Unknown IP", error
+    )
     return (
         "",
         gr.update(visible=False),
         gr.update(visible=False),
         gr.update(visible=False),
-        gr.update(value="Incorrect password. Access denied.", visible=True),
+        gr.update(value=error, visible=True),
     )
+
+
+def check_password(password: str, request: gr.Request | None = None):
+    def read_and_audit():
+        contents = read_llm_server_log()
+        log.info("Logs accessed successfully from IP: %s", request.client.host if request else "Unknown IP")
+        return contents
+
+    return _run_log_action(password, request, read_and_audit)
+
+
+def refresh_log(password: str, request: gr.Request | None = None):
+    return _run_log_action(password, request, read_llm_server_log)
+
+
+def clear_log(password: str, request: gr.Request | None = None):
+    return _run_log_action(password, request, clear_llm_server_log)
 
 
 def create_admin_block():
@@ -145,29 +156,11 @@ def create_admin_block():
                             "Refresh LLM Server Log", visible=False, variant="primary"
                         )
 
-        # Define what happens when the password is submitted
-        submit_button.click(  # pylint: disable=E1101
-            fn=check_password,
-            inputs=[password_input],
-            outputs=[
-                llm_server_log_output,
-                hidden_row,
-                clear_llm_server_button,
-                refresh_llm_server_button,
-                error_message,
-            ],
+        outputs = [llm_server_log_output, hidden_row, clear_llm_server_button, refresh_llm_server_button, error_message]
+        submit_button.click(fn=check_password, inputs=[password_input], outputs=outputs)
+        clear_llm_server_button.click(
+            fn=clear_log, inputs=[password_input], outputs=outputs, api_name="clear_llm_server_log"
         )
-
-        # Define what happens when the Clear LLM Server Log button is clicked
-        clear_llm_server_button.click(  # pylint: disable=E1101
-            fn=clear_llm_server_log,
-            inputs=[],
-            outputs=[llm_server_log_output],
-        )
-
-        # Define what happens when the Refresh LLM Server Log button is clicked
-        refresh_llm_server_button.click(  # pylint: disable=E1101
-            fn=read_llm_server_log,
-            inputs=[],
-            outputs=[llm_server_log_output],
+        refresh_llm_server_button.click(
+            fn=refresh_log, inputs=[password_input], outputs=outputs, api_name="read_llm_server_log"
         )

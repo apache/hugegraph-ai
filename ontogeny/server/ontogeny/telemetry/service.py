@@ -216,6 +216,7 @@ class TelemetryService:
                         "evidence": {
                             "object_type": object_type,
                             "field": field,
+                            "count_unit": "query",
                             "count": entry["count"],
                             "distinct_principals": len(entry["principals"]),
                             "error_count": entry["error_count"],

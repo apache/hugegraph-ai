@@ -17,6 +17,7 @@
 
 """Provider-neutral Judge contract and OpenAI-compatible adapter behavior."""
 
+import traceback
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -26,6 +27,7 @@ pytest.importorskip("openai", reason="install hugegraph-llm-eval[openai] to run 
 from fakes import NOW
 from openai import LengthFinishReasonError
 from pydantic import Field, ValidationError
+from test_concurrency import _judge_call
 
 from hugegraph_llm_eval.contracts.base import StrictModel
 from hugegraph_llm_eval.contracts.domain.evaluation import (
@@ -33,7 +35,7 @@ from hugegraph_llm_eval.contracts.domain.evaluation import (
     EvaluationRecordStatus,
 )
 from hugegraph_llm_eval.contracts.domain.judge import JudgeCallRecord, JudgeCallStatus
-from hugegraph_llm_eval.contracts.errors import FailureCategory
+from hugegraph_llm_eval.contracts.errors import FailureCategory, FailureDetail
 from hugegraph_llm_eval.contracts.identity import ComponentRef, EvaluatorRef
 from hugegraph_llm_eval.evaluation.judges.base import (
     JudgeCallError,
@@ -422,6 +424,51 @@ def test_evaluation_record_rejects_non_contiguous_judge_calls() -> None:
             latency_ms=10,
             created_at=NOW,
         )
+
+
+class _RaisingJudge:
+    descriptor = JudgeDescriptor.create(provider="test", model="judge", configuration={})
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    def judge(self, request, options):
+        raise self.error
+
+
+def test_judge_session_wraps_unexpected_errors_without_their_message() -> None:
+    session = JudgeSession(_RaisingJudge(RuntimeError("private failure details")), JudgeOptions())
+    with pytest.raises(JudgeCallError) as captured:
+        session.call("judge", _request())
+
+    assert "private failure details" not in "".join(traceback.format_exception(captured.value))
+    (call,) = session.calls
+    assert call.failure == captured.value.failure
+    assert call.provenance == captured.value.provenance
+
+
+def test_judge_session_preserves_typed_error_and_provenance() -> None:
+    failure = FailureDetail(category=FailureCategory.TIMEOUT, code="late", message="too late", retryable=True)
+    error = JudgeCallError(failure, _judge_call(0.01).provenance)
+    session = JudgeSession(_RaisingJudge(error), JudgeOptions())
+
+    with pytest.raises(JudgeCallError) as captured:
+        session.call("judge", _request())
+
+    assert captured.value is error
+    (call,) = session.calls
+    assert call.provenance == error.provenance
+    assert call.failure == failure
+
+
+@pytest.mark.parametrize("signal", [KeyboardInterrupt(), SystemExit()])
+def test_judge_session_propagates_interrupts(signal: BaseException) -> None:
+    session = JudgeSession(_RaisingJudge(signal), JudgeOptions())
+    with pytest.raises(type(signal)) as captured:
+        session.call("judge", _request())
+
+    assert captured.value is signal
+    assert session.calls == ()
 
 
 def test_judge_session_preserves_multiple_call_provenance() -> None:

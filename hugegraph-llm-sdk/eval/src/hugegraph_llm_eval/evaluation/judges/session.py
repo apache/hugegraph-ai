@@ -100,6 +100,14 @@ class JudgeSession:
                 )
             )
             raise
+        except Exception as exc:
+            failure = FailureDetail(
+                category=FailureCategory.USER_CODE,
+                code="judge_exception",
+                message=f"judge raised {type(exc).__name__}",
+                retryable=False,
+            )
+            self._abort(call_index, call_key, request, failure)
         self._calls.append(
             JudgeCallRecord(
                 call_index=call_index,
@@ -128,7 +136,7 @@ class JudgeSession:
                 failure=failure,
             )
         )
-        raise JudgeCallError(failure, provenance)
+        raise JudgeCallError(failure, provenance) from None
 
     def _aborted_provenance(self, request: JudgeRequest[OutputT], failure: FailureDetail) -> JudgeProvenance:
         descriptor = self._judge.descriptor

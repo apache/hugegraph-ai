@@ -30,6 +30,7 @@ from hugegraph_llm_eval.contracts.domain.evaluation import (
     EvaluationRecordStatus,
     EvaluationRun,
 )
+from hugegraph_llm_eval.contracts.domain.judge import JudgeCallRecord
 from hugegraph_llm_eval.contracts.errors import FailureCategory, FailureDetail
 from hugegraph_llm_eval.contracts.identity import EvaluationRecordId, EvaluationRunId
 from hugegraph_llm_eval.evaluation.limits import RunLimits
@@ -116,7 +117,11 @@ class EvaluatorExecutor:
             failure = _preflight(options, limits, self._clock)
             if failure is not None:
                 return _unavailable_draft(resolved, failure, self._clock, attempts=attempt)
-            if options.cancellation.wait(options.retry_backoff_seconds):
+            delay = options.retry_backoff_seconds
+            if options.deadline is not None:
+                remaining = (options.deadline - self._clock()).total_seconds()
+                delay = min(delay, max(0.0, remaining))
+            if options.cancellation.wait(delay):
                 cancelled = _preflight(options, limits, self._clock)
                 assert cancelled is not None
                 return _unavailable_draft(resolved, cancelled, self._clock, attempts=attempt)
@@ -152,7 +157,9 @@ class EvaluatorExecutor:
         contract_failure = _draft_contract_failure(resolved, draft)
         if contract_failure is None:
             return draft
-        return _unavailable_draft(resolved, contract_failure, self._clock, attempts=attempt)
+        return _unavailable_draft(
+            resolved, contract_failure, self._clock, attempts=attempt, judge_calls=draft.judge_calls
+        )
 
     def _finish(
         self,
@@ -213,6 +220,7 @@ def _unavailable_draft(
     clock: Callable[[], datetime],
     *,
     attempts: int = 0,
+    judge_calls: tuple[JudgeCallRecord, ...] = (),
 ) -> EvaluationRecordDraft:
     status = (
         EvaluationRecordStatus.CANCELLED
@@ -224,6 +232,7 @@ def _unavailable_draft(
         evaluator=resolved.item.evaluator,
         status=status,
         reason=failure.message,
+        judge_calls=judge_calls,
         attempts=attempts,
         latency_ms=0,
         failure=failure,

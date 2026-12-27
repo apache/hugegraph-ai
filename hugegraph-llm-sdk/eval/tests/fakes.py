@@ -122,7 +122,7 @@ def evaluation_input() -> EvaluationInput:
 class FakeEvaluator:
     """FakeEvaluator."""
 
-    input_type = EvaluationInput
+    input_type: type[EvaluationInput] = EvaluationInput
 
     def __init__(
         self,

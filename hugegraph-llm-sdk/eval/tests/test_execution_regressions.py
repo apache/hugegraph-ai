@@ -19,17 +19,22 @@
 
 import json
 import threading
+from datetime import timedelta
 
 import pytest
 from fakes import NOW, FakeEvaluator, evaluation_input
 from support import extraction_input, make_store
 from test_concurrency import _judge_call
+from test_engine import _draft
 
 from hugegraph_llm_eval.api import evaluate, evaluate_many
 from hugegraph_llm_eval.contracts.domain.evaluation import EvaluationRecordStatus
+from hugegraph_llm_eval.contracts.errors import FailureCategory, FailureDetail
 from hugegraph_llm_eval.contracts.identity import ComponentRef
+from hugegraph_llm_eval.evaluation.engine import EvaluationEngine
 from hugegraph_llm_eval.evaluation.judges.content import JudgeContent
-from hugegraph_llm_eval.evaluation.options import EvaluationOptions
+from hugegraph_llm_eval.evaluation.limits import RunLimits
+from hugegraph_llm_eval.evaluation.options import CancellationToken, EvaluationOptions
 from hugegraph_llm_eval.integrations.graph_extraction.evaluators.faithfulness import (
     FaithfulnessEvaluator,
     FaithfulnessJudgeOutput,
@@ -39,6 +44,66 @@ from hugegraph_llm_eval.integrations.graph_extraction.materializers import (
     GRAPH_EXTRACTION_INPUT_SCHEMA,
     GraphArtifactMaterializer,
 )
+
+
+def test_retry_backoff_stops_at_the_deadline() -> None:
+    class AdvancingToken(CancellationToken):
+        now = NOW
+
+        def wait(self, timeout: float) -> bool:
+            self.now += timedelta(seconds=timeout)
+            return self.is_cancelled
+
+    token = AdvancingToken()
+    deadline = NOW + timedelta(seconds=2.25)
+    failure = FailureDetail(category=FailureCategory.TIMEOUT, code="timeout", message="try again", retryable=True)
+    evaluator = FakeEvaluator("retry_metric", lambda *_: _draft(evaluator, EvaluationRecordStatus.FAILED, failure))
+    options = EvaluationOptions(
+        request_key="retry-deadline", deadline=deadline, cancellation=token, max_attempts=3, retry_backoff_seconds=2
+    )
+
+    result = EvaluationEngine(clock=lambda: token.now).evaluate([evaluator], evaluation_input(), options)
+
+    assert token.now == deadline
+    assert evaluator.calls == result.records[0].attempts == 2
+    assert result.records[0].status is EvaluationRecordStatus.FAILED
+    assert result.records[0].failure is not None
+    assert result.records[0].failure.code == "evaluation_deadline_exceeded"
+
+
+@pytest.mark.parametrize(
+    "mismatch", [{"invocation_key": "other"}, {"evaluator": FakeEvaluator("other").descriptor.evaluator}]
+)
+@pytest.mark.parametrize(
+    "cost, failure_code", [(0.02, "evaluation_budget_exhausted"), (None, "evaluation_budget_unverifiable")]
+)
+def test_invalid_record_keeps_judge_calls_and_charges_the_budget(
+    mismatch: dict[str, object], cost: float | None, failure_code: str
+) -> None:
+    call = _judge_call(cost)
+
+    def wrong_identity(value, context):
+        return metric._completed(value, context).model_copy(update={**mismatch, "judge_calls": (call,)})
+
+    metric = FakeEvaluator("billed_metric", wrong_identity)
+    following = FakeEvaluator("next_metric")
+    options = EvaluationOptions(request_key="invalid-record", budget_usd=0.01, max_concurrency=1)
+    limits = RunLimits.for_options(options)
+    result = EvaluationEngine().evaluate([metric, following], evaluation_input(), options, limits=limits)
+
+    invalid, skipped = result.records
+    assert invalid.status is EvaluationRecordStatus.FAILED
+    assert invalid.failure is not None and invalid.failure.code == "invalid_evaluator_record"
+    assert invalid.failure.category is FailureCategory.USER_CODE
+    assert not invalid.failure.retryable
+    assert invalid.invocation_key == metric.invocation_key
+    assert invalid.evaluator == metric.descriptor.evaluator
+    assert invalid.measurements == ()
+    assert invalid.judge_calls == (call,)
+    assert limits.budget.spent == (cost or 0)
+    assert metric.calls == 1
+    assert following.calls == skipped.attempts == 0
+    assert skipped.failure is not None and skipped.failure.code == failure_code
 
 
 def test_unpriced_sample_stops_subsequent_budgeted_samples() -> None:

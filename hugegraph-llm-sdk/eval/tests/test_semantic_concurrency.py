@@ -17,6 +17,7 @@
 
 """Nested semantic batches obey the run limiter, cancellation and deadline."""
 
+import json
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -27,6 +28,7 @@ from support import make_store as _store
 
 from hugegraph_llm_eval.contracts.domain.evaluation import EvaluationContext, EvaluationRecordStatus
 from hugegraph_llm_eval.contracts.domain.judge import (
+    JudgeCallStatus,
     JudgeProvenance,
     ProviderAttempt,
     ProviderAttemptStatus,
@@ -34,16 +36,25 @@ from hugegraph_llm_eval.contracts.domain.judge import (
 )
 from hugegraph_llm_eval.contracts.errors import FailureCategory
 from hugegraph_llm_eval.contracts.identity import ComponentRef, EvaluationRunId
+from hugegraph_llm_eval.evaluation.engine import EvaluationEngine
 from hugegraph_llm_eval.evaluation.judges.base import JudgeDescriptor, JudgeOptions, JudgeRequest, JudgeResult
+from hugegraph_llm_eval.evaluation.judges.batching import BatchingOptions
 from hugegraph_llm_eval.evaluation.judges.content import JudgeContent
-from hugegraph_llm_eval.evaluation.limits import SemaphoreLimiter
-from hugegraph_llm_eval.evaluation.options import CancellationToken
+from hugegraph_llm_eval.evaluation.limits import RunLimits, SemaphoreLimiter
+from hugegraph_llm_eval.evaluation.options import CancellationToken, EvaluationOptions
+from hugegraph_llm_eval.integrations.graph_extraction.evaluators.faithfulness import (
+    FaithfulnessEvaluator,
+    FaithfulnessJudgeOutput,
+)
 from hugegraph_llm_eval.integrations.graph_extraction.evaluators.semantic import (
     SemanticEntityEvaluator,
     SemanticVerdict,
     SemanticVerdictOutput,
 )
-from hugegraph_llm_eval.integrations.graph_extraction.materializers import GraphArtifactMaterializer
+from hugegraph_llm_eval.integrations.graph_extraction.materializers import (
+    GRAPH_EXTRACTION_INPUT_SCHEMA,
+    GraphArtifactMaterializer,
+)
 
 pytest.importorskip("networkx", reason="install hugegraph-llm-eval[graph] to run semantic matching contracts")
 
@@ -126,14 +137,16 @@ def _verdicts(call_index: int) -> SemanticVerdictOutput:
     )
 
 
-def _result(request: JudgeRequest, output: SemanticVerdictOutput) -> JudgeResult:
+def _result(
+    request: JudgeRequest, output: SemanticVerdictOutput | FaithfulnessJudgeOutput, *, cost_usd: float = 0.0
+) -> JudgeResult:
     usage = ProviderUsage(
         provider="probe",
         model="judge",
         input_tokens=1,
         output_tokens=1,
         total_tokens=2,
-        cost_usd=0.0,
+        cost_usd=cost_usd,
     )
     descriptor = JudgeDescriptor.create(provider="probe", model="judge", configuration={"temperature": 0})
     provenance = JudgeProvenance(
@@ -243,3 +256,61 @@ def test_deadline_between_batches_fails_the_record() -> None:
     assert draft.failure is not None
     assert draft.failure.category is FailureCategory.TIMEOUT
     assert judge.calls == 1
+
+
+@pytest.mark.parametrize(
+    "metric_type, call_keys",
+    [
+        (SemanticEntityEvaluator, ("candidate_batch_0", "candidate_batch_1")),
+        (FaithfulnessEvaluator, ("evaluate_items", "evaluate_items_1")),
+    ],
+)
+def test_judge_exception_preserves_paid_batch(metric_type, call_keys) -> None:
+    concurrent = threading.Barrier(2, timeout=5)
+
+    class FailingBatchJudge(_CountingJudge):
+        def judge(self, request: JudgeRequest, options: JudgeOptions) -> JudgeResult:
+            payload = json.loads(request.messages[-1].content)
+            if request.response_type is SemanticVerdictOutput:
+                concurrent.wait()
+                start = payload["candidates"][0]["candidate_index"]
+                output = _verdicts(1)
+            else:
+                start = payload["items"][0]["item_index"]
+                output = FaithfulnessJudgeOutput(supported_vertex_indices=(0, 1))
+            if start:
+                raise RuntimeError("private failure details")
+            return _result(request, output, cost_usd=0.01)
+
+    store = _store()
+    schema = {"input_schema": GRAPH_EXTRACTION_INPUT_SCHEMA} if metric_type is FaithfulnessEvaluator else {}
+    metric = metric_type(
+        GraphArtifactMaterializer(store),
+        judge=FailingBatchJudge(),
+        prompt=_content(),
+        rubric=_content(),
+        clock=_Clock(),
+        batching=BatchingOptions(max_items=2),
+        **schema,
+    )
+    options = EvaluationOptions(request_key="failed-batch", budget_usd=0.01, max_concurrency=2)
+    limits = RunLimits.for_options(options)
+    result = EvaluationEngine().evaluate([metric], _input(store, candidates=3), options, limits=limits)
+
+    (record,) = result.records
+    assert record.status is EvaluationRecordStatus.FAILED
+    assert record.failure is not None and record.failure.code == "judge_exception"
+    assert record.failure.category is FailureCategory.USER_CODE
+    assert record.attempts == 1
+    assert not record.failure.retryable
+    assert record.measurements == ()
+    assert "private failure details" not in record.model_dump_json()
+    paid, failed = record.judge_calls
+    assert (paid.call_index, failed.call_index) == (1, 2)
+    assert (paid.call_key, failed.call_key) == call_keys
+    assert paid.status is JudgeCallStatus.COMPLETED and paid.usage is not None
+    assert paid.usage.cost_usd == limits.budget.spent == 0.01
+    assert failed.status is JudgeCallStatus.FAILED and failed.failure == record.failure
+    assert failed.provenance.attempts[0].status is ProviderAttemptStatus.FAILED
+    assert failed.provenance.attempts[0].usage is None
+    assert limits.budget.unverifiable()

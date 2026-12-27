@@ -50,6 +50,10 @@ class OpenAIClientTransport:
     def __init__(self, client: _CompletionsClient) -> None:
         self._client = client
 
+    @property
+    def with_raw_response(self) -> _ParseCompletions | None:
+        return getattr(self._client.chat.completions, "with_raw_response", None)
+
     def parse(self, **kwargs: object) -> object:
         return self._client.chat.completions.parse(**kwargs)
 

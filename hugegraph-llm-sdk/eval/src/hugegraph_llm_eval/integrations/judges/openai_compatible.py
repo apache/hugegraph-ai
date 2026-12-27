@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol, cast
 
-from pydantic import Field, JsonValue, field_validator
+from pydantic import Field, JsonValue, ValidationError, field_validator
 
 from hugegraph_llm_eval.contracts.base import StrictModel
 from hugegraph_llm_eval.contracts.domain.judge import ProviderUsage
@@ -171,8 +171,28 @@ class OpenAICompatibleJudge(AttemptLoopJudge):
             kwargs["extra_body"] = self._settings.extra_body
         if timeout is not None:
             kwargs["timeout"] = timeout
-        response = cast(OpenAIResponse, self._transport.parse(**kwargs))
-        return provider_outcome(request, response, self._usage)
+        raw_transport = getattr(self._transport, "with_raw_response", None)
+        if raw_transport is None:
+            response = self._transport.parse(**kwargs)
+        else:
+            raw = raw_transport.parse(**kwargs)
+            try:
+                response = raw.parse()
+            except ValidationError as exc:
+                usage = self._raw_usage(raw.http_response.content)
+                raise AttemptFailureError(classify_exception(exc), usage=usage) from exc
+        return provider_outcome(request, cast(OpenAIResponse, response), self._usage)
+
+    def _raw_usage(self, body: bytes) -> ProviderUsage | None:
+        from openai.types.completion_usage import CompletionUsage
+
+        try:
+            response = json.loads(body)
+            if not isinstance(response, dict) or response.get("usage") is None:
+                return None
+            return self._usage(CompletionUsage.model_validate(response["usage"], strict=True))
+        except (ValueError, AttemptFailureError):
+            return None
 
     def _usage(self, raw: OpenAIResponseUsage | None) -> ProviderUsage:
         input_tokens = raw.prompt_tokens if raw is not None else 0

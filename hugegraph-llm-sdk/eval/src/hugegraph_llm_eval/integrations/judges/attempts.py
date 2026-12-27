@@ -147,6 +147,13 @@ class AttemptLoopJudge(ABC):
                 remaining = self._remaining_seconds(options)
                 self._sleep(delay if remaining is None else min(delay, max(0, remaining)))
                 continue
+            remaining = self._remaining_seconds(options)
+            if remaining is not None and remaining <= 0:
+                failure_detail = failure(FailureCategory.TIMEOUT, "judge_deadline_exceeded", True)
+                attempts.append(
+                    self._failed_attempt(attempt_index, self._latency_ms(started), failure_detail, usage=outcome.usage)
+                )
+                self._raise(request, attempts, failure_detail)
             attempts.append(
                 ProviderAttempt(
                     attempt_index=attempt_index,

@@ -17,13 +17,20 @@
 
 """Reported provider usage survives output failures and is charged once per attempt."""
 
+from datetime import timedelta
+
 import pytest
 
 pytest.importorskip("openai", reason="install hugegraph-llm-eval[openai] to run provider contracts")
 
-from openai import LengthFinishReasonError
+import httpx
+from fakes import NOW
+from openai import LengthFinishReasonError, OpenAI
 from test_judge import FakeCompletions, _judge, _request, _response
 
+from hugegraph_llm_eval import openai_judge
+from hugegraph_llm_eval.contracts.domain.judge import ProviderAttemptStatus
+from hugegraph_llm_eval.contracts.errors import FailureCategory
 from hugegraph_llm_eval.evaluation.judges.base import JudgeCallError, JudgeOptions
 from hugegraph_llm_eval.evaluation.judges.session import JudgeSession
 from hugegraph_llm_eval.evaluation.limits import CostBudget
@@ -88,3 +95,76 @@ def test_unknown_attempt_keeps_known_cost_without_claiming_complete_usage() -> N
     budget.charge(session.calls)
     assert budget.spent == pytest.approx(0.00036)
     assert budget.unverifiable()
+
+
+@pytest.mark.parametrize("elapsed_ms", [49, 50, 51])
+def test_provider_deadline_is_checked_when_the_response_arrives(monkeypatch, elapsed_ms: int) -> None:
+    transport = FakeCompletions(_response())
+    judge = _judge(transport)
+    ticks = iter([NOW, NOW + timedelta(milliseconds=elapsed_ms)])
+    monkeypatch.setattr(judge, "_clock", lambda: next(ticks))
+    options = JudgeOptions(deadline=NOW + timedelta(milliseconds=50), max_attempts=2)
+    session = JudgeSession(judge, options, clock=lambda: NOW)
+
+    if elapsed_ms < 50:
+        assert session.call("score", _request()).score == 0.9
+        expected = ProviderAttemptStatus.COMPLETED
+    else:
+        with pytest.raises(JudgeCallError) as captured:
+            session.call("score", _request())
+        assert captured.value.failure.category is FailureCategory.TIMEOUT
+        assert captured.value.failure.code == "judge_deadline_exceeded"
+        expected = ProviderAttemptStatus.FAILED
+
+    assert len(transport.calls) == 1
+    (attempt,) = session.calls[0].provenance.attempts
+    assert attempt.status is expected
+    assert attempt.usage is not None and attempt.usage.total_tokens == 120
+    budget = CostBudget(0.01)
+    budget.charge(session.calls)
+    assert budget.spent == pytest.approx(0.00036)
+    assert not budget.unverifiable()
+
+
+@pytest.mark.parametrize(
+    ("invalid", "first_total"),
+    [('{"score":5,"reason":"out of range"}', 120), ("not json", 120), ("not json", 99), ("not json", None)],
+)
+def test_sdk_structured_output_error_preserves_usage_before_retry(invalid: str, first_total: int | None) -> None:
+    replies = iter([(invalid, first_total), ('{"score":0.9,"reason":"ok"}', 120)])
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        content, total = next(replies)
+        usage = {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": total}
+        return httpx.Response(
+            200,
+            json={
+                "id": "completion",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "example",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
+                ],
+                "usage": usage if total is not None else None,
+            },
+        )
+
+    with OpenAI(api_key="test", http_client=httpx.Client(transport=httpx.MockTransport(respond))) as client:
+        judge = openai_judge(model="example", client=client, input_usd_per_million=2, output_usd_per_million=8)
+        session = JudgeSession(judge, JudgeOptions(max_attempts=2))
+        assert session.call("score", _request()).score == 0.9
+
+    failed, completed = session.calls[0].provenance.attempts
+    assert failed.failure is not None and failed.failure.code == "invalid_structured_output"
+    assert completed.status is ProviderAttemptStatus.COMPLETED
+    budget = CostBudget(0.01)
+    budget.charge(session.calls)
+    if first_total == 120:
+        assert failed.usage is not None and failed.usage.total_tokens == 120
+        assert budget.spent == pytest.approx(0.00072)
+        assert not budget.unverifiable()
+    else:
+        assert failed.usage is None
+        assert budget.spent == pytest.approx(0.00036)
+        assert budget.unverifiable()

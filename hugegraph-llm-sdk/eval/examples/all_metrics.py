@@ -41,6 +41,7 @@ from hugegraph_llm_eval import (
     ContextRelevancyEvaluator,
     EvaluationInput,
     EvaluationOptions,
+    EvaluationRecordStatus,
     EvaluationResult,
     EvidenceRecallEvaluator,
     FactualCorrectnessEvaluator,
@@ -127,7 +128,7 @@ def main() -> None:
     store = InMemoryArtifactStore()
 
     retrieval = _retrieval_input(store)
-    _report(
+    success = _report(
         "retrieval",
         evaluate(
             [
@@ -168,7 +169,7 @@ def main() -> None:
         ),
     )
 
-    _report(
+    success &= _report(
         "answers",
         evaluate(
             [
@@ -217,7 +218,7 @@ def main() -> None:
         ),
     )
 
-    _report(
+    success &= _report(
         "graph review",
         evaluate(
             [
@@ -247,7 +248,7 @@ def main() -> None:
         source_text=" ".join(CONTEXTS),
         schema=SCHEMA,
     )
-    _report(
+    success &= _report(
         "graph extraction",
         evaluate(
             [
@@ -271,12 +272,17 @@ def main() -> None:
         ),
     )
 
+    samples = [retrieval, _retrieval_input(store, question="Which service issues tokens?")]
     batch = evaluate_many(
         [MRREvaluator(RetrievalArtifactMaterializer(store), clock=utc_now)],
-        [retrieval, _retrieval_input(store, question="Which service issues tokens?")],
+        samples,
         options=EvaluationOptions(request_key="batch", max_samples=2, max_concurrency=2),
     )
     print(f"batch: {len(batch)} samples, statuses={[result.status.value for result in batch]}")
+    for index, result in enumerate(batch, start=1):
+        success &= _report(f"batch sample {index}", result)
+    if not success or len(batch) != len(samples):
+        raise SystemExit(1)
 
 
 def _judge():
@@ -315,16 +321,22 @@ def _content(name: str, text: str = "") -> JudgeContent:
     )
 
 
-def _report(title: str, result: EvaluationResult) -> None:
+def _report(title: str, result: EvaluationResult) -> bool:
+    success = result.succeeded and bool(result.records)
     print(f"{title}: {result.status.value}")
     for record in result.records:
         measurements = ", ".join(f"{item.name}={item.value}" for item in record.measurements)
         print(f"  {record.invocation_key:<28} {record.status.value:<13} {measurements}")
         if record.failure is not None:
+            success = False
             print(f"    failure {record.failure.code}: {record.failure.message}")
+        elif record.status is EvaluationRecordStatus.COMPLETED and not record.measurements:
+            success = False
+            print("    completed without measurements")
         for finding in record.findings:
             print(f"    {finding.code}: {finding.message}")
     print()
+    return success
 
 
 if __name__ == "__main__":

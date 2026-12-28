@@ -22,6 +22,8 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
+
 SRC = Path(__file__).resolve().parents[1] / "src"
 if not os.environ.get("HUGEGRAPH_LLM_EVAL_TEST_INSTALLED") and str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
@@ -148,6 +150,13 @@ def test_recall_hit_and_mrr_preserve_normalization_and_rank_semantics() -> None:
         "hit_all@3": 1.0,
     }
     assert _measurements(drafts[2]) == {"mrr": 1.0}
+
+
+@pytest.mark.parametrize("evaluator", [RecallAtKEvaluator, HitAtKEvaluator])
+@pytest.mark.parametrize("k_values", [(), (0,), (-1,), (1, 1), (1.5,), (True,)])
+def test_top_k_rejects_invalid_cutoffs(evaluator, k_values) -> None:
+    with pytest.raises(ValueError, match="nonempty sequence of unique positive integers"):
+        evaluator(RetrievalArtifactMaterializer(_store()), k_values=k_values, clock=lambda: NOW)
 
 
 def test_empty_gold_is_a_completed_zero_measurement_not_missing() -> None:

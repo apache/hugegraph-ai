@@ -61,8 +61,6 @@ class _RankingEvaluator:
         clock: Callable[[], datetime],
         k_values: tuple[int, ...] = (),
     ) -> None:
-        if k_values and (any(value <= 0 for value in k_values) or len(k_values) != len(set(k_values))):
-            raise ValueError("k_values must contain unique positive integers")
         self._materializer = materializer
         self._spec = spec
         self._clock = clock
@@ -147,7 +145,7 @@ class RecallAtKEvaluator(_RankingEvaluator):
                 _recall_scores,
             ),
             clock=clock,
-            k_values=k_values,
+            k_values=_validate_cutoffs(k_values),
         )
 
 
@@ -168,7 +166,7 @@ class HitAtKEvaluator(_RankingEvaluator):
                 _hit_scores,
             ),
             clock=clock,
-            k_values=k_values,
+            k_values=_validate_cutoffs(k_values),
         )
 
 
@@ -184,6 +182,16 @@ class MRREvaluator(_RankingEvaluator):
             ),
             clock=clock,
         )
+
+
+def _validate_cutoffs(k_values: tuple[int, ...]) -> tuple[int, ...]:
+    if (
+        not k_values
+        or any(not isinstance(k, int) or isinstance(k, bool) or k <= 0 for k in k_values)
+        or len(k_values) != len(set(k_values))
+    ):
+        raise ValueError("k_values must be a nonempty sequence of unique positive integers")
+    return k_values
 
 
 def _normalize(value: str) -> str:

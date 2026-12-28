@@ -92,8 +92,11 @@ EVAL_JUDGE_MODEL=<model> EVAL_JUDGE_API_KEY=<key> python examples/all_metrics.py
 | Group | Metrics |
 | --- | --- |
 | Retrieval | `recall@k`, `hit@k` (any/all), `MRR`, context precision, context relevancy, context entity recall, evidence recall |
-| Answers | ROUGE-L (English and Chinese), answer correctness, factual correctness, faithfulness, noise sensitivity |
+| Answers | ROUGE-L (English sample), answer correctness, factual correctness, faithfulness, noise sensitivity |
 | Graph extraction | entity extraction precision/recall/F1, relation extraction precision, recall and F1, schema validity, graph faithfulness |
+
+ROUGE-L also supports Chinese via `answer_input(..., language="zh")`.
+For Recall@K and Hit@K, provide a nonempty sequence of distinct positive integer cutoffs.
 
 Entity and relation scores compare the candidate graph against a reference graph and
 match semantically: equivalent names may match despite label or property differences,

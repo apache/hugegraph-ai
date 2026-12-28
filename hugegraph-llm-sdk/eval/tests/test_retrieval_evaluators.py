@@ -315,6 +315,41 @@ def test_context_entity_and_evidence_recall_keep_semantic_item_reasons(tmp_path:
     assert evidence.findings[1].message == "B is missing"
 
 
+@pytest.mark.parametrize(
+    ("evidence", "contexts"),
+    [((), ()), ((), ("A retrieved passage",)), (("A required fact",), ())],
+)
+def test_evidence_recall_without_a_comparison(evidence, contexts) -> None:
+    store = _store()
+    judge = ScriptedJudge(())
+    sample = retrieval_input(
+        store,
+        candidate_doc_ids=(),
+        reference_doc_ids=(),
+        question="What is mentioned?",
+        candidate_contexts=contexts,
+        reference_evidence=evidence,
+    )
+
+    record = EvidenceRecallEvaluator(
+        RetrievalArtifactMaterializer(store),
+        judge=judge,
+        prompt=_content("evidence_recall_prompt"),
+        rubric=_content("evidence_recall_rubric"),
+        clock=lambda: NOW,
+    ).evaluate(sample, _context())
+
+    assert not judge.requests
+    assert not record.judge_calls
+    if evidence:
+        assert record.status is EvaluationRecordStatus.COMPLETED
+        assert _measurements(record) == {"evidence_recall_llm": 0.0}
+        assert [finding.code for finding in record.findings] == ["evidence_recall.missing"]
+    else:
+        assert record.status is EvaluationRecordStatus.NOT_APPLICABLE
+        assert not record.measurements
+
+
 def test_missing_context_verdict_is_failed_provider_output(tmp_path: Path) -> None:
     """test_missing_context_verdict_is_failed_provider_output."""
     store = _store()

@@ -108,6 +108,8 @@ source text.
 
 ### Scoring boundaries
 
+- Semantic matching returns `not_applicable` when both graphs lack the item being evaluated, such as triples in two edge-free graphs.
+  If only one graph has items of that kind, precision, recall and F1 are zero. Neither case requires a judge.
 - Semantic entity/triple judges propose every valid candidate/reference pair in
   each bounded candidate/reference window, including alternatives for the same
   item. A reference with no match in that window gets one null verdict. The
@@ -125,6 +127,8 @@ source text.
   Primary-key values retain their case and JSON type. An explicit endpoint label
   disambiguates equal names; without it, a name must resolve to exactly one type.
   Invalid graphs produce findings rather than failing input construction.
+- Evidence recall returns `not_applicable` without reference evidence. With reference evidence and no retrieved contexts, recall is zero.
+  Both cases skip the judge.
 - Context entity recall freezes an entity inventory before judging coverage.
   Supply `reference_entities` to `retrieval_input` for an authoritative denominator;
   otherwise a separate extraction call sees only the reference answer, not the
@@ -135,10 +139,9 @@ source text.
   Model-extracted inventories can still omit entities; fixing the inventory does
   not turn an LLM extraction into ground truth. Entity text is retained in findings.
 - Judged answer metrics treat `references` as cumulative reference content.
-  ROUGE-L selects the best lexical reference. A blank candidate scores 1 when
-  any reference is blank after trimming and 0 otherwise. For alternative correct
-  answers, evaluate the alternatives separately and choose an aggregation in the
-  calling application.
+  ROUGE-L selects the best lexical reference. Chinese scoring excludes whitespace tokens from the comparison.
+  A blank candidate scores 1 when any reference is blank after trimming and 0 otherwise.
+  For alternative correct answers, evaluate each alternative separately and choose an aggregation in the calling application.
 - Answer faithfulness returns `not_applicable` when a nonblank answer yields no claims during decomposition.
   Answer correctness also returns `not_applicable` if at least one text is nonblank but neither side yields a claim.
 - Factual correctness uses the harmonic mean of candidate precision and reference

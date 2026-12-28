@@ -279,6 +279,7 @@ class EvidenceRecallEvaluator(JudgedRetrievalEvaluator):
             rubric=rubric,
             clock=clock,
             batching=batching,
+            implementation={"empty_reference_evidence": "not_applicable"},
         )
 
     def evaluate(self, evaluation_input: EvaluationInput, context: EvaluationContext) -> EvaluationRecordDraft:
@@ -287,9 +288,9 @@ class EvidenceRecallEvaluator(JudgedRetrievalEvaluator):
             return value
         session = self.session(context)
         evidence = value.reference.evidence
-        artifact = subject(evaluation_input, "retrieval_reference")
         if not evidence:
-            return self.completed(ratio("evidence_recall_llm", 1), (), "no reference evidence", session)
+            return self.not_applicable_record("reference evidence is empty", session)
+        artifact = subject(evaluation_input, "retrieval_reference")
         if not value.candidate.contexts:
             findings = tuple(
                 _finding(EvidenceVerdict(evidence_index=index, attributed=False, reason="no contexts"), artifact)

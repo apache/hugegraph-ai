@@ -71,7 +71,7 @@ class _LexicalEvaluator:
         self._clock = clock
         self.descriptor = EvaluatorDescriptor(
             evaluator=spec.evaluator,
-            implementation_digest=canonical_digest({"algorithm": spec.algorithm, "version": 3}),
+            implementation_digest=canonical_digest({"algorithm": spec.algorithm, "version": 4}),
             input_schema=ANSWER_COMPARISON_INPUT_SCHEMA,
             output_schema=SchemaRef(namespace="answer", name=f"{spec.algorithm}_record", version=1),
         )

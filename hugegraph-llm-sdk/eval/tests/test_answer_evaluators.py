@@ -227,6 +227,28 @@ def test_chinese_rouge_keeps_non_ascii_text(tmp_path: Path) -> None:
     assert 0 < _measurements(draft)["rouge_l_f1"] <= 1
 
 
+@requires_rouge
+@pytest.mark.parametrize(
+    ("candidate", "reference", "expected"),
+    [
+        ("HugeGraph 支持 Gremlin", "Neo4j 支持 Cypher", 0.3333),
+        ("甲 乙", "丙 丁", 0.0),
+    ],
+)
+def test_chinese_rouge_excludes_whitespace_tokens(candidate: str, reference: str, expected: float) -> None:
+    store = _store()
+    record = RougeLEvaluator(AnswerArtifactMaterializer(store), clock=lambda: NOW).evaluate(
+        _input(store, candidate=candidate, references=(reference,), language="zh"),
+        _context(),
+    )
+
+    assert _measurements(record) == {
+        "rouge_l_precision": expected,
+        "rouge_l_recall": expected,
+        "rouge_l_f1": expected,
+    }
+
+
 def test_answer_correctness_skips_classification_when_no_claims_were_extracted() -> None:
     store = _store()
     judge = ScriptedJudge((_claims(), _claims(), CorrectnessOutput(matches=(), false_positives=(), false_negatives=())))

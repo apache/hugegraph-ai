@@ -134,7 +134,7 @@ def tokenize(text: str, language: str = "en", stem: bool = False) -> list[str]:
     if language == "zh":
         import jieba  # type: ignore[import-untyped]
 
-        return list(jieba.cut(normalize_answer(text, language)))
+        return [token for token in jieba.cut(normalize_answer(text, language)) if token.strip()]
 
     tokens = normalize_answer(text, language).split()
     if stem:

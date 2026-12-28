@@ -173,7 +173,7 @@ class _SemanticGraphEvaluator:
             implementation_digest=canonical_digest(
                 {
                     "algorithm": f"graph-semantic-{spec.kind}",
-                    "version": 9,
+                    "version": 10,
                     "matching": "two-sided-window-alternative-pairs-global-one-to-one",
                     "matching_strategy": matching_strategy,
                     "batching": self._batching.model_dump(mode="json"),
@@ -203,6 +203,16 @@ class _SemanticGraphEvaluator:
             )
         candidate = _items(value.candidate, self._spec.kind)
         reference = _items(value.reference, self._spec.kind)
+        if not candidate and not reference:
+            return EvaluationRecordDraft(
+                invocation_key=self.invocation_key,
+                evaluator=self.descriptor.evaluator,
+                status=EvaluationRecordStatus.NOT_APPLICABLE,
+                reason=f"Neither graph contains items for {self._spec.kind} matching",
+                attempts=0,
+                latency_ms=0,
+                created_at=self._clock(),
+            )
         if not candidate or not reference:
             return self._completed(evaluation_input, candidate, reference, [], ())
         batch_results = self._run_batches(

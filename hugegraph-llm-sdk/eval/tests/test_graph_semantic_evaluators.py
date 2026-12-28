@@ -440,6 +440,30 @@ def test_semantic_match_uses_global_candidate_indices_across_batches(tmp_path) -
     assert '"candidate_index":256' in second_request
 
 
+@pytest.mark.parametrize(
+    ("evaluator_type", "vertices"),
+    [(SemanticEntityEvaluator, []), (SemanticTripleEvaluator, [{"label": "Person", "name": "Alice"}])],
+)
+def test_semantic_matching_skips_item_kinds_absent_from_both_graphs(evaluator_type, vertices) -> None:
+    store = _store()
+    judge = ScriptedJudge(())
+    graph = {"vertices": vertices, "edges": []}
+    evaluator = evaluator_type(
+        GraphArtifactMaterializer(store),
+        judge=judge,
+        prompt=_content("semantic_prompt", "Match equivalent graph items."),
+        rubric=_content("semantic_rubric", "Labels and meaning must agree."),
+        clock=lambda: NOW,
+    )
+
+    record = evaluator.evaluate(_extraction_input(store, candidate_payload=graph, reference_payload=graph), _context())
+
+    assert record.status is EvaluationRecordStatus.NOT_APPLICABLE
+    assert not record.measurements
+    assert not record.judge_calls
+    assert not judge.requests
+
+
 def test_empty_candidate_skips_the_paid_judge_call() -> None:
     """An empty candidate window makes the score deterministic; no judge is needed."""
     _, reference = _graphs()

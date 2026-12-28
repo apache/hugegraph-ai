@@ -32,7 +32,7 @@ from ontogeny.action.models import OutboxRow, RevisionRow
 from ontogeny.agent.models import AgentSessionRow, AgentStepRow
 from ontogeny.config import Settings
 from ontogeny.core import load_package
-from ontogeny.core.models import FunctionExecution
+from ontogeny.core.models import FunctionExecution, Rule
 from ontogeny.demo import seed_from_package
 from ontogeny.service import ServiceContext
 
@@ -222,6 +222,31 @@ class TestAgentEval:
         assert case["replay"] == ["not_found", "revision_conflict"]
         assert case["ok"], case
         assert report["passed"]
+
+    async def test_replay_expression_error_does_not_prove_idempotency(self, sc):
+        candidate = load_package(sc.package_root)
+        plugin = candidate.find("AgentPlugin", "product-copilot").spec
+        plugin.principal.Role.append("fab")
+        tool = "act_retract_wafer_test"
+        plugin.tools.allow.append(tool)
+        plugin.approval.auto_actions.append(tool)
+        # The first run archives the target. On replay the rule cannot evaluate its quantity.
+        retract = candidate.find("Action", "retract-wafer-test")
+        retract.spec.rules.append(Rule(expr="target.tested_qty * 1 >= 0"))
+
+        suite = sc.compiled.eval_suites["planning-suite"].model_copy(deep=True)
+        suite.spec.agents[0].script = [
+            {"tool": tool, "args": {"target_id": "WT-501", "parameters": {"reason": "duplicate"}}}
+        ]
+        suite.spec.agents[0].expect.outcomes = ["ok"]
+        async with sc.sessionmaker() as s:
+            report = await sc.eval_runner.run(s, suite, candidate_pkg=candidate)
+        case = report["cases"][0]
+        assert case["outcomes"] == ["ok"], case
+        assert case["replay"] == ["expr_error"]
+        assert not case["ok"]
+        assert not report["passed"]
+        assert "unexpected replay outcome" in case["error"]
 
     async def test_scripted_replay_detects_double_apply(self, sc):
         suite = sc.compiled.eval_suites["planning-suite"]

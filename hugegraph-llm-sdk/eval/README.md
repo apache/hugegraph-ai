@@ -258,9 +258,9 @@ skip extraction. Empty and omitted inventories are intentionally distinct.
 
 ## Judge-based metrics with a real model
 
-Any OpenAI-compatible endpoint works. `openai_judge` builds the transport, and
-`max_attempts` bounds provider attempts per Judge call. Multi-step metrics can
-make several Judge calls:
+Install the `openai` extra to let `openai_judge` build the client.
+With an injected client implementing `chat.completions.parse`, the base package can handle responses and timeouts without that extra.
+`max_attempts` bounds provider attempts per Judge call. Multi-step metrics can make several Judge calls.
 
 ```python
 from hugegraph_llm_eval import (

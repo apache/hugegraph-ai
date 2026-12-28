@@ -17,18 +17,17 @@
 
 """Provider-neutral Judge contract and OpenAI-compatible adapter behavior."""
 
+import sys
 import traceback
 from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
-
-pytest.importorskip("openai", reason="install hugegraph-llm-eval[openai] to run provider contracts")
 from fakes import NOW
-from openai import LengthFinishReasonError
 from pydantic import Field, ValidationError
 from test_concurrency import _judge_call
 
+from hugegraph_llm_eval import openai_judge
 from hugegraph_llm_eval.contracts.base import StrictModel
 from hugegraph_llm_eval.contracts.domain.evaluation import (
     EvaluationRecordDraft,
@@ -80,8 +79,8 @@ class FakeCompletions:
 
 
 def test_sdk_length_finish_error_is_typed_as_retryable_truncation() -> None:
-    """test_sdk_length_finish_error_is_typed_as_retryable_truncation."""
-    detail = classify_exception(LengthFinishReasonError(completion=_response()))  # type: ignore[arg-type]
+    sdk = pytest.importorskip("openai", reason="requires the OpenAI SDK exception type")
+    detail = classify_exception(sdk.LengthFinishReasonError(completion=_response()))  # type: ignore[arg-type]
 
     assert detail.category is FailureCategory.INVALID_PROVIDER_OUTPUT
     assert detail.code == "truncated_output"
@@ -201,6 +200,21 @@ def test_openai_compatible_judge_returns_typed_output_and_complete_provenance() 
     assert messages[0]["role"] == "system"
     assert "Return only valid JSON matching this JSON Schema" in messages[0]["content"]
     assert '"score"' in messages[0]["content"]
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "retryable"),
+    [(TimeoutError(), "provider_timeout", True), (RuntimeError(), "provider_transport_error", False)],
+)
+def test_injected_client_errors_without_sdk(monkeypatch, error, code, retryable) -> None:
+    monkeypatch.setitem(sys.modules, "openai", None)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions(error)))
+    judge = openai_judge(model="test", client=client)
+    with pytest.raises(JudgeCallError) as caught:
+        judge.judge(_request(), JudgeOptions(max_attempts=1))
+    assert caught.value.failure.code == code
+    assert caught.value.failure.retryable is retryable
+    assert len(caught.value.provenance.attempts) == 1
 
 
 def test_transient_error_retries_and_preserves_failed_attempt() -> None:

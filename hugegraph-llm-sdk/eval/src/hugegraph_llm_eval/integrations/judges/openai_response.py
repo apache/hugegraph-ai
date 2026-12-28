@@ -18,7 +18,7 @@
 """Validate and classify OpenAI-compatible structured responses."""
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Protocol
+from typing import Protocol
 
 from pydantic import BaseModel, ValidationError
 
@@ -27,16 +27,14 @@ from hugegraph_llm_eval.contracts.errors import FailureCategory, FailureDetail
 from hugegraph_llm_eval.evaluation.judges.base import JudgeRequest, OutputT
 from hugegraph_llm_eval.integrations.judges.attempts import AttemptFailureError, AttemptOutcome, failure
 
-if TYPE_CHECKING:
-    pass
 
-
-def _openai():
+def _optional_sdk():
     try:
         import openai
-    except ImportError as exc:
-        msg = "the OpenAI judge transport requires the 'openai' extra: pip install hugegraph-llm-eval[openai]"
-        raise ImportError(msg) from exc
+    except ModuleNotFoundError as exc:
+        if exc.name != "openai":
+            raise
+        return None
     return openai
 
 
@@ -94,7 +92,8 @@ def exception_usage(
     """Retain billed usage even when a structured response was rejected."""
     if isinstance(error, AttemptFailureError):
         return error.usage
-    if isinstance(error, _openai().LengthFinishReasonError):
+    provider = _optional_sdk()
+    if provider is not None and isinstance(error, provider.LengthFinishReasonError):
         try:
             return usage_factory(error.completion.usage)
         except (AttributeError, TypeError, ValueError, AttemptFailureError):
@@ -117,13 +116,15 @@ def _structured_output(request: JudgeRequest[OutputT], choice: _ResponseChoice) 
 
 
 def classify_exception(error: Exception) -> FailureDetail:
-    provider = _openai()
-    if isinstance(error, provider.LengthFinishReasonError):
-        return failure(FailureCategory.INVALID_PROVIDER_OUTPUT, "truncated_output", True)
     if isinstance(error, ValidationError):
         return failure(FailureCategory.INVALID_PROVIDER_OUTPUT, "invalid_structured_output", True)
-    if isinstance(error, (provider.APITimeoutError, TimeoutError)):
+    provider = _optional_sdk()
+    if isinstance(error, TimeoutError) or (provider is not None and isinstance(error, provider.APITimeoutError)):
         return failure(FailureCategory.TIMEOUT, "provider_timeout", True)
+    if provider is None:
+        return _transport_failure()
+    if isinstance(error, provider.LengthFinishReasonError):
+        return failure(FailureCategory.INVALID_PROVIDER_OUTPUT, "truncated_output", True)
     if isinstance(error, provider.RateLimitError):
         return failure(FailureCategory.PROVIDER_RATE_LIMIT, "provider_rate_limit", True)
     if isinstance(error, (provider.APIConnectionError, provider.InternalServerError)):
@@ -140,4 +141,8 @@ def classify_exception(error: Exception) -> FailureDetail:
         return failure(FailureCategory.PROVIDER_UNAVAILABLE, "provider_request_rejected", False)
     if isinstance(error, provider.APIStatusError):
         return failure(FailureCategory.PROVIDER_UNAVAILABLE, "provider_http_error", error.status_code >= 500)
+    return _transport_failure()
+
+
+def _transport_failure() -> FailureDetail:
     return failure(FailureCategory.PROVIDER_UNAVAILABLE, "provider_transport_error", False)

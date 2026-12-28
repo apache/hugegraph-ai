@@ -17,6 +17,8 @@
 
 """Sample builders hide artifact plumbing without weakening the typed inputs."""
 
+import pytest
+
 from hugegraph_llm_eval import (
     answer_input,
     graph_extraction_input,
@@ -24,8 +26,12 @@ from hugegraph_llm_eval import (
     retrieval_input,
 )
 from hugegraph_llm_eval.artifacts.memory import InMemoryArtifactStore
-from hugegraph_llm_eval.integrations.answer.materializers import AnswerArtifactMaterializer
-from hugegraph_llm_eval.integrations.graph_extraction.materializers import GraphArtifactMaterializer
+from hugegraph_llm_eval.contracts.domain.evaluation import EvaluationInput, EvaluationSubject
+from hugegraph_llm_eval.integrations.answer.materializers import AnswerArtifactMaterializer, AnswerMaterializationError
+from hugegraph_llm_eval.integrations.graph_extraction.materializers import (
+    GraphArtifactMaterializer,
+    GraphMaterializationError,
+)
 from hugegraph_llm_eval.integrations.retrieval.materializers import RetrievalArtifactMaterializer
 
 CANDIDATE = {
@@ -124,3 +130,39 @@ def test_graph_extraction_input_materializes() -> None:
 
     assert materialized.candidate == materialized.reference
     assert materialized.source_text == "Alice knows GraphQL."
+
+
+def test_extraction_rejects_swapped_graph_roles() -> None:
+    store = _store()
+    sample = graph_extraction_input(store, candidate=CANDIDATE, reference={}, source_text="Alice.", schema=SCHEMA)
+    artifacts = {item.port.value: item.artifact for item in sample.subjects}
+    artifacts["reference_graph"], artifacts["candidate_graph"] = (
+        artifacts["candidate_graph"],
+        artifacts["reference_graph"],
+    )
+    swapped = EvaluationInput.create(
+        schema_ref=sample.schema_ref,
+        subjects=tuple(
+            EvaluationSubject(port=item.port, artifact=artifacts[item.port.value]) for item in sample.subjects
+        ),
+    )
+    with pytest.raises(GraphMaterializationError, match="schema"):
+        GraphArtifactMaterializer(store).extraction(swapped)
+
+
+def test_missing_answer_is_an_input_error() -> None:
+    sample = answer_input(_store(), question="Where?", answer="Paris", references=("Paris",))
+    with pytest.raises(AnswerMaterializationError, match="missing"):
+        AnswerArtifactMaterializer(_store()).comparison(sample)
+
+
+@pytest.mark.parametrize("missing", ("candidate_graph", "source_text"))
+def test_missing_graph_data_is_an_input_error(missing: str) -> None:
+    source = _store()
+    sample = graph_review_input(source, candidate=CANDIDATE, source_text="Alice.", schema=SCHEMA)
+    restored = _store()
+    for item in sample.subjects:
+        if item.port.value != missing:
+            restored.put(source.read(item.artifact), item.artifact.descriptor)
+    with pytest.raises(GraphMaterializationError, match="missing"):
+        GraphArtifactMaterializer(restored).review(sample)

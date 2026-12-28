@@ -227,6 +227,22 @@ def test_chinese_rouge_keeps_non_ascii_text(tmp_path: Path) -> None:
     assert 0 < _measurements(draft)["rouge_l_f1"] <= 1
 
 
+def test_answer_correctness_skips_classification_when_no_claims_were_extracted() -> None:
+    store = _store()
+    judge = ScriptedJudge((_claims(), _claims(), CorrectnessOutput(matches=(), false_positives=(), false_negatives=())))
+    draft = AnswerCorrectnessEvaluator(
+        AnswerArtifactMaterializer(store),
+        judge=judge,
+        prompt=_content("answer_correctness_prompt"),
+        rubric=_content("answer_correctness_rubric"),
+        clock=lambda: NOW,
+    ).evaluate(_input(store), _context())
+
+    assert draft.status is EvaluationRecordStatus.NOT_APPLICABLE
+    assert draft.measurements == ()
+    assert [call.call_key for call in draft.judge_calls] == ["decompose_candidate", "decompose_reference"]
+
+
 def test_answer_correctness_preserves_matches_false_positives_and_false_negatives(tmp_path: Path) -> None:
     """test_answer_correctness_preserves_matches_false_positives_and_false_negatives."""
     store = _store()
@@ -397,6 +413,40 @@ def test_answer_faithfulness_keeps_every_claim_verdict(tmp_path: Path) -> None:
         "Paris is the capital",
         "France is in Europe",
     ]
+
+
+@pytest.mark.parametrize("candidate", ("The Moon is made of cheese.", "Thank you!"))
+def test_answer_faithfulness_has_no_score_when_no_claims_are_extracted(candidate: str) -> None:
+    store = _store()
+    judge = ScriptedJudge((_claims(),))
+    draft = FaithfulnessEvaluator(
+        AnswerArtifactMaterializer(store),
+        judge=judge,
+        prompt=_content("faithfulness_prompt"),
+        rubric=_content("faithfulness_rubric"),
+        clock=lambda: NOW,
+    ).evaluate(_input(store, candidate=candidate, contexts=("The Moon has a rocky surface.",)), _context())
+
+    assert draft.status is EvaluationRecordStatus.NOT_APPLICABLE
+    assert draft.measurements == ()
+    assert draft.reason == "faithfulness requires at least one extracted answer claim"
+    assert [call.call_key for call in draft.judge_calls] == ["decompose_answer"]
+
+
+@pytest.mark.parametrize(("contexts", "score"), ((("Paris is in France",), 1.0), ((), 0.0)))
+def test_answer_faithfulness_preserves_blank_answer_scores(contexts: tuple[str, ...], score: float) -> None:
+    store = _store()
+    draft = FaithfulnessEvaluator(
+        AnswerArtifactMaterializer(store),
+        judge=ScriptedJudge(()),
+        prompt=_content("faithfulness_prompt"),
+        rubric=_content("faithfulness_rubric"),
+        clock=lambda: NOW,
+    ).evaluate(_input(store, candidate="  ", contexts=contexts), _context())
+
+    assert draft.status is EvaluationRecordStatus.COMPLETED
+    assert _measurements(draft) == {"faithfulness": score}
+    assert draft.judge_calls == ()
 
 
 def test_noise_sensitivity_attributes_wrong_claim_to_relevant_context(tmp_path: Path) -> None:

@@ -113,6 +113,12 @@ class AnswerCorrectnessEvaluator(JudgedAnswerEvaluator):
         try:
             candidate = decompose(self, session, "decompose_candidate", value.source.question, value.candidate.text)
             reference = decompose(self, session, "decompose_reference", value.source.question, reference_text(value))
+            if (
+                not candidate
+                and not reference
+                and (value.candidate.text.strip() or any(text.strip() for text in value.reference.answers))
+            ):
+                return self.not_applicable("answer correctness requires at least one extracted claim", session)
             output = session.call(
                 "classify_claims",
                 self.request_for_task(

@@ -96,6 +96,8 @@ class FaithfulnessEvaluator(JudgedAnswerEvaluator):
             return self.completed((_ratio("faithfulness", 1),), (), "empty answer has no unsupported claims", session)
         try:
             claims = decompose(self, session, "decompose_answer", value.source.question, value.candidate.text)
+            if not claims:
+                return self.not_applicable("faithfulness requires at least one extracted answer claim", session)
             verdicts = verify(self, session, "verify_answer", claims, "\n\n".join(value.source.contexts))
         except (JudgeCallError, BatchInputError, BatchOutputError) as exc:
             return self.judge_failure(exc, session)
@@ -108,7 +110,7 @@ class FaithfulnessEvaluator(JudgedAnswerEvaluator):
             )
         ordered = ordered_verdicts(verdicts)
         supported = sum(item.entailed for item in ordered)
-        score = supported / len(ordered) if ordered else 1.0
+        score = supported / len(ordered)
         artifact = _subject(evaluation_input, "answer_candidate")
         findings = tuple(_faithfulness_finding(item, artifact, claims) for item in ordered)
         return self.completed(

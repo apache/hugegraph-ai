@@ -97,6 +97,7 @@ EVAL_JUDGE_MODEL=<model> EVAL_JUDGE_API_KEY=<key> python examples/all_metrics.py
 
 ROUGE-L also supports Chinese via `answer_input(..., language="zh")`.
 For Recall@K and Hit@K, provide a nonempty sequence of distinct positive integer cutoffs.
+Recall@K, Hit@K and MRR ignore blank reference IDs. A blank candidate ID occupies its original rank and cannot match a document.
 
 Entity and relation scores compare the candidate graph against a reference graph and
 match semantically: equivalent names may match despite label or property differences,
@@ -130,6 +131,7 @@ source text.
   retrieved contexts. Coverage must return every inventory item unchanged, including
   missing entities. Omitted, renamed or out-of-window items fail the metric rather
   than inflate recall. An empty inventory is `not_applicable`, not a perfect score.
+  With a nonempty inventory and no retrieved contexts, recall is zero and the coverage judge is skipped.
   Model-extracted inventories can still omit entities; fixing the inventory does
   not turn an LLM extraction into ground truth. Entity text is retained in findings.
 - Judged answer metrics treat `references` as cumulative reference content.
@@ -137,6 +139,8 @@ source text.
   any reference is blank after trimming and 0 otherwise. For alternative correct
   answers, evaluate the alternatives separately and choose an aggregation in the
   calling application.
+- Answer faithfulness returns `not_applicable` when a nonblank answer yields no claims during decomposition.
+  Answer correctness also returns `not_applicable` if at least one text is nonblank but neither side yields a claim.
 - Factual correctness uses the harmonic mean of candidate precision and reference
   recall. Precision is the fraction of candidate claims supported by the reference.
   Recall is the fraction of reference claims covered by the candidate. The score
@@ -375,6 +379,9 @@ What to know before using them:
 | `retrieval_input` | candidate and reference doc ids, optional question for ranking | recall@k, hit@k, MRR, context precision/relevancy, entity and evidence recall |
 | `graph_review_input` | candidate graph + source text + schema | schema validity, graph faithfulness |
 | `graph_extraction_input` | candidate + reference + source + schema | entity/relation extraction precision, recall and F1, schema validity, graph faithfulness |
+
+For manually assembled graph inputs, use version 1 of the `graph` schemas `candidate_graph`, `reference_graph` and `graph_schema` on their matching ports.
+Use version 1 of `document.source_text` for source text. Candidate and reference graphs can have identical content and still require distinct role descriptors.
 
 For ranking metrics, `retrieval_input` needs only document ids. Judge-based
 retrieval metrics require a non-empty question and reject a missing question

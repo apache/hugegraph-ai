@@ -70,7 +70,7 @@ class _RankingEvaluator:
             implementation_digest=canonical_digest(
                 {
                     "algorithm": spec.algorithm,
-                    "version": 2,
+                    "version": 3,
                     "k_values": list(k_values),
                     "question_required": False,
                 }
@@ -194,15 +194,15 @@ def _validate_cutoffs(k_values: tuple[int, ...]) -> tuple[int, ...]:
     return k_values
 
 
-def _normalize(value: str) -> str:
-    return normalize_doc_id(value)
+def _reference_doc_ids(materialized: RetrievalComparisonInput) -> set[str]:
+    return set(map(normalize_doc_id, materialized.reference.doc_ids)) - {""}
 
 
 def _recall_scores(materialized: RetrievalComparisonInput, k_values: tuple[int, ...]) -> Mapping[str, float]:
-    gold = {_normalize(value) for value in materialized.reference.doc_ids}
+    gold = _reference_doc_ids(materialized)
     return {
         f"recall@{k}": round(
-            len({_normalize(value) for value in materialized.candidate.doc_ids[:k]} & gold) / len(gold), 4
+            len({normalize_doc_id(value) for value in materialized.candidate.doc_ids[:k]} & gold) / len(gold), 4
         )
         if gold
         else 0.0
@@ -211,10 +211,10 @@ def _recall_scores(materialized: RetrievalComparisonInput, k_values: tuple[int, 
 
 
 def _hit_scores(materialized: RetrievalComparisonInput, k_values: tuple[int, ...]) -> Mapping[str, float]:
-    gold = {_normalize(value) for value in materialized.reference.doc_ids}
+    gold = _reference_doc_ids(materialized)
     scores: dict[str, float] = {}
     for k in k_values:
-        selected = {_normalize(value) for value in materialized.candidate.doc_ids[:k]}
+        selected = {normalize_doc_id(value) for value in materialized.candidate.doc_ids[:k]}
         scores[f"hit_any@{k}"] = float(bool(gold and selected & gold))
         scores[f"hit_all@{k}"] = float(bool(gold and gold <= selected))
     return scores
@@ -222,8 +222,8 @@ def _hit_scores(materialized: RetrievalComparisonInput, k_values: tuple[int, ...
 
 def _mrr_scores(materialized: RetrievalComparisonInput, k_values: tuple[int, ...]) -> Mapping[str, float]:
     del k_values
-    gold = {_normalize(value) for value in materialized.reference.doc_ids}
+    gold = _reference_doc_ids(materialized)
     for rank, value in enumerate(materialized.candidate.doc_ids, start=1):
-        if _normalize(value) in gold:
+        if normalize_doc_id(value) in gold:
             return {"mrr": round(1 / rank, 4)}
     return {"mrr": 0.0}

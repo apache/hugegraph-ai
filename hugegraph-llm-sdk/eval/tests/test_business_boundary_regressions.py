@@ -112,7 +112,8 @@ def test_long_entity_and_reason_are_valid_individually_and_together():
     )
     sample = retrieval_input(
         store,
-        candidate_doc_ids=(),
+        candidate_doc_ids=("doc-1",),
+        candidate_contexts=("An unrelated passage.",),
         reference_doc_ids=(),
         question="Which entity?",
         reference_answer="e" * 4_000,

@@ -99,7 +99,20 @@ class GraphArtifactMaterializer:
             unexpected = sorted(actual_ports - expected_ports)
             msg = f"graph input has missing required ports {missing} and unexpected ports {unexpected}"
             raise GraphMaterializationError(msg)
+        for port, artifact in subjects.items():
+            namespace = "document" if port == "source_text" else "graph"
+            expected = SchemaRef(namespace=namespace, name=port, version=1)
+            if artifact.descriptor.schema_ref != expected:
+                raise GraphMaterializationError(f"{port} Artifact schema must be {expected}")
         return subjects
+
+    def _read(self, artifact: ArtifactRef) -> bytes:
+        try:
+            return self._artifacts.read(artifact)
+        except KeyError as exc:
+            raise GraphMaterializationError(
+                f"{artifact.descriptor.schema_ref.name} Artifact is missing from the store"
+            ) from exc
 
     def _json_model(
         self,
@@ -110,7 +123,7 @@ class GraphArtifactMaterializer:
             msg = "graph structured Artifact must use application/json"
             raise GraphMaterializationError(msg)
         try:
-            payload = json.loads(self._artifacts.read(artifact))
+            payload = json.loads(self._read(artifact))
             return model_type.model_validate(payload)
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             msg = "graph Artifact must contain valid JSON"
@@ -124,7 +137,7 @@ class GraphArtifactMaterializer:
             msg = "source text Artifact must use text/plain"
             raise GraphMaterializationError(msg)
         try:
-            return self._artifacts.read(artifact).decode("utf-8")
+            return self._read(artifact).decode("utf-8")
         except UnicodeDecodeError as exc:
             msg = "source text Artifact must contain UTF-8"
             raise GraphMaterializationError(msg) from exc

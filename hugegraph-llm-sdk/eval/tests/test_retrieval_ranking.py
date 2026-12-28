@@ -34,6 +34,7 @@ from hugegraph_llm_eval import (  # noqa: E402
     InMemoryArtifactStore,
     MRREvaluator,
     RecallAtKEvaluator,
+    retrieval_input,
 )
 from hugegraph_llm_eval.contracts.domain.artifacts import (  # noqa: E402
     ArtifactDescriptor,
@@ -181,3 +182,25 @@ def test_empty_gold_is_a_completed_zero_measurement_not_missing() -> None:
 
     assert draft.status is EvaluationRecordStatus.COMPLETED
     assert _measurements(draft) == {"recall@1": 0.0}
+
+
+@pytest.mark.parametrize(
+    ("gold", "recall_at_2", "mrr"),
+    [((" ", "\t"), 0.0, 0.0), (("\t", " DOC A "), 1.0, 0.5)],
+)
+def test_blank_doc_ids_do_not_match_or_shift_candidate_ranks(gold, recall_at_2, mrr) -> None:
+    store = _store()
+    sample = retrieval_input(store, candidate_doc_ids=(" ", "doc a"), reference_doc_ids=gold)
+    materializer = RetrievalArtifactMaterializer(store)
+    recall = RecallAtKEvaluator(materializer, k_values=(1, 2), clock=lambda: NOW)
+    hit = HitAtKEvaluator(materializer, k_values=(1, 2), clock=lambda: NOW)
+    reciprocal = MRREvaluator(materializer, clock=lambda: NOW)
+
+    assert _measurements(recall.evaluate(sample, _context())) == {"recall@1": 0.0, "recall@2": recall_at_2}
+    assert _measurements(hit.evaluate(sample, _context())) == {
+        "hit_any@1": 0.0,
+        "hit_all@1": 0.0,
+        "hit_any@2": recall_at_2,
+        "hit_all@2": recall_at_2,
+    }
+    assert _measurements(reciprocal.evaluate(sample, _context())) == {"mrr": mrr}

@@ -64,6 +64,7 @@ from hugegraph_llm_eval.integrations.retrieval.materializers import (
     RetrievalArtifactMaterializer,
     RetrievalMaterializationError,
 )
+from hugegraph_llm_eval.samples import retrieval_input
 
 NOW = datetime(2026, 7, 25, tzinfo=UTC)
 
@@ -336,3 +337,53 @@ def test_missing_context_verdict_is_failed_provider_output(tmp_path: Path) -> No
     assert draft.measurements == ()
     assert draft.failure is not None
     assert draft.failure.code == "incomplete_context_verdicts"
+
+
+@pytest.mark.parametrize("contexts", [(), ("", "  ")])
+@pytest.mark.parametrize(
+    ("supplied", "answer", "extracted", "status"),
+    [
+        (("Car",), "Car", None, EvaluationRecordStatus.COMPLETED),
+        (None, "Car", ("Car",), EvaluationRecordStatus.COMPLETED),
+        ((), "Car", None, EvaluationRecordStatus.NOT_APPLICABLE),
+        (None, " ", None, EvaluationRecordStatus.NOT_APPLICABLE),
+        (None, "No named entity", (), EvaluationRecordStatus.NOT_APPLICABLE),
+    ],
+)
+def test_context_entity_recall_without_contexts(supplied, answer, extracted, status, contexts) -> None:
+    store = _store()
+    responses = [ReferenceEntitiesOutput(entities=extracted)] if extracted is not None else []
+    responses.append(
+        ContextEntityRecallOutput(
+            has_reference_entities=True,
+            verdicts=(ContextEntityVerdict(entity_index=0, entity="Car", covered=True, reason="a model guess"),),
+        )
+    )
+    judge = ScriptedJudge(tuple(responses))
+    evaluator = ContextEntityRecallEvaluator(
+        RetrievalArtifactMaterializer(store),
+        judge=judge,
+        prompt=_content("entity_extraction_prompt"),
+        rubric=_content("entity_extraction_rubric"),
+        clock=lambda: NOW,
+    )
+    sample = retrieval_input(
+        store,
+        candidate_doc_ids=(),
+        reference_doc_ids=(),
+        question="What is mentioned?",
+        candidate_contexts=contexts,
+        reference_answer=answer,
+        reference_entities=supplied,
+    )
+
+    record = evaluator.evaluate(sample, _context())
+
+    assert record.status is status
+    assert len(judge.requests) == len(record.judge_calls) == int(extracted is not None)
+    if status is EvaluationRecordStatus.COMPLETED:
+        assert _measurements(record) == {"context_entity_recall_llm": 0.0}
+        assert [finding.code for finding in record.findings] == ["context_entity_recall.missing"]
+        assert record.findings[0].evidence[0].locator == ("entities[0]" if supplied else "answer.entity[0]")
+    else:
+        assert not record.measurements

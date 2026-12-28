@@ -71,8 +71,11 @@ class ArtifactInputReader:
             raise ArtifactInputError(f"{domain} Artifact schema must be {expected_schema}")
         try:
             payload = json.loads(self._artifacts.read(artifact))
-            return model_type.model_validate(payload)
+        except KeyError as exc:
+            raise ArtifactInputError(f"{domain} Artifact is missing from the store") from exc
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise ArtifactInputError(f"{domain} Artifact must contain valid JSON") from exc
+        try:
+            return model_type.model_validate(payload)
         except ValidationError as exc:
             raise ArtifactInputError(f"{domain} Artifact violates {model_type.__name__}") from exc

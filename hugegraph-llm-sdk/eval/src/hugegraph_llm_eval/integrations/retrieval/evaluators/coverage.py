@@ -132,6 +132,7 @@ class ContextEntityRecallEvaluator(JudgedRetrievalEvaluator):
                 "entity_protocol": "fixed-inventory-v1",
                 "inventory_prompt": _ENTITY_EXTRACTION_INSTRUCTION,
                 "coverage_prompt": _ENTITY_COVERAGE_INSTRUCTION,
+                "empty_context_recall": 0,
             },
         )
 
@@ -142,11 +143,25 @@ class ContextEntityRecallEvaluator(JudgedRetrievalEvaluator):
         session = self.session(context)
         supplied = value.reference.entities is not None
         entities = value.reference.entities
+        artifact = subject(evaluation_input, "retrieval_reference")
         try:
             if entities is None:
                 entities = self._reference_entities(value.reference.answer, session)
             if not entities:
                 return self.not_applicable_record("reference entity inventory is empty; recall is undefined", session)
+            if not any(text.strip() for text in value.candidate.contexts):
+                missing = [
+                    ContextEntityVerdict(
+                        entity_index=index, entity=entity, covered=False, reason="no retrieved contexts"
+                    )
+                    for index, entity in enumerate(entities)
+                ]
+                return self.completed(
+                    ratio("context_entity_recall_llm", 0),
+                    _entity_findings(missing, artifact, supplied=supplied),
+                    "no retrieved contexts",
+                    session,
+                )
             verdicts: list[ContextEntityVerdict] = []
             batches = payload_batches(
                 tuple(enumerate(entities)),
@@ -189,7 +204,6 @@ class ContextEntityRecallEvaluator(JudgedRetrievalEvaluator):
             )
         ordered = sorted(verdicts, key=lambda item: item.entity_index)
         covered = sum(item.covered for item in ordered)
-        artifact = subject(evaluation_input, "retrieval_reference")
         source = "supplied" if supplied else "model-extracted"
         return self.completed(
             ratio("context_entity_recall_llm", round(covered / len(entities), 4)),

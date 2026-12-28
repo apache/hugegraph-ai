@@ -23,6 +23,8 @@ import subprocess
 import threading
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
+from time import monotonic
 from typing import IO, Protocol
 
 Message = dict[str, object]
@@ -62,17 +64,27 @@ def spawn_app_server(argv: Sequence[str], *, cwd: str, env: Mapping[str, str]) -
     )
 
 
+@dataclass(slots=True)
+class _Frame:
+    line: str
+    deadline: float | None
+    sent: bool = False
+
+
 class AppServerConnection:
     """Multiplexes requests and per-thread notifications over one stdio pipe pair."""
 
     def __init__(self, process: AppServerProcess) -> None:
         self._process = process
-        self._write_lock = threading.Lock()
+        self._writes: queue.SimpleQueue[_Frame | None] = queue.SimpleQueue()
+        self._writing: _Frame | None = None
         self._state_lock = threading.Lock()
         self._next_id = 1
         self._responses: dict[int, queue.Queue[Message | None]] = {}
         self._threads: dict[str, queue.Queue[Message | None]] = {}
         self._alive = True
+        self._writer = threading.Thread(target=self._write_loop, name="codex-app-server-writer", daemon=True)
+        self._writer.start()
         self._reader = threading.Thread(target=self._read_loop, name="codex-app-server-reader", daemon=True)
         self._reader.start()
 
@@ -81,6 +93,7 @@ class AppServerConnection:
         return self._alive and self._process.poll() is None
 
     def request(self, method: str, params: Mapping[str, object], timeout: float) -> Message:
+        deadline = monotonic() + timeout
         box: queue.Queue[Message | None] = queue.Queue()
         with self._state_lock:
             if not self._alive:
@@ -89,10 +102,14 @@ class AppServerConnection:
             self._next_id += 1
             self._responses[request_id] = box
         try:
-            self._send({"id": request_id, "method": method, "params": params})
-            message = box.get(timeout=timeout)
-        except queue.Empty:
-            raise TimeoutError(method) from None
+            frame = self._send({"id": request_id, "method": method, "params": params}, deadline)
+            try:
+                message = box.get(timeout=max(0.0, deadline - monotonic()))
+            except queue.Empty:
+                self._expire(frame)
+                raise TimeoutError(method) from None
+            if monotonic() >= deadline:
+                raise TimeoutError(method)
         finally:
             with self._state_lock:
                 self._responses.pop(request_id, None)
@@ -129,24 +146,65 @@ class AppServerConnection:
             self._threads.pop(thread_id, None)
 
     def close(self) -> None:
+        deadline = monotonic() + 5
+        self._release_waiters()
         try:
-            if self._process.stdin is not None:
-                self._process.stdin.close()
-            self._process.wait(timeout=5)
+            self._process.wait(timeout=max(0.0, deadline - monotonic()))
         except (OSError, subprocess.TimeoutExpired):
-            self._process.kill()
-        self._reader.join(timeout=5)
+            self.abort()
+        self._writer.join(timeout=max(0.0, deadline - monotonic()))
+        self._reader.join(timeout=max(0.0, deadline - monotonic()))
 
-    def _send(self, message: Message) -> None:
+    def abort(self) -> None:
+        self._release_waiters()
+        if self._process.poll() is None:
+            with suppress(OSError):
+                self._process.kill()
+
+    def _expire(self, frame: _Frame) -> None:
+        with self._state_lock:
+            writing = self._writing
+            if frame.sent or writing is None:
+                return
+            if writing is not frame and writing.deadline is not None:
+                return
+        # A stalled write can leave a partial JSON line. Another caller's write has its own deadline.
+        self.abort()
+
+    def _send(self, message: Message, deadline: float | None = None) -> _Frame:
         line = json.dumps(message, separators=(",", ":"), ensure_ascii=False) + "\n"
-        with self._write_lock:
-            try:
-                if self._process.stdin is None:
-                    raise ConnectionClosedError("stdin closed")
-                self._process.stdin.write(line)
-                self._process.stdin.flush()
-            except (OSError, ValueError) as exc:
-                raise ConnectionClosedError(str(exc)) from exc
+        frame = _Frame(line, deadline)
+        with self._state_lock:
+            if not self._alive:
+                raise ConnectionClosedError("stdin closed")
+            if deadline is not None and monotonic() >= deadline:
+                raise TimeoutError("request deadline reached")
+            self._writes.put(frame)
+        return frame
+
+    def _write_loop(self) -> None:
+        stream = self._process.stdin
+        if stream is None:
+            self.abort()
+            return
+        try:
+            with stream:
+                while (frame := self._writes.get()) is not None:
+                    with self._state_lock:
+                        if frame.deadline is not None and (not self._alive or monotonic() >= frame.deadline):
+                            continue
+                        self._writing = frame
+                    if stream.write(frame.line) != len(frame.line):
+                        raise OSError("incomplete app-server write")
+                    stream.flush()
+                    with self._state_lock:
+                        frame.sent = True
+                        self._writing = None
+        except (OSError, ValueError):
+            self.abort()
+            with self._state_lock:
+                self._writing = None
+                self._writes = queue.SimpleQueue()
 
     def _read_loop(self) -> None:
         try:
@@ -160,6 +218,8 @@ class AppServerConnection:
                         self._dispatch(message)
         finally:
             self._release_waiters()
+            with suppress(OSError):
+                self._process.wait()
 
     def _dispatch(self, message: Message) -> None:
         method = message.get("method")
@@ -185,7 +245,10 @@ class AppServerConnection:
 
     def _release_waiters(self) -> None:
         with self._state_lock:
+            if not self._alive:
+                return
             self._alive = False
+            self._writes.put(None)
             waiters = [*self._responses.values(), *self._threads.values()]
         for box in waiters:
             box.put(None)

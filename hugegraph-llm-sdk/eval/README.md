@@ -328,6 +328,10 @@ with CodexAppServerJudge(model="<a model your account can use>", effort="low", a
 | Cleanup | none | `close()`, a `with` block, or interpreter exit |
 | Structured output | `--json-schema` | `outputSchema` (OpenAI strict mode, derived from the response model) |
 
+For `CodexAppServerJudge`, waiting for a shared connection, starting the server, sending a request and waiting for a reply share one attempt timeout.
+An expired queued request is skipped. If a write stalls partway through a message, the judge discards the connection.
+Other calls on that connection can fail and retry according to their own limits.
+
 What to know before using them:
 
 - **Same login as your terminal.** `ClaudeCodeJudge` starts `claude -p` with your

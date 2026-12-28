@@ -21,6 +21,7 @@ import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
@@ -29,7 +30,8 @@ from cli_support import CliVerdict, cli_request
 from hugegraph_llm_eval import CodexAppServerJudge
 from hugegraph_llm_eval.contracts.errors import FailureCategory
 from hugegraph_llm_eval.evaluation.judges.base import JudgeCallError, JudgeOptions
-from hugegraph_llm_eval.integrations.judges.codex_connection import spawn_app_server
+from hugegraph_llm_eval.integrations.judges import codex_connection
+from hugegraph_llm_eval.integrations.judges.codex_connection import AppServerConnection, spawn_app_server
 
 SERVER = Path(__file__).with_name("fake_codex_server.py")
 ONCE = JudgeOptions(max_attempts=1)
@@ -145,6 +147,103 @@ def test_hung_turn_is_interrupted_at_the_call_timeout(tmp_path: Path) -> None:
 
     assert (error.failure.category, error.failure.code) == (FailureCategory.TIMEOUT, "provider_timeout")
     assert "turn/interrupt" in [entry["method"] for entry in requests(tmp_path)]
+
+
+@pytest.mark.parametrize("limit, startup", [(1, 1), (120, 60)])
+def test_startup_spends_one_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int, startup: int) -> None:
+    now = 10.0
+    budgets = {}
+    request = AppServerConnection.request
+
+    def timed_request(self, method, params, timeout):
+        nonlocal now
+        budgets[method] = timeout
+        result = request(self, method, params, timeout)
+        if method == "initialize":
+            now += 0.75
+        return result
+
+    monkeypatch.setattr(AppServerConnection, "request", timed_request)
+    with make_judge(tmp_path, call_timeout_seconds=limit, monotonic=lambda: now) as judge:
+        judge.judge(cli_request(), ONCE)
+
+    assert budgets["initialize"] == startup
+    assert budgets["config/read"] == startup - 0.75
+    assert budgets["thread/start"] == limit - 0.75
+
+
+def test_waiting_for_startup_respects_the_call_timeout(tmp_path: Path) -> None:
+    with make_judge(tmp_path, call_timeout_seconds=0.05) as judge, ThreadPoolExecutor(max_workers=1) as pool:
+        with judge._lock:
+            error = pool.submit(failed_judge, judge, "waiting").result(timeout=2)
+        assert error.failure.category == FailureCategory.TIMEOUT
+        assert not (tmp_path / "server.jsonl").exists()
+
+
+@pytest.mark.parametrize("cleanup", [False, True])
+def test_unread_pipe_cannot_block_requests_or_cleanup(tmp_path: Path, cleanup: bool) -> None:
+    process = spawn_app_server([sys.executable, "-I", "-c", "import time; time.sleep(10)"], cwd=str(tmp_path), env={})
+    connection = AppServerConnection(process)
+    params = {"text": "x" * (2 * 1024 * 1024)}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            if cleanup:
+                pool.submit(connection.fire, "thread/unsubscribe", params).result(timeout=2)
+                pending = pool.submit(connection.request, "thread/start", {}, 0.1)
+            else:
+                pending = pool.submit(connection.request, "turn/start", params, 0.1)
+            assert isinstance(pending.exception(timeout=2), TimeoutError)
+            assert not connection.alive
+        finally:
+            if process.poll() is None:
+                process.kill()
+            connection.close()
+
+
+def test_late_reply_cannot_succeed_at_the_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 1.0
+    monkeypatch.setattr(codex_connection, "monotonic", lambda: now)
+    dispatch = AppServerConnection._dispatch
+
+    def late_reply(self, message):
+        nonlocal now
+        now += 1.0
+        dispatch(self, message)
+
+    monkeypatch.setattr(AppServerConnection, "_dispatch", late_reply)
+    with make_judge(tmp_path, call_timeout_seconds=1) as judge:
+        assert failed_judge(judge, "late").failure.category == FailureCategory.TIMEOUT
+    assert [entry["method"] for entry in requests(tmp_path)] == ["initialize"]
+
+
+def test_expired_request_is_skipped_behind_a_slow_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    process = spawn_app_server(
+        [sys.executable, "-I", str(SERVER)], cwd=str(tmp_path), env={"FAKE_CODEX_LOG": str(tmp_path / "server.jsonl")}
+    )
+    assert process.stdin is not None
+    write = process.stdin.write
+    started, resume = Event(), Event()
+
+    def pause(line: str) -> int:
+        started.set()
+        assert resume.wait(5)
+        return write(line)
+
+    monkeypatch.setattr(process.stdin, "write", pause)
+    connection = AppServerConnection(process)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            first = pool.submit(connection.request, "first", {}, 5)
+            assert started.wait(2)
+            with pytest.raises(TimeoutError):
+                connection.request("expired", {}, 0.05)
+            resume.set()
+            assert first.result(timeout=2) == {}
+            assert connection.request("last", {}, 2) == {}
+        finally:
+            resume.set()
+            connection.close()
+    assert [entry["method"] for entry in requests(tmp_path)] == ["first", "last"]
 
 
 def test_concurrent_calls_share_one_server_process(tmp_path: Path) -> None:

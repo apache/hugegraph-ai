@@ -192,26 +192,33 @@ class CodexAppServerJudge(AttemptLoopJudge):
     ) -> None:
         self.close()
 
-    def _connection(self, timeout: float) -> AppServerConnection:
-        with self._lock:
+    def _connection(self, deadline: float) -> AppServerConnection:
+        if not self._lock.acquire(timeout=self._left(deadline)):
+            raise TimeoutError("call deadline reached while waiting for app-server startup")
+        try:
             connection = self._holder.connection
             if connection is None or not connection.alive:
-                self._holder.close()
-                connection = self._start(min(timeout, _STARTUP_TIMEOUT_SECONDS))
+                if connection is not None:
+                    connection.abort()
+                self._left(deadline)
+                connection = self._start(min(deadline, self._monotonic() + _STARTUP_TIMEOUT_SECONDS))
                 self._holder.connection = connection
             return connection
+        finally:
+            self._lock.release()
 
-    def _start(self, timeout: float) -> AppServerConnection:
+    def _start(self, deadline: float) -> AppServerConnection:
         process = self._spawn([self._executable, "app-server"], cwd=self._workdir, env=self._environment())
         connection = AppServerConnection(process)
         try:
-            connection.request("initialize", {"clientInfo": {"name": "hugegraph-llm-eval", "version": "1"}}, timeout)
+            client = {"clientInfo": {"name": "hugegraph-llm-eval", "version": "1"}}
+            connection.request("initialize", client, self._left(deadline))
             connection.notify("initialized")
             if self._auth_mode == "subscription":
-                self._require_chatgpt_account(connection, timeout)
-            self._mcp_overrides = self._verified_isolation_overrides(connection, timeout)
+                self._require_chatgpt_account(connection, self._left(deadline))
+            self._mcp_overrides = self._verified_isolation_overrides(connection, self._left(deadline))
         except BaseException:
-            connection.close()
+            connection.abort()
             raise
         return connection
 
@@ -268,7 +275,7 @@ class CodexAppServerJudge(AttemptLoopJudge):
     def _attempt(self, request: JudgeRequest[OutputT], timeout: float | None) -> AttemptOutcome:
         limit = self._call_timeout if timeout is None else min(timeout, self._call_timeout)
         deadline = self._monotonic() + limit
-        connection = self._connection(limit)
+        connection = self._connection(deadline)
         system, prompt = split_messages(request)
         thread = connection.request("thread/start", self._thread_params(system), self._left(deadline))
         thread_id = _identifier(thread, "thread")

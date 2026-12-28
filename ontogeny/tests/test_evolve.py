@@ -346,6 +346,7 @@ class TestDiagnoseAndPropose:
             "object_type": "wafer-lot",
             "field": "lot_id",
             "count": 6,
+            "count_unit": "query",
             "distinct_principals": 2,
             "error_count": 1,
             "non_error_count": 5,

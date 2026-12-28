@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol, cast
 
-from pydantic import Field, JsonValue, ValidationError, field_validator
+from pydantic import BaseModel, Field, JsonValue, ValidationError, field_validator
 
 from hugegraph_llm_eval.contracts.base import StrictModel
 from hugegraph_llm_eval.contracts.domain.judge import ProviderUsage
@@ -52,6 +52,12 @@ from hugegraph_llm_eval.integrations.judges.openai_response import (
 
 class OpenAIParseTransport(Protocol):
     def parse(self, **kwargs: object) -> object: ...
+
+
+class _RawUsage(BaseModel):
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,13 +190,11 @@ class OpenAICompatibleJudge(AttemptLoopJudge):
         return provider_outcome(request, cast(OpenAIResponse, response), self._usage)
 
     def _raw_usage(self, body: bytes) -> ProviderUsage | None:
-        from openai.types.completion_usage import CompletionUsage
-
         try:
             response = json.loads(body)
             if not isinstance(response, dict) or response.get("usage") is None:
                 return None
-            return self._usage(CompletionUsage.model_validate(response["usage"], strict=True))
+            return self._usage(_RawUsage.model_validate(response["usage"], strict=True))
         except (ValueError, AttemptFailureError):
             return None
 

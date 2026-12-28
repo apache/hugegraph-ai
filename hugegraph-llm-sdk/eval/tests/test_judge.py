@@ -17,6 +17,7 @@
 
 """Provider-neutral Judge contract and OpenAI-compatible adapter behavior."""
 
+import json
 import sys
 import traceback
 from datetime import timedelta
@@ -215,6 +216,29 @@ def test_injected_client_errors_without_sdk(monkeypatch, error, code, retryable)
     assert caught.value.failure.code == code
     assert caught.value.failure.retryable is retryable
     assert len(caught.value.provenance.attempts) == 1
+
+
+@pytest.mark.parametrize("total", [120, 99, "120", None])
+def test_injected_raw_client_keeps_valid_usage_on_parse_failure_without_sdk(monkeypatch, total) -> None:
+    monkeypatch.setitem(sys.modules, "openai", None)
+
+    def invalid_output():
+        return Verdict.model_validate({"score": 2, "reason": "out of range"})
+
+    usage = {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": total, "prompt_tokens_details": {}}
+    body = json.dumps({"usage": usage}).encode()
+    invalid = SimpleNamespace(http_response=SimpleNamespace(content=body), parse=invalid_output)
+    raw = FakeCompletions(invalid, SimpleNamespace(parse=_response))
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(with_raw_response=raw)))
+    result = openai_judge(model="test", client=client).judge(_request(), JudgeOptions(max_attempts=2))
+
+    first, second = result.provenance.attempts
+    assert first.failure is not None and first.failure.code == "invalid_structured_output"
+    if total == 120:
+        assert first.usage is not None and first.usage.total_tokens == 120
+    else:
+        assert first.usage is None
+    assert second.failure is None and result.output.score == 0.9
 
 
 def test_transient_error_retries_and_preserves_failed_attempt() -> None:

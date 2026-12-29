@@ -152,3 +152,18 @@ def test_schema_reconcile_reads_identical_missing_and_conflict(
     assert result["ok"] is True
     assert result["data"]["status"] == expected_status
     assert result["data"]["operations"][0]["status"] == expected_status
+
+
+def test_schema_create_adapter_preserves_guard_error_code_for_unsafe_store(monkeypatch):
+    from hugegraph_mcp.tools.schema_write_adapter import schema_create_adapter
+
+    state = _empty_schema()
+    dry_run = _dry_run(monkeypatch, state)
+    plan = plan_store_from_config().get_plan(dry_run["data"]["plan_id"])
+    assert plan is not None
+    monkeypatch.setenv("HUGEGRAPH_MCP_WRITE_INSTANCE_COUNT", "2")
+
+    receipt = schema_create_adapter(plan, plan.operations[0], 1)
+
+    assert receipt.status.value == "REJECTED"
+    assert receipt.reason_code == "FEATURE_DISABLED"

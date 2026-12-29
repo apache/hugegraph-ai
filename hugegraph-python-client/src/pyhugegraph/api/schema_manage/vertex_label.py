@@ -77,9 +77,11 @@ class VertexLabel(HugeParamsBase):
         return self
 
     def if_not_exist(self) -> "VertexLabel":
-        encoded_name = quote(str(self._parameter_holder.get_value("name")), safe="")
-        path = f"schema/vertexlabels/{encoded_name}"
-        if _ := self._sess.request(path, validator=ResponseValidation(strict=False)):
+        name = self._parameter_holder.get_value("name")
+        # Probe the collection endpoint: HugeGraph 1.8.0 answers an encoded
+        # slash in a path segment with an empty HTTP 500.
+        path = "schema/vertexlabels"
+        if _ := self._sess.request(path, params={"names": name}, validator=ResponseValidation(strict=False)):
             self._parameter_holder.set("not_exist", False)
         return self
 

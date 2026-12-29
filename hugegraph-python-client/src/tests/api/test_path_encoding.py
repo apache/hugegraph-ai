@@ -46,9 +46,41 @@ class RecordingHTTP(requests.Session):
         return response
 
 
-def _session(responses=(), *, graphspace="DEFAULT"):
-    http = RecordingHTTP(responses)
-    cfg = SimpleNamespace(
+class HugeGraph18SchemaHTTP(requests.Session):
+    """Mimic HugeGraph 1.8.0, which answers an encoded slash in a path with an empty HTTP 500."""
+
+    def __init__(self, existing=()):
+        super().__init__()
+        self.existing = set(existing)
+        self.requests = []
+
+    def send(self, request, **kwargs):
+        self.requests.append(request)
+        parsed = urlsplit(request.url)
+        response = requests.Response()
+        response.request = request
+        response.headers["Content-Type"] = "application/json"
+        if "%2F" in parsed.path:
+            response.status_code = 500
+            response._content = b""
+            return response
+        if request.method == "GET":
+            names = parse_qs(parsed.query).get("names", [])
+            collection = parsed.path.rsplit("/", 1)[-1]
+            if names and names[0] in self.existing:
+                response.status_code = 200
+                response._content = json.dumps({collection: [{"name": names[0]}]}).encode()
+                return response
+            response.status_code = 404
+            response._content = json.dumps({"exception": "NotFoundException"}).encode()
+            return response
+        response.status_code = 200
+        response._content = json.dumps({"ok": True}).encode()
+        return response
+
+
+def _config(graphspace="DEFAULT"):
+    return SimpleNamespace(
         url="https://example.test/proxy",
         graph_name="g",
         graphspace=graphspace,
@@ -57,7 +89,26 @@ def _session(responses=(), *, graphspace="DEFAULT"):
         password="pwd",
         timeout=(0.5, 15),
     )
-    return HGraphSession(cfg, session=http), http
+
+
+def _session(responses=(), *, graphspace="DEFAULT"):
+    http = RecordingHTTP(responses)
+    return HGraphSession(_config(graphspace), session=http), http
+
+
+def _hugegraph18_session(existing=()):
+    http = HugeGraph18SchemaHTTP(existing)
+    return HGraphSession(_config(), session=http), http
+
+
+_SCHEMA_BUILDERS = [
+    ("property_key", "schema/propertykeys", lambda builder: builder.as_text()),
+    ("vertex_label", "schema/vertexlabels", lambda builder: builder),
+    ("edge_label", "schema/edgelabels", lambda builder: builder.source_label("person").target_label("software")),
+    ("index_label", "schema/indexlabels", lambda builder: builder.on_v("person").by("name").secondary()),
+]
+_SCHEMA_BUILDER_PATHS = [(method, path) for method, path, _ in _SCHEMA_BUILDERS]
+_SCHEMA_BUILDER_CASES = [(method, prepare) for method, _, prepare in _SCHEMA_BUILDERS]
 
 
 @pytest.mark.parametrize(
@@ -78,20 +129,26 @@ def _session(responses=(), *, graphspace="DEFAULT"):
         ("人/物", "%E4%BA%BA%2F%E7%89%A9"),
     ],
 )
-def test_schema_builder_if_not_exist_and_remove_encode_path_segment(builder_method, segment, raw_name, encoded_name):
+def test_schema_builder_if_not_exist_probes_list_endpoint_and_remove_encodes_path_segment(
+    builder_method, segment, raw_name, encoded_name
+):
     session, http = _session([{"name": raw_name}, {"ok": True}])
     schema = SchemaManager(session)
 
     getattr(schema, builder_method)(raw_name).if_not_exist()
     getattr(schema, builder_method)(raw_name).remove()
 
-    expected_path = f"/proxy/graphspaces/DEFAULT/graphs/g/schema/{segment}/{encoded_name}"
-    for req, expected_method in zip(http.requests, ("GET", "DELETE"), strict=True):
-        parsed = urlsplit(req.url)
-        assert req.method == expected_method
-        assert parsed.path == expected_path
-        assert parsed.query == ""
-        assert parsed.fragment == ""
+    probe_parsed = urlsplit(http.requests[0].url)
+    assert http.requests[0].method == "GET"
+    assert probe_parsed.path == f"/proxy/graphspaces/DEFAULT/graphs/g/schema/{segment}"
+    assert parse_qs(probe_parsed.query) == {"names": [raw_name]}
+    assert probe_parsed.fragment == ""
+
+    remove_parsed = urlsplit(http.requests[1].url)
+    assert http.requests[1].method == "DELETE"
+    assert remove_parsed.path == f"/proxy/graphspaces/DEFAULT/graphs/g/schema/{segment}/{encoded_name}"
+    assert remove_parsed.query == ""
+    assert remove_parsed.fragment == ""
 
 
 @pytest.mark.parametrize(
@@ -178,20 +235,60 @@ def test_services_manager_cannot_bypass_legacy_profile_guard_via_slashes(crafted
 
 
 @pytest.mark.parametrize(
-    ("getter_method", "builder_method"),
+    ("rest_operation", "builder_method"),
     [
-        ("get_property_key", "property_key"),
-        ("get_vertex_label", "vertex_label"),
-        ("get_edge_label", "edge_label"),
-        ("get_index_label", "index_label"),
+        ("property_key.list", "property_key"),
+        ("vertex_label.list", "vertex_label"),
+        ("edge_label.list", "edge_label"),
+        ("index_label.list", "index_label"),
     ],
 )
-def test_schema_builder_matches_rest_resource_url_encoding(getter_method, builder_method):
+def test_schema_builder_matches_rest_resource_url_encoding(rest_operation, builder_method):
     raw_name = "team/a?v=1#tag%25"
     session, http = _session([{}, {}])
     schema = SchemaManager(session)
 
-    getattr(schema, getter_method)(raw_name)
+    schema.request(rest_operation, params={"names": raw_name})
     getattr(schema, builder_method)(raw_name).if_not_exist()
 
     assert http.requests[1].url == http.requests[0].url
+
+
+@pytest.mark.parametrize(("builder_method", "collection_path"), _SCHEMA_BUILDER_PATHS)
+@pytest.mark.parametrize("raw_name", ["km/h", "a?b", "a%b", "a/b?c%d"])
+def test_schema_builder_if_not_exist_probes_the_list_endpoint(builder_method, collection_path, raw_name):
+    """The existence probe must not put the name in a path segment: 1.8.0 answers %2F with an empty 500."""
+    session, http = _hugegraph18_session()
+    schema = SchemaManager(session)
+
+    getattr(schema, builder_method)(raw_name).if_not_exist()
+
+    probe = http.requests[0]
+    parsed = urlsplit(probe.url)
+    assert probe.method == "GET"
+    assert parsed.path == f"/proxy/graphspaces/DEFAULT/graphs/g/{collection_path}"
+    assert parse_qs(parsed.query) == {"names": [raw_name]}
+
+
+@pytest.mark.parametrize(("builder_method", "prepare"), _SCHEMA_BUILDER_CASES)
+def test_schema_builder_if_not_exist_then_create_proceeds_for_names_with_slash(builder_method, prepare):
+    session, http = _hugegraph18_session()
+    schema = SchemaManager(session)
+
+    builder = prepare(getattr(schema, builder_method)("km/h"))
+    result = builder.if_not_exist().create()
+
+    assert "success" in result
+    assert [req.method for req in http.requests] == ["GET", "POST"]
+
+
+@pytest.mark.parametrize(("builder_method", "prepare"), _SCHEMA_BUILDER_CASES)
+def test_schema_builder_if_not_exist_detects_existing_schema(builder_method, prepare):
+    session, http = _hugegraph18_session(existing={"km/h"})
+    schema = SchemaManager(session)
+
+    builder = prepare(getattr(schema, builder_method)("km/h"))
+    result = builder.if_not_exist().create()
+
+    assert "already exists" in result
+    assert [req.method for req in http.requests] == ["GET"]

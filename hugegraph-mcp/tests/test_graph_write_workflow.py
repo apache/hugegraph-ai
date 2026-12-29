@@ -13,7 +13,12 @@
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
+import requests
+from pyhugegraph.utils.exceptions import ServerError
+from pyhugegraph.utils.util import ResponseValidation
 
 from hugegraph_mcp.config import MCPConfig
 from hugegraph_mcp.plan_hash import PlanContext
@@ -438,6 +443,33 @@ def _delete_edge_plan():
     )
 
 
+def _forbidden_gremlin_response() -> requests.Response:
+    """Build the 403 response shape HugeGraph returns for a refused write."""
+    response = requests.Response()
+    response.status_code = 403
+    response._content = b""
+    response.request = requests.Request("POST", "http://127.0.0.1:8080/gremlin").prepare()
+    return response
+
+
+def _pyhugegraph_forbidden_error() -> ServerError:
+    """Reproduce the exception pyhugegraph raises for a 403 Gremlin response."""
+    with pytest.raises(ServerError) as exc_info:
+        ResponseValidation()(_forbidden_gremlin_response(), "POST", "/gremlin")
+    return exc_info.value
+
+
+def _forbidden_write_client() -> Mock:
+    """Write client whose Gremlin call is refused with a 403 response."""
+    client = Mock()
+
+    def _exec(_query):
+        raise _pyhugegraph_forbidden_error()
+
+    client.exec.side_effect = _exec
+    return client
+
+
 @pytest.mark.parametrize(
     "write_result",
     [
@@ -535,6 +567,40 @@ def test_delete_edge_clean_rejection_records_rejected_not_conflict(monkeypatch, 
         "execute_gremlin_write",
         lambda _query, **_kwargs: write_result,
     )
+
+    receipt = graph_write_adapter.delete_edge_adapter(plan, operation, 1)
+
+    assert receipt.status is ApplyStatus.REJECTED
+    assert receipt.reason_code == "WRITE_REJECTED_WITHOUT_SIDE_EFFECT"
+    assert receipt.reconciliation_required is False
+
+
+def test_delete_edge_forbidden_response_is_rejected_not_unknown(monkeypatch):
+    """A 403 refusal is a definite rejection, not an unresolvable UNKNOWN.
+
+    pyhugegraph reports every non-2xx response as ``ServerError``; the delete
+    must still be rejected when the refusal was an authorization failure.
+    """
+    monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
+    plan = _delete_edge_plan()
+    operation = plan.operations[0]
+    edge = {"id": "edge-id", "label": "knows"}
+    monkeypatch.setattr(
+        graph_write_adapter.gremlin_tools,
+        "execute_gremlin_read",
+        lambda _query: {"ok": True, "data": {"data": [edge]}},
+    )
+    monkeypatch.setattr(
+        graph_write_adapter.gremlin_tools,
+        "_get_write_client",
+        lambda: _forbidden_write_client(),
+    )
+
+    refused = graph_write_adapter.gremlin_tools.execute_gremlin_write("g.E('edge-id').drop()")
+    assert refused["ok"] is False
+    assert refused["error"]["type"] == "AUTHORIZATION_FAILED"
+    assert refused["error"]["details"]["reason"] == "authorization_error"
+    assert refused["error"]["retryable"] is False
 
     receipt = graph_write_adapter.delete_edge_adapter(plan, operation, 1)
 

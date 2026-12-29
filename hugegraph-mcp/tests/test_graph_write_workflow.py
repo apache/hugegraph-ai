@@ -13,10 +13,12 @@
 
 from __future__ import annotations
 
+import pytest
+
 from hugegraph_mcp.config import MCPConfig
 from hugegraph_mcp.plan_hash import PlanContext
 from hugegraph_mcp.plan_store import SQLitePlanStore
-from hugegraph_mcp.reconciler import reconcile_operation_state
+from hugegraph_mcp.reconciler import reconcile_operation_state, reconcile_write
 from hugegraph_mcp.tools import graph_write_adapter
 from hugegraph_mcp.tools.graph_write_plan import (
     CREATE_EDGE,
@@ -414,3 +416,202 @@ def graph_write_adapter_registry():
     registry.register(CREATE_VERTEX, graph_write_adapter.create_vertex_adapter)
     registry.register(CREATE_EDGE, graph_write_adapter.create_edge_adapter)
     return registry
+
+
+def _delete_edge_plan():
+    return compile_graph_write_plan(
+        {
+            "operations": [
+                {
+                    "op": "delete_edge",
+                    "label": "knows",
+                    "source_label": "person",
+                    "target_label": "person",
+                    "source_match": {"id": "alice-id"},
+                    "target_match": {"id": "bob-id"},
+                    "target_id": "edge-id",
+                }
+            ]
+        },
+        plan_context=_context(),
+        live_schema=_schema(),
+    )
+
+
+@pytest.mark.parametrize(
+    "write_result",
+    [
+        {"ok": False, "error": {"type": "TIMEOUT", "message": "timed out"}},
+        {"ok": False, "error": {"type": "CONNECTION_FAILED", "message": "reset"}},
+        {"ok": False, "error": {"type": "SERVER_ERROR", "message": "500"}},
+        {"ok": False, "error": {"type": "WRITE_OUTCOME_UNKNOWN", "message": "unknown"}},
+        {"success": False, "error_type": "timeout_error"},
+        {"success": False, "error_type": "connection_error"},
+        {"success": False, "error_type": "server_error"},
+        {"ok": True, "data": {"affected": 1}},
+        {},
+        {"ok": False},
+    ],
+)
+def test_delete_edge_ambiguous_write_stays_unknown_and_reconciles_to_applied(monkeypatch, write_result):
+    monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
+    monkeypatch.setattr("hugegraph_mcp.tools.manage_graph_data._fetch_live_schema", _schema)
+    state = {"exists": True}
+
+    def fake_read(query):
+        if query.endswith(".count()"):
+            data = [1]
+        elif query.endswith(".limit(2).id()"):
+            data = ["edge-id"]
+        elif query == "g.E('edge-id').limit(2).elementMap()":
+            data = [{"id": "edge-id", "label": "knows"}] if state["exists"] else []
+        else:
+            data = []
+        return {"ok": True, "data": {"data": data}}
+
+    monkeypatch.setattr(graph_write_adapter.gremlin_tools, "execute_gremlin_read", fake_read)
+    monkeypatch.setattr(
+        graph_write_adapter.gremlin_tools,
+        "execute_gremlin_write",
+        lambda _query, **_kwargs: write_result,
+    )
+    preview = manage_graph_data(
+        mode="delete",
+        change_plan={
+            "operations": [
+                {
+                    "op": "delete_edge",
+                    "label": "knows",
+                    "source_label": "person",
+                    "target_label": "person",
+                    "source_match": {"name": "Alice"},
+                    "target_match": {"name": "Bob"},
+                }
+            ]
+        },
+    )
+    plan_id = preview["data"]["plan_id"]
+
+    confirmed = confirm_write(plan_id)
+    assert confirmed["ok"] is False
+    assert confirmed["error"]["type"] == "WRITE_OUTCOME_UNKNOWN"
+    assert confirmed["error"]["details"]["status"] == "UNKNOWN"
+    receipt = confirmed["error"]["details"]["operations"][0]["receipt"]
+    assert receipt["reason_code"] == "WRITE_RESULT_AMBIGUOUS"
+    assert receipt["reconciliation_required"] is True
+
+    # While edge is still visible, reconcile keeps UNKNOWN (in-flight commit not excluded).
+    still_unknown = reconcile_write(plan_id)
+    assert still_unknown["ok"] is True
+    assert still_unknown["data"]["status"] == "UNKNOWN"
+
+    # Once the in-flight delete commits, reconcile resolves UNKNOWN -> APPLIED.
+    state["exists"] = False
+    reconciled = reconcile_write(plan_id)
+    assert reconciled["ok"] is True
+    assert reconciled["data"]["status"] == "APPLIED"
+
+
+@pytest.mark.parametrize(
+    "write_result",
+    [
+        {"ok": False, "error": {"type": "AUTHORIZATION_FAILED", "message": "denied"}},
+        {"ok": False, "error": {"type": "READONLY_VIOLATION", "message": "readonly"}},
+        {"ok": False, "error": {"type": "QUERY_SYNTAX_ERROR", "message": "bad syntax"}},
+        {"success": False, "error_type": "authorization_error"},
+    ],
+)
+def test_delete_edge_clean_rejection_records_rejected_not_conflict(monkeypatch, write_result):
+    plan = _delete_edge_plan()
+    operation = plan.operations[0]
+    edge = {"id": "edge-id", "label": "knows"}
+    monkeypatch.setattr(
+        graph_write_adapter.gremlin_tools,
+        "execute_gremlin_read",
+        lambda _query: {"ok": True, "data": {"data": [edge]}},
+    )
+    monkeypatch.setattr(
+        graph_write_adapter.gremlin_tools,
+        "execute_gremlin_write",
+        lambda _query, **_kwargs: write_result,
+    )
+
+    receipt = graph_write_adapter.delete_edge_adapter(plan, operation, 1)
+
+    assert receipt.status is ApplyStatus.REJECTED
+    assert receipt.reason_code == "WRITE_REJECTED_WITHOUT_SIDE_EFFECT"
+    assert receipt.reconciliation_required is False
+
+
+def test_delete_edge_adapter_default_readonly_records_rejected_not_conflict(monkeypatch):
+    monkeypatch.delenv("HUGEGRAPH_MCP_READONLY", raising=False)
+    plan = _delete_edge_plan()
+    operation = plan.operations[0]
+    edge = {"id": "edge-id", "label": "knows"}
+    monkeypatch.setattr(
+        graph_write_adapter.gremlin_tools,
+        "execute_gremlin_read",
+        lambda _query: {"ok": True, "data": {"data": [edge]}},
+    )
+
+    receipt = graph_write_adapter.delete_edge_adapter(plan, operation, 1)
+
+    assert receipt.status is ApplyStatus.REJECTED
+    assert receipt.reason_code == "WRITE_REJECTED_WITHOUT_SIDE_EFFECT"
+    assert receipt.reconciliation_required is False
+
+
+def test_delete_edge_post_write_mutation_is_conflict_and_target_drift_rejects(monkeypatch):
+    plan = _delete_edge_plan()
+    operation = plan.operations[0]
+    responses = iter([[{"id": "edge-id", "label": "knows"}], [{"id": "edge-id", "label": "other"}]])
+    monkeypatch.setattr(
+        graph_write_adapter.gremlin_tools,
+        "execute_gremlin_read",
+        lambda _query: {"ok": True, "data": {"data": next(responses)}},
+    )
+    monkeypatch.setattr(
+        graph_write_adapter.gremlin_tools,
+        "execute_gremlin_write",
+        lambda _query, **_kwargs: {"ok": False, "error": {"type": "TIMEOUT", "message": "timed out"}},
+    )
+
+    mutated = graph_write_adapter.delete_edge_adapter(plan, operation, 1)
+    assert mutated.status is ApplyStatus.CONFLICT
+    assert mutated.reason_code == "POST_WRITE_STATE_CONFLICT"
+    assert mutated.reconciliation_required is False
+
+    monkeypatch.setenv("HUGEGRAPH_GRAPH", "other_graph")
+    drifted = graph_write_adapter.delete_edge_adapter(plan, operation, 1)
+    assert drifted.status is ApplyStatus.REJECTED
+    assert drifted.reason_code == "TARGET_CHANGED"
+
+
+@pytest.mark.parametrize(
+    "write_result",
+    [
+        {"success": False, "error_type": "timeout_error"},
+        {"success": False, "error_type": "connection_error"},
+        {"ok": True, "data": {"affected": 1}},
+        {},
+    ],
+)
+def test_create_vertex_ambiguous_or_unobserved_write_records_unknown(monkeypatch, write_result):
+    plan = _import_plan()
+    operation = plan.operations[0]
+    monkeypatch.setattr(
+        graph_write_adapter.gremlin_tools,
+        "execute_gremlin_read",
+        lambda _query: {"ok": True, "data": {"data": []}},
+    )
+    monkeypatch.setattr(
+        graph_write_adapter.gremlin_tools,
+        "execute_gremlin_write",
+        lambda _query, **_kwargs: write_result,
+    )
+
+    receipt = graph_write_adapter.create_vertex_adapter(plan, operation, 1)
+
+    assert receipt.status is ApplyStatus.UNKNOWN
+    assert receipt.reason_code == "WRITE_RESULT_AMBIGUOUS"
+    assert receipt.reconciliation_required is True

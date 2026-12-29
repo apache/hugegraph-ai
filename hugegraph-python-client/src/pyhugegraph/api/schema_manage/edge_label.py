@@ -18,6 +18,7 @@
 # pylint: disable=logging-fstring-interpolation
 
 import json
+from urllib.parse import quote
 
 from pyhugegraph.api.common import HugeParamsBase
 from pyhugegraph.utils.huge_decorator import decorator_create, decorator_params
@@ -81,7 +82,8 @@ class EdgeLabel(HugeParamsBase):
 
     @decorator_params
     def if_not_exist(self) -> "EdgeLabel":
-        path = f"schema/edgelabels/{self._parameter_holder.get_value('name')}"
+        encoded_name = quote(str(self._parameter_holder.get_value("name")), safe="")
+        path = f"schema/edgelabels/{encoded_name}"
         if _ := self._sess.request(path, validator=ResponseValidation(strict=False)):
             self._parameter_holder.set("not_exist", False)
         return self
@@ -134,7 +136,8 @@ class EdgeLabel(HugeParamsBase):
 
     @decorator_params
     def remove(self):
-        path = f"schema/edgelabels/{self._parameter_holder.get_value('name')}"
+        encoded_name = quote(str(self._parameter_holder.get_value("name")), safe="")
+        path = f"schema/edgelabels/{encoded_name}"
         self.clean_parameter_holder()
         if response := self._sess.request(path, "DELETE"):
             return f'remove EdgeLabel success, Detail: "{response!s}"'
@@ -150,7 +153,7 @@ class EdgeLabel(HugeParamsBase):
             if key in dic:
                 data[key] = dic[key]
 
-        path = f"schema/edgelabels/{data['name']}?action=append"
+        path = f"schema/edgelabels/{quote(str(data['name']), safe='')}?action=append"
         self.clean_parameter_holder()
         if response := self._sess.request(path, "PUT", data=json.dumps(data)):
             return f'append EdgeLabel success, Detail: "{response!s}"'
@@ -163,7 +166,7 @@ class EdgeLabel(HugeParamsBase):
         user_data = (
             self._parameter_holder.get_value("user_data") if self._parameter_holder.get_value("user_data") else {}
         )
-        path = f"schema/edgelabels/{name}?action=eliminate"
+        path = f"schema/edgelabels/{quote(str(name), safe='')}?action=eliminate"
         data = {"name": name, "user_data": user_data}
         self.clean_parameter_holder()
         if response := self._sess.request(path, "PUT", data=json.dumps(data)):

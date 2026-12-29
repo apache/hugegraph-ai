@@ -16,6 +16,8 @@
 # under the License.
 
 
+from urllib.parse import quote
+
 from pyhugegraph.api.common import HugeParamsBase
 from pyhugegraph.structure.services_data import ServiceCreateParameters
 
@@ -61,7 +63,8 @@ class ServicesManager(HugeParamsBase):
         Returns:
             dict: A dictionary containing the response from the HTTP request.
         """
-        return self.session.request(f"/graphspaces/{graphspace}/services", "POST", data=body_params.dumps())
+        encoded_graphspace = quote(str(graphspace), safe="")
+        return self.session.request(f"/graphspaces/{encoded_graphspace}/services", "POST", data=body_params.dumps())
 
     def list_services(self, graphspace: str):  # pylint: disable=unused-argument
         """
@@ -81,7 +84,8 @@ class ServicesManager(HugeParamsBase):
                 "services": ["service1", "service2"]
             }
         """
-        return self.session.request(f"/graphspaces/{graphspace}/services")
+        encoded_graphspace = quote(str(graphspace), safe="")
+        return self.session.request(f"/graphspaces/{encoded_graphspace}/services")
 
     def get_service(self, graphspace: str, service: str):  # pylint: disable=unused-argument
         """
@@ -104,7 +108,9 @@ class ServicesManager(HugeParamsBase):
                 // ... other service details
             }
         """
-        return self.session.request(f"/graphspaces/{graphspace}/services/{service}")
+        encoded_graphspace = quote(str(graphspace), safe="")
+        encoded_service = quote(str(service), safe="")
+        return self.session.request(f"/graphspaces/{encoded_graphspace}/services/{encoded_service}")
 
     def delete_service(self, graphspace: str, service: str):  # pylint: disable=unused-argument
         """
@@ -120,7 +126,10 @@ class ServicesManager(HugeParamsBase):
         Returns:
             None
         """
-        return self._sess.request(
-            f"/graphspaces/{graphspace}/services/{service}?confirm_message=I'm sure to delete the service",
+        encoded_graphspace = quote(str(graphspace), safe="")
+        encoded_service = quote(str(service), safe="")
+        return self.session.request(
+            f"/graphspaces/{encoded_graphspace}/services/{encoded_service}",
             "DELETE",
+            params={"confirm_message": "I'm sure to delete the service"},
         )

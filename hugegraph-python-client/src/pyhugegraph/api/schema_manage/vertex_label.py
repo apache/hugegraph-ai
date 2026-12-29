@@ -16,6 +16,7 @@
 # under the License.
 
 import json
+from urllib.parse import quote
 
 from pyhugegraph.api.common import HugeParamsBase
 from pyhugegraph.utils.huge_decorator import decorator_create, decorator_params
@@ -76,7 +77,8 @@ class VertexLabel(HugeParamsBase):
         return self
 
     def if_not_exist(self) -> "VertexLabel":
-        path = f"schema/vertexlabels/{self._parameter_holder.get_value('name')}"
+        encoded_name = quote(str(self._parameter_holder.get_value("name")), safe="")
+        path = f"schema/vertexlabels/{encoded_name}"
         if _ := self._sess.request(path, validator=ResponseValidation(strict=False)):
             self._parameter_holder.set("not_exist", False)
         return self
@@ -111,7 +113,7 @@ class VertexLabel(HugeParamsBase):
         properties = dic.get("properties", [])
         nullable_keys = dic.get("nullable_keys", [])
         user_data = dic.get("user_data", {})
-        path = f"schema/vertexlabels/{dic['name']}?action=append"
+        path = f"schema/vertexlabels/{quote(str(dic['name']), safe='')}?action=append"
         data = {
             "name": dic["name"],
             "properties": properties,
@@ -127,7 +129,7 @@ class VertexLabel(HugeParamsBase):
     @decorator_params
     def remove(self) -> str:
         name = self._parameter_holder.get_value("name")
-        path = f"schema/vertexlabels/{name}"
+        path = f"schema/vertexlabels/{quote(str(name), safe='')}"
         self.clean_parameter_holder()
         if response := self._sess.request(path, "DELETE"):
             return f'remove VertexLabel success, Detail: "{response!s}"'
@@ -137,7 +139,7 @@ class VertexLabel(HugeParamsBase):
     @decorator_params
     def eliminate(self) -> str:
         name = self._parameter_holder.get_value("name")
-        path = f"schema/vertexlabels/{name}/?action=eliminate"
+        path = f"schema/vertexlabels/{quote(str(name), safe='')}/?action=eliminate"
 
         dic = self._parameter_holder.get_dic()
         user_data = dic.get("user_data", {})

@@ -61,14 +61,18 @@ def test_missing_readonly_prompt_uses_memory_without_creating_files(tmp_path, mo
 
 
 @pytest.mark.contract
-@pytest.mark.parametrize("contents", ["", "# No prompt overrides\n"], ids=["empty", "comments-only"])
+@pytest.mark.parametrize(
+    "contents",
+    [b"", b"# No prompt overrides\n", b"# No prompt overrides\r\n"],
+    ids=["empty", "comments-only", "comments-only-crlf"],
+)
 def test_empty_prompt_file_uses_defaults_without_rewriting(tmp_path, monkeypatch, contents):
     from types import SimpleNamespace
 
     from hugegraph_llm.config.prompt_config import PromptConfig
 
     path = tmp_path / "config_prompt.yaml"
-    path.write_text(contents, encoding="utf-8")
+    path.write_bytes(contents)
     monkeypatch.setattr(base_prompt_config, "yaml_file_path", str(path))
     settings = PromptConfig(SimpleNamespace(language="EN"))
 
@@ -76,7 +80,7 @@ def test_empty_prompt_file_uses_defaults_without_rewriting(tmp_path, monkeypatch
 
     assert settings.answer_prompt == settings.answer_prompt_EN
     assert settings.extract_graph_prompt == settings.extract_graph_prompt_EN
-    assert path.read_bytes() == contents.encode("utf-8")
+    assert path.read_bytes() == contents
 
 
 @pytest.mark.contract

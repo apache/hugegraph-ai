@@ -35,6 +35,7 @@ from pyhugegraph.client import PyHugeClient
 from pyhugegraph.utils.exceptions import ResponseTooLargeError
 from pyhugegraph.utils.huge_config import HGraphConfig
 from pyhugegraph.utils.huge_requests import HGraphSession, _BoundedStreamDecompressor, _DeadlineReader
+from pyhugegraph.utils.util import ResponseValidation
 from urllib3.util.ssltransport import SSLTransport
 
 pytestmark = pytest.mark.contract
@@ -264,7 +265,8 @@ def test_deadline_only_request_advertises_supported_accept_encoding():
 
 
 @pytest.mark.parametrize("seekable", [True, False])
-def test_guarded_put_replays_from_original_offset_or_returns_first_error(seekable):
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_guarded_put_replays_from_original_offset_or_returns_first_error(seekable, disconnect):
     bodies = []
 
     class _Body(BytesIO):
@@ -280,6 +282,9 @@ def test_guarded_put_replays_from_original_offset_or_returns_first_error(seekabl
     class _PutHandler(BaseHTTPRequestHandler):
         def do_PUT(self):
             bodies.append(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            if disconnect and len(bodies) == 1:
+                self.close_connection = True
+                return
             self.send_response(502 if len(bodies) == 1 else 200)
             self.send_header("Content-Length", "2")
             self.end_headers()
@@ -302,8 +307,14 @@ def test_guarded_put_replays_from_original_offset_or_returns_first_error(seekabl
         with contextlib.closing(HGraphSession(cfg, retries=1, backoff_factor=0)) as sess:
             body = _Body(b"skip-payload")
             body.read(5)
-            resp = sess.request("sample", method="PUT", data=body, max_response_bytes=1024, validator=lambda r, **kw: r)
-            assert resp.status_code == (200 if seekable else 502)
+            if disconnect and not seekable:
+                with pytest.raises(requests.ConnectionError):
+                    sess.request("sample", method="PUT", data=body, max_response_bytes=1024)
+            else:
+                resp = sess.request(
+                    "sample", method="PUT", data=body, max_response_bytes=1024, validator=lambda r, **kw: r
+                )
+                assert resp.status_code == (200 if seekable else 502)
             assert bodies == ([b"payload", b"payload"] if seekable else [b"payload"])
     finally:
         server.shutdown()
@@ -645,6 +656,9 @@ def test_redirect_within_limit_preserves_session_hooks_and_cookies():
             assert response.next.url.endswith("/next")
             assert injected.cookies.get("seen") == "yes"
             assert seen == [302]
+            raw = session.request("redirect", max_response_bytes=2, validator=ResponseValidation(content_type="raw"))
+            assert raw.status_code == 302
+            assert raw.content == b"[]"
     finally:
         server.shutdown()
         server.server_close()
@@ -772,3 +786,96 @@ def test_deadline_rejects_stream_added_during_preparation(http_client, monkeypat
     with pytest.raises(ValueError, match="deadline_seconds"):
         http_client.session.request("upload", method="POST", data=b"ready", deadline_seconds=1)
     dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize("guard", [{"max_response_bytes": 128}, {"deadline_seconds": 2}])
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_guarded_get_replays_iterator_query(guard, disconnect):
+    targets = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            targets.append(self.path)
+            if len(targets) == 1 and disconnect:
+                self.close_connection = True
+                return
+            self.send_response(502 if len(targets) == 1 else 200)
+            self.end_headers()
+            self.wfile.write(b'{"edges":[]}')
+
+        def log_message(self, format, *args):
+            pass
+
+    server, _ = _start_server(Handler)
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+        with (
+            PyHugeClient(url, "hugegraph", "", "", graphspace="DEFAULT") as client,
+            client.session.request_guard(**guard),
+        ):
+            client.rest().edges.list(ids=iter(["a", "b"]))
+        assert targets[0].endswith("?ids=a&ids=b")
+        assert targets == [targets[0]] * 2
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("guard", [{"max_response_bytes": 128}, {"deadline_seconds": 2}])
+def test_guarded_delete_rejects_json_redirect(guard):
+    targets = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_DELETE(self):
+            targets.append(self.path)
+            self.send_response(307)
+            self.send_header("Location", "/new")
+            self.end_headers()
+            self.wfile.write(b'{"message":"moved"}')
+
+        def log_message(self, format, *args):
+            pass
+
+    server, _ = _start_server(Handler)
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+        with (
+            PyHugeClient(url, "hugegraph", "", "", graphspace="DEFAULT") as client,
+            client.session.request_guard(**guard),
+        ):
+            with pytest.raises(requests.HTTPError, match="307") as exc:
+                client.graph().remove_vertex_by_id(42)
+            assert exc.value.response.status_code == 307
+        assert len(targets) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("empty_pairs", [False, True])
+def test_guarded_retry_preserves_session_query_semantics(empty_pairs):
+    targets = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            targets.append(self.path)
+            self.send_response(502 if len(targets) == 1 else 200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, format, *args):
+            pass
+
+    server, _ = _start_server(Handler)
+    try:
+        cfg = HGraphConfig(f"http://127.0.0.1:{server.server_port}", "", "", "hugegraph", "DEFAULT")
+        injected = requests.Session()
+        injected.params = {"ids": iter(["a", "b"]), "lang": "en"}
+        params = iter([]) if empty_pairs else {"lang": None, "q": "x"}
+        with contextlib.closing(HGraphSession(cfg, session=injected)) as session:
+            session.request("sample", params=params, max_response_bytes=128)
+        assert targets == [targets[0]] * 2
+        assert targets[0].partition("?")[2] == ("" if empty_pairs else "ids=a&ids=b&q=x")
+    finally:
+        server.shutdown()
+        server.server_close()

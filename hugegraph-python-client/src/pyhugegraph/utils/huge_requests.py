@@ -22,7 +22,7 @@ import logging
 import math
 import time
 import zlib
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
@@ -357,6 +357,26 @@ def _prepare_deadline_upload(kwargs: dict[str, Any]) -> None:
     raise ValueError("deadline_seconds requires a buffered request body. Materialize streaming data before dispatch.")
 
 
+def _replayable_params(params, defaults):
+    """Snapshot query pairs and multi-value fields before Requests consumes them."""
+    if isinstance(params, (str, bytes)):
+        return params
+    mapping = isinstance(params, Mapping)
+    if mapping and isinstance(defaults, Mapping):
+        # Keep explicit None overrides so Requests drops those session keys.
+        params = {**defaults, **params}
+    pairs = params.items() if mapping else params
+    fields = [
+        (key, list(value) if isinstance(value, Iterable) and not isinstance(value, (str, bytes)) else value)
+        for key, value in pairs
+    ]
+    if mapping:
+        return dict(fields)
+    # A truthy iterator of pairs bypasses Session.params even when empty.
+    # An empty list would be replaced with {} by Session.request.
+    return fields or iter(())
+
+
 def _retry_body_position(kwargs: dict[str, Any]) -> tuple[bool, int | None]:
     """A guarded retry prepares a new request, so its input must be replayable."""
     if kwargs.get("files"):
@@ -632,6 +652,8 @@ class HGraphSession:
             replayable, body_position = _retry_body_position(kwargs)
             if replayable:
                 remaining_retries = max(0, int(self._retries))
+        if remaining_retries and (kwargs.get("params") or session.params):
+            kwargs["params"] = _replayable_params(kwargs.get("params") or {}, session.params)
         retry_policy = Retry(
             total=remaining_retries, status_forcelist=self._status_forcelist, backoff_factor=self._backoff_factor
         )
@@ -648,7 +670,10 @@ class HGraphSession:
                 ):
                     raise
                 if body_position is not None:
-                    kwargs["data"].seek(body_position)
+                    try:
+                        kwargs["data"].seek(body_position)
+                    except (OSError, ValueError):
+                        raise exc from None
                 retry_policy = retry_policy.increment(method=method, url=url, error=exc)
                 delay = retry_policy.get_backoff_time()
             else:
@@ -727,4 +752,6 @@ class HGraphSession:
                 redact_sensitive_data(kwargs),
                 response,
             )
+        if guarded and isinstance(validator, ResponseValidation):
+            validator.check_redirect(response)
         return validator(response, method=method, path=path)

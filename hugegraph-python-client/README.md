@@ -63,7 +63,11 @@ The client adapter checks redirect bodies before Requests prepares the next requ
 A deadline cannot cancel work already running on the server or interrupt a blocking DNS lookup.
 
 With a byte or time limit, the client disables automatic redirects and accepts identity, gzip and deflate responses.
-It reads the body before validation. For non-redirect responses, custom Requests response hooks run first. A hook that reads the body itself can allocate memory before the client checks the decoded size. Compressed transfers also have a wire limit of
+The built-in JSON and text validators raise `requests.HTTPError` for an unfollowed redirect. Use `ResponseValidation(content_type="raw")` to inspect the bounded response.
+The deadline covers transport. Validation runs afterwards and may finish past the deadline.
+Response hooks see intermediate responses before the guarded retry decision. A hook that raises on a 502 can stop the retry.
+For non-redirect responses, a hook that reads the body can allocate memory before the client checks its decoded size.
+Compressed transfers also have a wire limit of
 `max(2 * max_response_bytes, max_response_bytes + 4096)` when a byte limit is set.
 
 ## Choose an API

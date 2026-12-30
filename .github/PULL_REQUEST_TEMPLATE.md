@@ -1,0 +1,54 @@
+<!--
+Keep the PR focused on one issue. Use type(scope): description, e.g. "fix(llm): handle empty retrieval results".
+The scope is optional. Mark applicable boxes with [x].
+See https://github.com/apache/hugegraph/blob/master/docs/CONTRIBUTING.md#write-the-pr-description
+-->
+
+## Purpose of the PR
+
+<!--
+Link any related issue. Use "Closes #1234" only if this PR resolves it.
+Link any related design or mailing list discussion.
+Give one input or scenario. What happens today, why, and what should happen after this change?
+-->
+
+## Main Changes
+
+<!-- Explain how the change works and include an inline image with descriptive alt text.
+See the writing guide linked above for examples and publishing steps. -->
+
+- [ ] I explained the before/after behavior and checked that the inline image renders and matches the diff.
+
+## Verifying these changes
+
+<!--
+Select the applicable option. Give the setup and observed results for the main path
+and a boundary case. Note untested cases. For benchmarks, include the baseline and workload.
+-->
+
+- [ ] Trivial rework / code cleanup without any test coverage. (No Need)
+- [ ] Covered by existing tests. <!-- Name them here. -->
+- [ ] Need tests and can be verified as follows:
+<!-- Add the command or steps and what you observed. -->
+
+## Does this PR potentially affect the following parts?
+
+<!-- DO NOT REMOVE THIS SECTION. CHECK THE PROPER BOX ONLY. -->
+
+- [ ]  Dependencies ([add/update license](https://hugegraph.apache.org/docs/contribution-guidelines/contribute/#make-and-verify-changes) info in `LICENSE` & `NOTICE` and update the relevant `pyproject.toml`)
+- [ ]  Modify configurations
+- [ ]  The public API
+- [ ]  Other affects (typed here)
+- [ ]  Nope
+
+
+## Documentation Status
+
+Select one option and provide the documentation location when applicable.
+
+- [ ] `Doc - TODO`: required documentation is pending; complete it before merging.
+- [ ] `Doc - Done`: documentation is included here or linked below.
+- [ ] `Doc - No Need`: no user-visible documentation is affected.
+
+Documentation files in this PR or paired hugegraph-doc PR:
+<!-- For No Need, leave this blank. A follow-up issue alone does not replace required documentation. -->

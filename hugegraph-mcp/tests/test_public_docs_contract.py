@@ -151,6 +151,8 @@ def _configuration_table_names(path: Path) -> set[str]:
 
 def _environment_variables_read_by_source() -> set[str]:
     names = {name for name in CONFIG_ENV_NAMES if name.startswith("HUGEGRAPH_")}
+    # The HTTP verifier passes these names through _required() before calling os.getenv().
+    names.update(re.findall(r"""["'](HUGEGRAPH_MCP_OAUTH_[A-Z0-9_]+)["']""", _text(SOURCE_ROOT / "http_transport.py")))
     for source in SOURCE_ROOT.rglob("*.py"):
         names.update(re.findall(r"""os\.(?:getenv|environ\.get)\(\s*["'](HUGEGRAPH_[A-Z0-9_]+)""", _text(source)))
     return names

@@ -13,10 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import json
 from unittest.mock import MagicMock
 
 import pytest
+from fastmcp import Client
 from fastmcp.server.auth.providers.jwt import RSAKeyPair
 from starlette.testclient import TestClient
 
@@ -75,11 +77,19 @@ def test_http_initialize_and_list_read_tools(client, signing_key):
 
     response = _post(client, "tools/list", token)
     assert response.status_code == 200
-    assert {tool["name"] for tool in response.json()["result"]["tools"]} == {
+    http_schemas = {tool["name"]: tool["inputSchema"] for tool in response.json()["result"]["tools"]}
+    assert set(http_schemas) == {
         "inspect_graph_tool",
         "inspect_schema_tool",
         "query_graph_data_tool",
     }
+
+    async def core_schemas():
+        async with Client(server.mcp) as core:
+            return {tool.name: tool.input_schema for tool in await core.list_tools()}
+
+    schemas = asyncio.run(core_schemas())
+    assert http_schemas == {name: schemas[name] for name in http_schemas}
     assert _post(client, "tools/list").status_code == 401
 
 
@@ -136,6 +146,35 @@ def test_http_schema_suggests_only_available_tools(client, signing_key, monkeypa
     assert payload["ok"]
     assert "query_graph_data_tool" in str(payload["next_actions"])
     assert "apply_schema_tool" not in str(payload["next_actions"])
+
+
+def test_http_inspect_graph_with_counts(client, signing_key, monkeypatch):
+    from hugegraph_mcp import gremlin_tools, schema_tools
+
+    schema = MagicMock()
+    schema.__enter__.return_value.schema.return_value.get_schema.return_value = {"vertexlabels": []}
+    monkeypatch.setattr(schema_tools, "_build_client", lambda: schema)
+    counts = {"g.V().count()": 23, "g.E().count()": 41}
+    readers = []
+
+    def build_reader(*args, **kwargs):
+        owner = MagicMock()
+        owner.__enter__.return_value.gremlin.return_value.exec.side_effect = lambda query: {"data": [counts[query]]}
+        readers.append(owner)
+        return owner
+
+    monkeypatch.setattr(gremlin_tools, "build_hugegraph_client", build_reader)
+    token = signing_key.create_token(issuer=ISSUER, audience=AUDIENCE, scopes=["hugegraph:read"])
+    params = {"name": "inspect_graph_tool", "arguments": {"include_counts": True}}
+    response = _post(client, "tools/call", token, params)
+    payload = json.loads(response.json()["result"]["content"][0]["text"])
+    assert payload["ok"]
+    assert payload["data"]["vertex_count"] == 23
+    assert payload["data"]["edge_count"] == 41
+    schema.__exit__.assert_called_once_with(None, None, None)
+    assert len(readers) == 2
+    for reader in readers:
+        reader.__exit__.assert_called_once_with(None, None, None)
 
 
 def test_http_lifespan_restart(application, signing_key):

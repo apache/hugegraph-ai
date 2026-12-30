@@ -36,20 +36,20 @@ The environment installs both packages from this checkout. Keep commands relativ
 to the repository root. For Windows setup, see the [README](../README.md#developer-notes);
 the shell and Docker examples in this checklist use POSIX syntax.
 
-The server uses STDIO and does not listen on a network address. The MCP client
-must launch the server as its child and hold its stdin/stdout pipes. Run the
-provided client from the repository root using the environment above:
+By default, the server uses stdio and does not listen on a network address.
+The MCP client launches the server as a child and holds its stdin/stdout pipes.
+If you tried [Streamable HTTP](../README.md#optional-read-only-streamable-http), unset the transport variable first.
+The child inherits your environment. Run this check from the repository root:
 
 ```bash
+unset HUGEGRAPH_MCP_TRANSPORT
 .venv-mcp/bin/python hugegraph-mcp/examples/stdio_check.py --interactive
 ```
 
-The client launches `sys.executable -m hugegraph_mcp.server` with inherited
-environment, initializes the session, checks real graph availability, and lists
-tools. It then accepts one `tools/call`
-JSON object per input line. Paste each JSON block below as one line. Keep the
-client running while reviewing returned IDs; use another terminal for fixture
-seeding. Replace `<RUN_ID>` with one unique suffix and preserve exact IDs returned
+The client launches `sys.executable -m hugegraph_mcp.server`, initializes the session,
+checks real graph availability, and lists tools. It then accepts one `tools/call` JSON object per input line.
+Paste each JSON block below as one line. Keep the client running while reviewing returned IDs and use another terminal for fixture seeding.
+Replace `<RUN_ID>` with one unique suffix and preserve exact IDs returned
 by the server. Each JSON block is the `tools/call` name and arguments payload.
 
 Clean up after validation:

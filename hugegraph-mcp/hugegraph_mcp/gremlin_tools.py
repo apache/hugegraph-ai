@@ -68,7 +68,8 @@ class GremlinExecutor:
             request_timeout_seconds=request_timeout_seconds,
         )
 
-    def get_read_client(self):
+    def get_read_client(self) -> _GremlinRead:
+        """Return a single-use reader. Its first exec() closes the graph client, even on error."""
         return _GremlinRead(self._build_client(self._cfg.read_timeout_seconds))
 
     def get_write_client(self):

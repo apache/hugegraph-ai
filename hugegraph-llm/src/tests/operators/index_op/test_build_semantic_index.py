@@ -97,6 +97,14 @@ class TestBuildSemanticIndex(unittest.TestCase):
         # Check if the names are extracted correctly
         self.assertEqual(result, ["name1", "name2", "name3"])
 
+    def test_extract_names_preserves_colons_and_plain_vids(self):
+        builder = BuildSemanticIndex(self.mock_embedding, self.mock_vector_store_class)
+
+        vertices = ["1:http`://example.org", "2:part1`:part2", "3:part1:part2", "plain_vid"]
+        result = builder._extract_names(vertices)
+
+        self.assertEqual(result, ["http://example.org", "part1:part2", "part1:part2", "plain_vid"])
+
     def test_get_embeddings_parallel(self):
         # Create a builder
         builder = BuildSemanticIndex(self.mock_embedding, self.mock_vector_store_class)

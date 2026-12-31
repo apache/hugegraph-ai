@@ -54,6 +54,8 @@ graph TD;
 - **Load into GraphDB (2):** Store the extracted graph data into the database (automatically calls Update Vid Embedding to store vectors in the vector database)
 - **Update Vid Embedding:** Convert graph vid into vectors
 
+> **Note:** If a primary-key name contains a colon, older versions may have embedded only part of the name. **Update Vid Embedding** skips IDs already in the index. To pick up the corrected names for those IDs, rebuild the affected graph's `graph_vids` index from the complete set of vertex IDs.
+
 ### Execution Flow:
 
 1. Input text into the **Doc(s)** field.

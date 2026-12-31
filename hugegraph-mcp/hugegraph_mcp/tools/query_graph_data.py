@@ -14,6 +14,7 @@
 """Typed graph data query tool for core."""
 
 import json
+from contextlib import contextmanager
 from typing import Any
 
 from pyhugegraph.client import PyHugeClient
@@ -32,8 +33,10 @@ MAX_LIMIT = 500
 VALID_DIRECTIONS = frozenset({"OUT", "IN", "BOTH"})
 
 
+@contextmanager
 def _graph_manager():
-    return build_hugegraph_client(MCPConfig.from_env(), client_cls=PyHugeClient).graph()
+    with build_hugegraph_client(MCPConfig.from_env(), client_cls=PyHugeClient) as client:
+        yield client.graph()
 
 
 def query_graph_data(
@@ -94,20 +97,20 @@ def query_graph_data(
                 "Split the IDs into smaller batches or increase limit within configured bounds.",
                 {"ids_length": len(normalized_ids), "limit": bounded_limit},
             )
-        manager = _graph_manager()
-        result, next_page = _execute_query(
-            manager=manager,
-            target=target,
-            operation=operation,
-            id=id,
-            ids=normalized_ids,
-            label=label,
-            properties=properties,
-            limit=bounded_limit,
-            page=page,
-            vertex_id=vertex_id,
-            direction=normalized_direction,
-        )
+        with _graph_manager() as manager:
+            result, next_page = _execute_query(
+                manager=manager,
+                target=target,
+                operation=operation,
+                id=id,
+                ids=normalized_ids,
+                label=label,
+                properties=properties,
+                limit=bounded_limit,
+                page=page,
+                vertex_id=vertex_id,
+                direction=normalized_direction,
+            )
     except Exception as exc:
         return _query_error(exc)
 

@@ -35,6 +35,12 @@ class FakePyHugeClient:
         }
         self._schema = FakePyHugeClient.schema_data
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
     def schema(self):
         return FakeSchemaManager(self._schema)
 

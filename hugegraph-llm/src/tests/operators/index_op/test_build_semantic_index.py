@@ -289,6 +289,26 @@ class TestBuildSemanticIndex(unittest.TestCase):
         self.assertEqual(reloaded.get_all_properties(), ["1:keep"])
         self.assertEqual(reloaded.search([0.0, 1.0], top_k=1), [])
 
+    def test_run_rebuild_refreshes_already_indexed_colon_vid(self):
+        self.mock_settings.graph_name = self.temp_dir
+        self.mock_embedding.get_embedding_dim.return_value = 2
+        self.mock_embedding.get_texts_embeddings.return_value = [[0.0, 1.0]]
+        vid = "1:http`://example.org"
+        index = FaissVectorIndex(2)
+        index.add([[1.0, 0.0]], [vid])
+        index.save_index_by_name(self.temp_dir, "graph_vids")
+
+        builder = BuildSemanticIndex(self.mock_embedding, FaissVectorIndex)
+        result = builder.run({"vertices": [vid], "rebuild": True})
+
+        self.assertEqual(result["removed_vid_vector_num"], 1)
+        self.assertEqual(result["added_vid_vector_num"], 1)
+        self.mock_embedding.get_texts_embeddings.assert_called_once_with(["http://example.org"])
+        reloaded = FaissVectorIndex.from_name(2, self.temp_dir, "graph_vids")
+        self.assertEqual(reloaded.get_all_properties(), [vid])
+        self.assertEqual(reloaded.search([0.0, 1.0], top_k=1), [vid])
+        self.assertEqual(reloaded.search([1.0, 0.0], top_k=1), [])
+
 
 if __name__ == "__main__":
     unittest.main()

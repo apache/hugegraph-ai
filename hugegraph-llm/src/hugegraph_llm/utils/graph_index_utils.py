@@ -63,7 +63,7 @@ def get_vertex_details(vertex_ids: List[str], context: Dict[str, Any]) -> List[D
         url = context.get("url") or "http://localhost:8080"
         graph = context.get("graph") or "hugegraph"
         user = context.get("user") or "admin"
-        pwd = context.get("pwd") or "admin"
+        pwd = context["pwd"] if context.get("pwd") is not None else "admin"
         gs = context.get("graphspace") or None
         client = PyHugeClient(url, graph, user, pwd, gs)
     if not vertex_ids:

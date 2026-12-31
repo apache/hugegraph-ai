@@ -33,6 +33,7 @@ class GremlinGenerateSynthesize:
         schema: Optional[Union[dict, str]] = None,
         vertices: Optional[List[str]] = None,
         gremlin_prompt: Optional[str] = None,
+        use_raw_example: bool = True,
     ) -> None:
         self.llm = llm or LLMs().get_text2gql_llm()
         if isinstance(schema, dict):
@@ -40,6 +41,7 @@ class GremlinGenerateSynthesize:
         self.schema = schema
         self.vertices = vertices
         self.gremlin_prompt = gremlin_prompt or prompt.gremlin_generate_prompt
+        self.use_raw_example = use_raw_example
 
     # TODO: Tag is used to standardize gql output, maybe remove it in future
     def _extract_response(self, response: str, label: str = "gremlin") -> str:
@@ -69,7 +71,9 @@ class GremlinGenerateSynthesize:
     async def async_generate(self, context: Dict[str, Any]):
         async_tasks = {}
         query = context.get("query")
-        raw_example = [{"query": "who is peter", "gremlin": "g.V().has('name', 'peter')"}]
+        raw_example = (
+            [{"query": "who is peter", "gremlin": "g.V().has('name', 'peter')"}] if self.use_raw_example else None
+        )
         raw_prompt = self.gremlin_prompt.format(
             query=query,
             schema=self.schema,
@@ -105,7 +109,9 @@ class GremlinGenerateSynthesize:
 
     def sync_generate(self, context: Dict[str, Any]):
         query = context.get("query")
-        raw_example = [{"query": "who is peter", "gremlin": "g.V().has('name', 'peter')"}]
+        raw_example = (
+            [{"query": "who is peter", "gremlin": "g.V().has('name', 'peter')"}] if self.use_raw_example else None
+        )
         raw_prompt = self.gremlin_prompt.format(
             query=query,
             schema=self.schema,

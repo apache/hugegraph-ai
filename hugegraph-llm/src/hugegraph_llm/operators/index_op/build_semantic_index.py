@@ -28,10 +28,16 @@ from hugegraph_llm.utils.log import log
 
 
 class BuildSemanticIndex:
-    def __init__(self, embedding: BaseEmbedding, vector_index: type[VectorStoreBase]):
-        self.vid_index = vector_index.from_name(embedding.get_embedding_dim(), huge_settings.graph_name, "graph_vids")
+    def __init__(self, embedding: BaseEmbedding, vector_index: type[VectorStoreBase], graph_client_config=None):
+        if graph_client_config:
+            # One snapshot for the schema client, the graph name and the index
+            # key, so a concurrent /config/graph update cannot mix targets.
+            self.graph_name = graph_client_config.get("graph") or huge_settings.graph_name
+        else:
+            self.graph_name = huge_settings.graph_name
+        self.vid_index = vector_index.from_name(embedding.get_embedding_dim(), self.graph_name, "graph_vids")
         self.embedding = embedding
-        self.sm = SchemaManager(huge_settings.graph_name)
+        self.sm = SchemaManager(self.graph_name, connection=graph_client_config)
 
     def _extract_names(self, vertices: list[str]) -> list[str]:
         return [v.split(":")[1] for v in vertices]
@@ -73,7 +79,7 @@ class BuildSemanticIndex:
             self.vid_index.add(added_embeddings, added_vids)
 
         if removed_num or added_vids:
-            self.vid_index.save_index_by_name(huge_settings.graph_name, "graph_vids")
+            self.vid_index.save_index_by_name(self.graph_name, "graph_vids")
         else:
             log.debug("No vertex index changes to save.")
         context.update(

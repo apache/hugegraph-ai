@@ -19,9 +19,11 @@
 import asyncio
 from typing import Any, Dict, List
 
+from hugegraph_llm.config import resource_path
 from hugegraph_llm.indices.vector_index.base import VectorStoreBase
 from hugegraph_llm.models.embeddings.base import BaseEmbedding
 from hugegraph_llm.utils.embedding_utils import get_embeddings_parallel
+from hugegraph_llm.utils.gremlin_example_index_lock import gremlin_example_index_lock
 
 
 # FIXME: we need keep the logic same with build_semantic_index.py
@@ -50,9 +52,10 @@ class BuildGremlinExampleIndex:
             raise ValueError(f"Embedding service returned empty result for {len(self.examples)} gremlin examples")
 
         embed_dim = len(examples_embedding[0])
-        vector_index = self.vector_index.from_name(embed_dim, self.vector_index_name)
-        vector_index.add(examples_embedding, self.examples)
-        vector_index.save_index_by_name(self.vector_index_name)
+        with gremlin_example_index_lock(resource_path):
+            vector_index = self.vector_index.from_name(embed_dim, self.vector_index_name)
+            vector_index.add(examples_embedding, self.examples)
+            vector_index.save_index_by_name(self.vector_index_name)
 
         context["embed_dim"] = embed_dim
         return context

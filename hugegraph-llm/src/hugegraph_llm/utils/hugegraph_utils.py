@@ -51,10 +51,7 @@ def get_hg_client(connection=None):
             "pwd": huge_settings.graph_pwd,
             "graphspace": huge_settings.graph_space,
         }
-    configured = _normalize_graph_url(huge_settings.graph_url)
     requested = _normalize_graph_url(connection["url"])
-    if requested != configured:
-        raise ValueError("Request graph URL must match the configured HugeGraph URL")
     return PyHugeClient(
         url=requested,
         graph=connection["graph"],

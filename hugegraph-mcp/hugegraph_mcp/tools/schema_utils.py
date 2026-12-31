@@ -21,15 +21,25 @@ from hugegraph_mcp.tools.schema_contract import (
 )
 
 __all__ = [
+    "SCHEMA_COLLECTION_ALIASES",
     "edge_schema_endpoint_label",
     "normalized_schema_summary",
     "primary_key_names",
     "property_cardinalities",
     "property_names",
+    "schema_entries",
     "schema_name",
     "schema_payload",
     "user_data_without_server_metadata",
 ]
+
+
+SCHEMA_COLLECTION_ALIASES: dict[str, tuple[str, ...]] = {
+    "property_key": ("propertykeys", "property_keys", "propertyKeys"),
+    "vertex_label": ("vertexlabels", "vertex_labels", "vertexLabels"),
+    "edge_label": ("edgelabels", "edge_labels", "edgeLabels"),
+    "index_label": ("indexlabels", "index_labels", "indexLabels"),
+}
 
 
 def schema_name(item: Any) -> str | None:
@@ -54,7 +64,7 @@ def property_cardinalities(
     raw = schema_payload(live_schema)
     if raw is None:
         return {}
-    property_keys = _property_key_items(raw)
+    property_keys = schema_entries(raw, "property_key")
     if not isinstance(property_keys, list):
         return {}
 
@@ -74,10 +84,6 @@ def property_cardinalities(
         normalized = str(cardinality or "SINGLE").strip().upper()
         cardinalities[name] = normalized
     return cardinalities
-
-
-def _property_key_items(raw_schema: dict[str, Any]) -> Any:
-    return _field_value(raw_schema, "propertykeys", "property_keys", "propertyKeys")
 
 
 def primary_key_names(vertex_label: dict[str, Any]) -> list[str]:
@@ -110,10 +116,11 @@ def user_data_without_server_metadata(value: Any) -> dict[Any, Any] | None:
     return {key: item for key, item in value.items() if not (isinstance(key, str) and key.startswith("~"))}
 
 
-def edge_schema_endpoint_label(edge_schema: dict[str, Any], endpoint: str) -> Any:
-    if endpoint == "source":
-        return edge_schema.get("source_label") or edge_schema.get("sourceLabel")
-    return edge_schema.get("target_label") or edge_schema.get("targetLabel")
+def edge_schema_endpoint_label(edge_schema: Any, endpoint: str) -> Any:
+    snake, camel = f"{endpoint}_label", f"{endpoint}Label"
+    if isinstance(edge_schema, dict):
+        return edge_schema.get(snake) or edge_schema.get(camel)
+    return getattr(edge_schema, snake, None) or getattr(edge_schema, camel, None)
 
 
 def _field_value(item: dict[str, Any], *names: str) -> Any:
@@ -192,14 +199,12 @@ def _normalize_schema_items(
     return sorted(normalized, key=lambda value: value["name"])
 
 
-def _schema_collection_items(raw_schema: dict[str, Any], kind: str) -> Any:
-    aliases: dict[str, tuple[str, ...]] = {
-        "property_key": ("propertykeys", "property_keys", "propertyKeys"),
-        "vertex_label": ("vertexlabels", "vertex_labels", "vertexLabels"),
-        "edge_label": ("edgelabels", "edge_labels", "edgeLabels"),
-        "index_label": ("indexlabels", "index_labels", "indexLabels"),
-    }
-    return _field_value(raw_schema, *aliases.get(kind, ()))
+def schema_entries(raw_schema: dict[str, Any], kind: str) -> Any:
+    """Return the first supported spelling, keeping explicit nulls visible to validators."""
+    for key in SCHEMA_COLLECTION_ALIASES[kind]:
+        if key in raw_schema:
+            return raw_schema[key]
+    return []
 
 
 def normalized_schema_summary(
@@ -223,22 +228,22 @@ def normalized_schema_summary(
     # so unrelated changes do not cause a false rejection during confirmation.
     return {
         "propertykeys": _normalize_schema_items(
-            _property_key_items(raw),
+            schema_entries(raw, "property_key"),
             field_specs=field_specs_for_kind("property_key"),
             include_user_data=include_user_data,
         ),
         "vertexlabels": _normalize_schema_items(
-            _schema_collection_items(raw, "vertex_label"),
+            schema_entries(raw, "vertex_label"),
             field_specs=field_specs_for_kind("vertex_label"),
             include_user_data=include_user_data,
         ),
         "edgelabels": _normalize_schema_items(
-            _schema_collection_items(raw, "edge_label"),
+            schema_entries(raw, "edge_label"),
             field_specs=field_specs_for_kind("edge_label"),
             include_user_data=include_user_data,
         ),
         "indexlabels": _normalize_schema_items(
-            _schema_collection_items(raw, "index_label"),
+            schema_entries(raw, "index_label"),
             field_specs=field_specs_for_kind("index_label"),
             include_user_data=include_user_data,
         ),

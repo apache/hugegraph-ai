@@ -184,3 +184,72 @@ def test_http_lifespan_restart(application, signing_key):
             response = _post(http, "tools/list", token)
             assert response.status_code == 200
             assert len(response.json()["result"]["tools"]) == 3
+
+
+@pytest.mark.parametrize(
+    ("method", "params"),
+    [
+        ("resources/list", {}),
+        ("resources/templates/list", {}),
+        ("resources/read", {"uri": "hugegraph://current/summary"}),
+        ("resources/read", {"uri": "hugegraph://current/schema/vertex_label/page/0"}),
+        ("resources/read", {"uri": "hugegraph://current/schema/vertex_label/name/person"}),
+        ("prompts/list", {}),
+        ("prompts/get", {"name": "explore_graph"}),
+    ],
+)
+def test_http_read_context_requires_same_scope(client, signing_key, method, params):
+    assert _post(client, method, params=params).status_code == 401
+    token = signing_key.create_token(issuer=ISSUER, audience=AUDIENCE, scopes=[])
+    assert _post(client, method, token, params).status_code == 401
+
+
+def test_http_read_context(client, signing_key, monkeypatch):
+    from hugegraph_mcp.tools import inspect_schema
+
+    owner = MagicMock()
+    owner.__enter__.return_value.schema.return_value.get_schema.return_value = {"vertexlabels": [{"name": "person"}]}
+    monkeypatch.setattr(inspect_schema, "build_hugegraph_client", lambda *args, **kwargs: owner)
+    token = signing_key.create_token(issuer=ISSUER, audience=AUDIENCE, scopes=["hugegraph:read"])
+    prompt = _post(client, "prompts/get", token, {"name": "explore_graph"})
+    assert "hugegraph://current/summary" in prompt.json()["result"]["messages"][0]["content"]["text"]
+    owner.__enter__.assert_not_called()
+    unknown = _post(client, "resources/read", token, {"uri": "hugegraph://other/summary"})
+    assert "error" in unknown.json()
+    owner.__enter__.assert_not_called()
+    read = _post(client, "resources/read", token, {"uri": "hugegraph://current/summary"})
+    assert json.loads(read.json()["result"]["contents"][0]["text"])["counts"]["vertex_label_count"] == 1
+    owner.__exit__.assert_called_once()
+
+
+def test_http_schema_discovery_and_lookup(client, signing_key, monkeypatch):
+    from hugegraph_mcp.tools import inspect_schema
+
+    owner = MagicMock()
+    owner.__enter__.return_value.schema.return_value.get_schema.return_value = {"vertexlabels": [{"name": "person"}]}
+    factory = MagicMock(return_value=owner)
+    monkeypatch.setattr(inspect_schema, "build_hugegraph_client", factory)
+    token = signing_key.create_token(issuer=ISSUER, audience=AUDIENCE, scopes=["hugegraph:read"])
+    response = _post(client, "resources/templates/list", token)
+    templates = response.json()["result"]["resourceTemplates"]
+    assert {item["uriTemplate"] for item in templates if item["mimeType"] == "application/json"} >= {
+        "hugegraph://current/schema/{kind}/page/{offset}",
+        "hugegraph://current/schema/{kind}/name/{name}",
+    }
+    for suffix in ("page/0", "name/person"):
+        invalid = _post(client, "resources/read", token, {"uri": f"hugegraph://current/schema/unknown/{suffix}"})
+        assert "error" in invalid.json()
+    factory.assert_not_called()
+
+    def read(uri):
+        response = _post(client, "resources/read", token, {"uri": uri})
+        (content,) = response.json()["result"]["contents"]
+        assert content["mimeType"] == "application/json"
+        return json.loads(content["text"])
+
+    page = read("hugegraph://current/schema/vertex_label/page/0")
+    assert page["items"] == [{"name": "person", "uri": "hugegraph://current/schema/vertex_label/name/person"}]
+    assert page["total"] == 1
+    assert page["next_uri"] is None
+    detail = read(page["items"][0]["uri"])
+    assert detail["definition"]["name"] == "person"

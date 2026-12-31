@@ -61,10 +61,36 @@ uvx hugegraph-mcp@1.8.0
 
 客户端连接 `http://127.0.0.1:8000/mcp`，每次请求通过 Authorization Bearer 传入由上述签发者签发的 RS256 JWT。
 令牌须包含匹配的受众、过期时间和 `hugegraph:read` 权限。进程启动时读取 RSA 公钥，更换公钥后需重启。
-HTTP 仅提供 `inspect_graph_tool`、`inspect_schema_tool` 和 `query_graph_data_tool`，共享同一图账号。服务无会话状态，不提供令牌签发、远程监听或多租户隔离。
+HTTP 的工具列表仅包含 `inspect_graph_tool`、`inspect_schema_tool` 和 `query_graph_data_tool`，共享同一图账号。服务无会话状态，不提供令牌签发、远程监听或多租户隔离。
 取消设置 `HUGEGRAPH_MCP_TRANSPORT` 并重启即可恢复 stdio。
 
 从源码运行时，在下方的开发环境中使用 `python -m hugegraph_mcp.server` 替代 uvx。停机可能中断正在执行的读取。
+
+## 只读资源与提示模板
+
+默认 core 工具集通过 stdio 和 Streamable HTTP 提供以下接口。HTTP 沿用相同的 Bearer 认证与 `hugegraph:read` 权限。legacy 保留原有工具集，不注册这些接口。
+
+| 接口 | 用法 |
+| --- | --- |
+| `hugegraph://current/summary` | 读取图名、图空间及属性键、顶点标签、边标签和索引标签的数量。它们是 Schema 定义数量，不代表图中实际的顶点数或边数。 |
+| `hugegraph://current/schema` | 读取与 `inspect_schema_tool(include_relations=false)` 的 `data.summary` 一致的结构化定义。 |
+| `hugegraph://current/schema/{kind}/page/{offset}` | 按名称排序的目录，从 0 开始。后端提供边的起点和终点时，目录会一并列出。 |
+| `hugegraph://current/schema/{kind}/name/{name}` | 按名称读取单个定义，返回 definition，省去完整摘要。 |
+| `explore_graph` | 获取探索图结构的步骤，无须参数。 |
+| `plan_graph_query` | 传入 `question`（去除首尾空白后 1 至 2000 个字符），获取规划只读查询的提示。 |
+
+通过 `resources/templates/list` 发现模板。类别支持 `vertex_label`、`edge_label`、`property_key` 和 `index_label`。
+已知名称时直接读取 `hugegraph://current/schema/vertex_label/name/person`。探索关系时先读 `hugegraph://current/schema/edge_label/page/0`。
+使用返回的 `items[].uri` 查看详情，直接沿用已编码的地址。使用 `next_uri` 翻页，直到其为 null。
+每页最多 20 项，受条目和字节限制，单项仍超限则报错。每页和每个详情请求都会从后端获取完整 Schema。分页只限制返回给客户端的内容。结构变更后应从第一页重新开始。
+在 Schema 稳定时，客户端可在同一个只读问题内复用同一身份下相同 URI 的成功响应。问题结束、Schema 或账号变更、用户要求刷新时，丢弃已保存的结果。
+如果名称（如 `.`）受 FastMCP 检查或 URI 规范化影响，目录项会返回 `uri: null`。
+此时可调用 `inspect_schema_tool`，将页面的 `kind` 和条目的 `name` 分别传入 `filter_kind` 和 `filter_name`。
+
+服务会校验 Schema 集合的类型。摘要直接统计列表长度，完整资源先检查条目上限再规范化。两者仍需从后端获取 Schema。
+所有资源返回 JSON。`current` 固定指向服务配置的图。每次读取时重新获取 Schema，不扫描全图，不调用 AI，也不访问写入计划库。
+`HUGEGRAPH_MCP_MAX_RESULT_ITEMS` 限制完整 Schema 的四类定义总数。超限时可改读分页目录。
+`HUGEGRAPH_MCP_MAX_RESULT_BYTES` 限制每份 JSON 的 UTF-8 字节数。超限或后端不可用时返回资源错误。提示模板只生成文本，不执行查询。
 
 ## 开发者说明
 

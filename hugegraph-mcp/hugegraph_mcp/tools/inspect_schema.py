@@ -22,19 +22,22 @@ from hugegraph_mcp.config import MCPConfig
 from hugegraph_mcp.envelope import ErrorType, envelope_err, envelope_ok
 from hugegraph_mcp.hugegraph_client import build_hugegraph_client
 from hugegraph_mcp.tools.schema_utils import (
+    SCHEMA_COLLECTION_ALIASES,
     edge_schema_endpoint_label,
     primary_key_names,
     property_names,
+    schema_entries,
     schema_name,
     schema_payload,
 )
 
-FILTER_KINDS = frozenset({"property_key", "vertex_label", "edge_label", "index_label"})
+FILTER_KINDS = frozenset(SCHEMA_COLLECTION_ALIASES)
+_COLLECTION_KEYS = frozenset(key for keys in SCHEMA_COLLECTION_ALIASES.values() for key in keys)
 
 
 @contextmanager
-def _schema_manager():
-    with build_hugegraph_client(MCPConfig.from_env(), client_cls=PyHugeClient) as client:
+def _schema_manager(cfg: MCPConfig):
+    with build_hugegraph_client(cfg, client_cls=PyHugeClient) as client:
         yield client.schema()
 
 
@@ -56,6 +59,7 @@ def inspect_schema(
     """
 
     filter_kind = _normalize_optional_str(filter_kind)
+    exact_name = filter_name
     filter_name = _normalize_optional_str(filter_name)
 
     validation_error = _validate_filter(filter_kind, filter_name)
@@ -63,25 +67,27 @@ def inspect_schema(
         return validation_error
 
     try:
-        with _schema_manager() as manager:
-            raw_schema = manager.get_schema()
-            if raw_schema is None:
-                return envelope_err(
-                    ErrorType.CONNECTION_FAILED,
-                    "HugeGraph Server returned an empty schema response.",
-                    retryable=True,
-                    source="inspect_schema_tool",
-                    next_actions=[
-                        "Check HugeGraph Server health and retry inspect_schema_tool.",
-                    ],
-                )
-            relations = _safe_get_relations(manager) if include_relations else []
+        raw_payload, relations = read_schema(MCPConfig.from_env(), include_relations=include_relations)
     except Exception as exc:
         return _schema_dependency_error(exc)
 
-    raw_payload = schema_payload(raw_schema) or raw_schema
-    summary = _build_summary(raw_payload, include_index_labels=include_index_labels)
-    filtered = _filter_schema(raw_payload, filter_kind, filter_name, summary)
+    if raw_payload is None:
+        return envelope_err(
+            ErrorType.CONNECTION_FAILED,
+            "HugeGraph Server returned an empty schema response.",
+            retryable=True,
+            source="inspect_schema_tool",
+            next_actions=[
+                "Check HugeGraph Server health and retry inspect_schema_tool.",
+            ],
+        )
+    summary = build_summary(raw_payload, include_index_labels=include_index_labels)
+    # Resource fallbacks pass literal names. Keep accepting padded input when no exact name exists.
+    filtered = None
+    if filter_kind and exact_name and exact_name != filter_name:
+        filtered = schema_definition(raw_payload, filter_kind, exact_name)
+    if filtered is None:
+        filtered = _filter_schema(raw_payload, filter_kind, filter_name, summary)
     if filtered is None:
         return envelope_err(
             ErrorType.NOT_FOUND,
@@ -162,22 +168,45 @@ def _schema_dependency_error(exc: Exception) -> dict[str, Any]:
     )
 
 
-def _build_summary(
+def read_schema(cfg: MCPConfig, *, include_relations: bool) -> tuple[dict[str, Any] | None, list[str]]:
+    """Fetch the configured target once for both tool and resource callers."""
+    with _schema_manager(cfg) as manager:
+        raw = manager.get_schema()
+        if raw is None:
+            return None, []
+        payload = schema_payload(raw)
+        if payload is None or _COLLECTION_KEYS.isdisjoint(payload):
+            raise ValueError("Invalid HugeGraph schema response")
+        for kind, aliases in SCHEMA_COLLECTION_ALIASES.items():
+            entries = schema_entries(payload, kind)
+            if not isinstance(entries, list) or any(not definition_name(item) for item in entries):
+                raise ValueError(f"Invalid schema collection: {kind}")
+            if any(payload[key] != entries for key in aliases if key in payload):
+                raise ValueError(f"Conflicting schema collections: {kind}")
+        relations = _safe_get_relations(manager) if include_relations else []
+    return payload, relations
+
+
+def schema_counts(raw_schema: dict[str, Any]) -> dict[str, int]:
+    """Count validated collections without materializing normalized definitions."""
+    return {f"{kind}_count": len(schema_entries(raw_schema, kind)) for kind in SCHEMA_COLLECTION_ALIASES}
+
+
+def build_summary(
     raw_schema: dict[str, Any],
     *,
     include_index_labels: bool,
 ) -> dict[str, Any]:
-    property_keys = [_normalize_schema_item(item) for item in _items(raw_schema, "propertykeys")]
-    vertex_labels = [_normalize_vertex_label(item) for item in _items(raw_schema, "vertexlabels")]
-    edge_labels = [_normalize_edge_label(item) for item in _items(raw_schema, "edgelabels")]
+    property_keys = [_normalize_schema_item(item) for item in schema_entries(raw_schema, "property_key")]
+    vertex_labels = [_normalize_vertex_label(item) for item in schema_entries(raw_schema, "vertex_label")]
+    edge_labels = [_normalize_edge_label(item) for item in schema_entries(raw_schema, "edge_label")]
     index_labels = (
-        [_normalize_schema_item(item) for item in _items(raw_schema, "indexlabels")] if include_index_labels else []
+        [_normalize_schema_item(item) for item in schema_entries(raw_schema, "index_label")]
+        if include_index_labels
+        else []
     )
     return {
-        "property_key_count": len(property_keys),
-        "vertex_label_count": len(vertex_labels),
-        "edge_label_count": len(edge_labels),
-        "index_label_count": len(_items(raw_schema, "indexlabels")),
+        **schema_counts(raw_schema),
         "property_keys": property_keys,
         "vertex_labels": vertex_labels,
         "edge_labels": edge_labels,
@@ -185,17 +214,12 @@ def _build_summary(
     }
 
 
-def _items(raw_schema: dict[str, Any], key: str) -> list[Any]:
-    values = raw_schema.get(key)
-    return values if isinstance(values, list) else []
-
-
 def _filter_schema(
     raw_schema: dict[str, Any],
     filter_kind: str | None,
     filter_name: str | None,
     summary: dict[str, Any],
-) -> dict[str, Any] | list[Any]:
+) -> dict[str, Any] | list[Any] | None:
     if filter_kind is None:
         return {
             "property_keys": summary["property_keys"],
@@ -204,18 +228,22 @@ def _filter_schema(
             "index_labels": summary["index_labels"],
         }
 
-    key = {
-        "property_key": "propertykeys",
-        "vertex_label": "vertexlabels",
-        "edge_label": "edgelabels",
-        "index_label": "indexlabels",
-    }[filter_kind]
-    normalized = [_normalize_kind_item(filter_kind, item) for item in _items(raw_schema, key)]
-    if filter_name is None:
-        return normalized
-    for item in normalized:
-        if item.get("name") == filter_name:
-            return item
+    if filter_name is not None:
+        return schema_definition(raw_schema, filter_kind, filter_name)
+    return [_normalize_kind_item(filter_kind, item) for item in schema_entries(raw_schema, filter_kind)]
+
+
+def definition_name(item: Any) -> str:
+    """Accept the same named objects as the schema normalizer."""
+    name = schema_name(item) or getattr(item, "name", None)
+    return name if isinstance(name, str) else ""
+
+
+def schema_definition(raw: dict[str, Any], kind: str, name: str) -> dict[str, Any] | None:
+    """Normalize only the requested definition."""
+    for item in schema_entries(raw, kind):
+        if definition_name(item) == name:
+            return _normalize_kind_item(kind, item)
     return None
 
 
@@ -239,9 +267,10 @@ def _normalize_vertex_label(item: Any) -> dict[str, Any]:
 
 def _normalize_edge_label(item: Any) -> dict[str, Any]:
     normalized = _normalize_schema_item(item)
-    if isinstance(item, dict):
+    if not isinstance(item, str):
         normalized["source_label"] = edge_schema_endpoint_label(item, "source")
         normalized["target_label"] = edge_schema_endpoint_label(item, "target")
+    if isinstance(item, dict):
         normalized["properties"] = sorted(property_names(item.get("properties")))
         nullable_keys = item.get("nullable_keys") or item.get("nullableKeys")
         normalized["nullable_keys"] = _names(nullable_keys)
@@ -251,6 +280,8 @@ def _normalize_edge_label(item: Any) -> dict[str, Any]:
 def _normalize_schema_item(item: Any) -> dict[str, Any]:
     if isinstance(item, dict):
         return dict(item)
+    if isinstance(item, str):
+        return {"name": item}
     result: dict[str, Any] = {}
     for name in (
         "name",

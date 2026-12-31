@@ -25,6 +25,7 @@ __all__ = [
     "index_settings",
     "runtime_config_lock",
     "snapshot_llm_settings",
+    "snapshot_index_settings",
 ]
 
 import threading
@@ -54,3 +55,14 @@ def snapshot_llm_settings() -> LLMConfig:
     """Copy one complete LLM configuration under the shared runtime lock."""
     with runtime_config_lock:
         return llm_settings.model_copy(deep=True)
+
+
+def snapshot_index_settings() -> IndexConfig:
+    """Copy one complete vector-index configuration under the shared runtime lock.
+
+    Connection code passes host, port and credentials from one snapshot, so a
+    concurrent `refresh_settings_snapshot()` cannot mix an old endpoint with
+    new credentials (or send a credential to the wrong store).
+    """
+    with runtime_config_lock:
+        return index_settings.model_copy(deep=True)

@@ -16,16 +16,28 @@
 # under the License.
 
 import uuid
-from typing import Any, Dict, List, Set, Union
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Union
 
 from qdrant_client import QdrantClient  # pylint: disable=import-error
 from qdrant_client.http import models  # pylint: disable=import-error
 
-from hugegraph_llm.config import index_settings
+from hugegraph_llm.config import snapshot_index_settings
 from hugegraph_llm.indices.vector_index.base import VectorStoreBase
 from hugegraph_llm.utils.log import log
 
 COLLECTION_NAME_PREFIX = "hugegraph_llm_"
+
+
+class _QdrantConnection(NamedTuple):
+    host: Optional[str]
+    port: int
+    api_key: Optional[str]
+
+
+def _connection_settings() -> _QdrantConnection:
+    """One locked snapshot: a refresh must not split endpoint and credentials."""
+    settings = snapshot_index_settings()
+    return _QdrantConnection(settings.qdrant_host, settings.qdrant_port, settings.qdrant_api_key)
 
 
 class QdrantVectorIndex(VectorStoreBase):
@@ -187,11 +199,8 @@ class QdrantVectorIndex(VectorStoreBase):
     @staticmethod
     def clean(*name: str):
         name_str = "_".join(name)
-        client = QdrantClient(
-            host=index_settings.qdrant_host,
-            port=index_settings.qdrant_port,
-            api_key=index_settings.qdrant_api_key,
-        )
+        host, port, api_key = _connection_settings()
+        client = QdrantClient(host=host, port=port, api_key=api_key)
         collections = client.get_collections().collections
         collection_names = [collection.name for collection in collections]
         name_str = COLLECTION_NAME_PREFIX + name_str
@@ -200,24 +209,22 @@ class QdrantVectorIndex(VectorStoreBase):
 
     @staticmethod
     def from_name(embed_dim: int, *name: str) -> "QdrantVectorIndex":
-        assert index_settings.qdrant_host, "Qdrant host is not configured"
+        host, port, api_key = _connection_settings()
+        assert host, "Qdrant host is not configured"
         name_str = "_".join(name)
         return QdrantVectorIndex(
             name=name_str,
-            host=index_settings.qdrant_host,
-            port=index_settings.qdrant_port,
+            host=host,
+            port=port,
             embed_dim=embed_dim,
-            api_key=index_settings.qdrant_api_key,
+            api_key=api_key,
         )
 
     @staticmethod
     def exist(*name: str) -> bool:
         name_str = "_".join(name)
-        client = QdrantClient(
-            host=index_settings.qdrant_host,
-            port=index_settings.qdrant_port,
-            api_key=index_settings.qdrant_api_key,
-        )
+        host, port, api_key = _connection_settings()
+        client = QdrantClient(host=host, port=port, api_key=api_key)
         collections = client.get_collections().collections
         collection_names = [collection.name for collection in collections]
         name_str = COLLECTION_NAME_PREFIX + name_str

@@ -15,7 +15,7 @@
 
 from pycgraph import CStatus
 
-from hugegraph_llm.config import llm_settings, runtime_config_lock, snapshot_llm_settings
+from hugegraph_llm.config import runtime_config_lock, snapshot_llm_settings
 from hugegraph_llm.extraction_runtime.property_graph import PropertyGraphBundle, snapshot_graph_prompts
 from hugegraph_llm.extraction_runtime.review import ChunkInput, run_chunks
 from hugegraph_llm.models.llms.init_llm import get_chat_llm
@@ -43,7 +43,7 @@ class ExtractNode(BaseNode):
             if extract_type != "property_graph":
                 return CStatus(-1, "Review is only supported for property_graph extraction")
             return super().node_init()
-        llm = get_chat_llm(llm_settings)
+        llm = get_chat_llm(snapshot_llm_settings())
         if extract_type == "triples":
             self.info_extract = InfoExtract(llm, example_prompt)
         elif extract_type == "property_graph":

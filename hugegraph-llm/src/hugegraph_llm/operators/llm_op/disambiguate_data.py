@@ -16,10 +16,13 @@
 # under the License.
 
 
+import re
 from typing import Any, Dict, List
 
 from hugegraph_llm.models.llms.base import BaseLLM
 from hugegraph_llm.operators.llm_op.info_extract import extract_triples_by_regex
+
+_EMPTY_LIST_REPLY = re.compile(r"\s*(?:\[\s*\]|```(?:python|json)?\s*\[\s*\]\s*```)\s*")
 
 
 def generate_disambiguate_prompt(triples):
@@ -44,13 +47,13 @@ class DisambiguateData:
     def run(self, data: Dict) -> Dict[str, List[Any]]:
         # only disambiguate triples
         if "triples" in data:
-            # TODO: ensure the logic here
-            # log.debug(data)
             triples = data["triples"]
             prompt = generate_disambiguate_prompt(triples)
             llm_output = self.llm.generate(prompt=prompt)
-            data["triples"] = []
-            extract_triples_by_regex(llm_output, data)
+            disambiguated = {"triples": []}
+            extract_triples_by_regex(llm_output, disambiguated)
+            if disambiguated["triples"] or _EMPTY_LIST_REPLY.fullmatch(llm_output):
+                data["triples"] = disambiguated["triples"]
             print(f"LLM {self.__class__.__name__} input:{prompt} \n output: {llm_output} \n data: {data}")
             data["call_count"] = data.get("call_count", 0) + 1
 

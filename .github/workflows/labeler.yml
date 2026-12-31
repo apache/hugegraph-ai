@@ -22,7 +22,7 @@ name: "Pull Request Labeler"
 on:
   workflow_run:
     workflows: ["HugeGraph AI CI"]
-    types: [completed]
+    types: [requested]
 
 permissions: {}
 

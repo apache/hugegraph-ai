@@ -133,6 +133,6 @@ do not update GitHub rules.
 The regular test workflows are reusable and receive configuration from preflight.
 They do not independently trigger duplicate runs.
 
-PR labeling runs after **HugeGraph AI CI** completes for a pull request, regardless of the result.
+PR labeling runs when GitHub requests a new **HugeGraph AI CI** run for a pull request. Rerunning CI does not trigger labeling again.
 The `workflow_run` trigger matches the workflow name, and the labeling job checks that the workflow path is `.github/workflows/ci.yml`.
 Other repository administration workflows retain their existing triggers.

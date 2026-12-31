@@ -180,11 +180,14 @@ def test_gremlin_execute_surfaces_invalid_query(hugegraph_client):
     result = node.operator_schedule({"raw_result": "g.V2()"})
 
     assert result["template_exec_res"] == ""
-    assert (
-        "g.V2" in result["raw_exec_res"]
-        or "No signature" in result["raw_exec_res"]
-        or "NotFound" in result["raw_exec_res"]
-    )
+    message = result["raw_exec_res"]
+    if hugegraph_client.version().version()["versions"]["core"].startswith("1.7."):
+        assert "No signature of method:" in message
+        assert ".V2() is applicable for argument types: ()" in message
+    else:
+        assert "SCRIPT_COMPILE_DENIED" in message
+        assert "Cannot find matching method" in message
+        assert "GraphTraversalSource#V2()" in message
 
 
 @pytest.mark.parametrize(

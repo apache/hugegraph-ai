@@ -24,6 +24,7 @@ from __future__ import annotations
 import shutil
 
 import httpx
+import pytest
 import pytest_asyncio
 from sqlalchemy import func, select
 
@@ -31,7 +32,7 @@ from ontogeny.action.models import OutboxRow, RevisionRow
 from ontogeny.agent.models import AgentSessionRow, AgentStepRow
 from ontogeny.config import Settings
 from ontogeny.core import load_package
-from ontogeny.core.models import FunctionExecution
+from ontogeny.core.models import FunctionExecution, Rule
 from ontogeny.demo import seed_from_package
 from ontogeny.service import ServiceContext
 
@@ -185,7 +186,7 @@ class TestAgentEval:
         assert not report["cases"][0]["ok"]
         assert "incompatible eval snapshot" in report["cases"][0]["error"]
 
-    async def test_scripted_replay_passes_and_detects_double_apply(self, sc):
+    async def test_scripted_replay_passes_on_rule_rejection(self, sc):
         suite = sc.compiled.eval_suites["planning-suite"]
         async with sc.sessionmaker() as s:
             report = await sc.eval_runner.run(s, suite)
@@ -197,6 +198,100 @@ class TestAgentEval:
         # (TO-A1 is FAB after the first run, and only PLANNED versions tape out)
         assert "replay" in case
         assert case["replay"][1] == "rejected"
+
+    async def test_replay_of_archive_and_keyed_create(self, sc):
+        candidate = load_package(sc.package_root)
+        plugin = candidate.find("AgentPlugin", "product-copilot").spec
+        plugin.principal.Role.append("fab")
+        tools = ["act_retract_wafer_test", "act_create_tapeout_version"]
+        plugin.tools.allow.extend(tools)
+        plugin.approval.auto_actions.extend(tools)
+        # Use a caller-supplied key instead of generating a fresh ID on replay.
+        create = candidate.find("Action", "create-tapeout-version")
+        create.spec.effects[0].properties["version_id"] = "parameters.project"
+
+        suite = sc.compiled.eval_suites["planning-suite"].model_copy(deep=True)
+        suite.spec.agents[0].script = [
+            {"tool": tools[0], "args": {"target_id": "WT-501", "parameters": {"reason": "duplicate"}}},
+            {"tool": tools[1], "args": {"parameters": {"project": "TO-EVAL"}}},
+        ]
+        async with sc.sessionmaker() as s:
+            report = await sc.eval_runner.run(s, suite, candidate_pkg=candidate)
+        case = report["cases"][0]
+        assert case["outcomes"] == ["ok", "ok"], case
+        assert case["replay"] == ["not_found", "revision_conflict"]
+        assert case["ok"], case
+        assert report["passed"]
+
+    async def test_replay_expression_error_does_not_prove_idempotency(self, sc):
+        candidate = load_package(sc.package_root)
+        plugin = candidate.find("AgentPlugin", "product-copilot").spec
+        plugin.principal.Role.append("fab")
+        tool = "act_retract_wafer_test"
+        plugin.tools.allow.append(tool)
+        plugin.approval.auto_actions.append(tool)
+        # The first run archives the target. On replay the rule cannot evaluate its quantity.
+        retract = candidate.find("Action", "retract-wafer-test")
+        retract.spec.rules.append(Rule(expr="target.tested_qty * 1 >= 0"))
+
+        suite = sc.compiled.eval_suites["planning-suite"].model_copy(deep=True)
+        suite.spec.agents[0].script = [
+            {"tool": tool, "args": {"target_id": "WT-501", "parameters": {"reason": "duplicate"}}}
+        ]
+        suite.spec.agents[0].expect.outcomes = ["ok"]
+        async with sc.sessionmaker() as s:
+            report = await sc.eval_runner.run(s, suite, candidate_pkg=candidate)
+        case = report["cases"][0]
+        assert case["outcomes"] == ["ok"], case
+        assert case["replay"] == ["expr_error"]
+        assert not case["ok"]
+        assert not report["passed"]
+        assert "unexpected replay outcome" in case["error"]
+
+    async def test_scripted_replay_detects_double_apply(self, sc):
+        suite = sc.compiled.eval_suites["planning-suite"]
+        candidate = load_package(sc.package_root)
+        # Leave the version PLANNED so the same action can execute again.
+        del candidate.find("Action", "tapeout").spec.effects[0].set["status"]
+        async with sc.sessionmaker() as s:
+            report = await sc.eval_runner.run(s, suite, candidate_pkg=candidate)
+        case = report["cases"][0]
+        assert not case["ok"]
+        assert case["replay"][1] == "ok"
+        assert "executed twice" in case["error"]
+
+    async def test_exhausted_step_budget_does_not_prove_idempotency(self, sc):
+        suite = sc.compiled.eval_suites["planning-suite"].model_copy(deep=True)
+        # Request only the idempotency check. The search consumes the one
+        # available step, so neither run reaches the tapeout action.
+        suite.spec.agents[0].expect.outcomes = []
+        candidate = load_package(sc.package_root)
+        candidate.find("AgentPlugin", "product-copilot").spec.budget.steps = 1
+        async with sc.sessionmaker() as s:
+            report = await sc.eval_runner.run(s, suite, candidate_pkg=candidate)
+        case = report["cases"][0]
+        assert case["outcomes"] == case["replay"] == ["ok", "agent_budget_exceeded"]
+        assert not case["ok"]
+        assert not report["passed"]
+        assert "act_tapeout" in case["error"]
+
+    @pytest.mark.parametrize("refusal", ["denied", "rejected"])
+    async def test_refusal_on_both_runs_does_not_prove_idempotency(self, sc, refusal):
+        suite = sc.compiled.eval_suites["planning-suite"].model_copy(deep=True)
+        suite.spec.agents[0].expect.outcomes = []
+        candidate = load_package(sc.package_root)
+        if refusal == "denied":
+            candidate.find("AgentPlugin", "product-copilot").spec.tools.allow.remove("act_tapeout")
+        else:
+            candidate.find("Action", "tapeout").spec.rules[0].expr = "false"
+        async with sc.sessionmaker() as s:
+            report = await sc.eval_runner.run(s, suite, candidate_pkg=candidate)
+        case = report["cases"][0]
+        assert case["outcomes"] == case["replay"] == ["ok", refusal]
+        assert not case["ok"]
+        assert not report["passed"]
+        assert "act_tapeout" in case["error"]
+        assert "first run" in case["error"]
 
     async def test_outcome_mismatch_fails_the_case(self, sc):
         """A candidate that changes behaviour (here: the write tool leaves the

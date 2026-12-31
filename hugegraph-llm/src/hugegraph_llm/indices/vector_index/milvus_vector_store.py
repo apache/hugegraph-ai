@@ -132,13 +132,16 @@ class MilvusVectorIndex(VectorStoreBase):
         self.collection.flush()
 
     def remove(self, props: Union[Set[Any], List[Any]]) -> int:
-        if isinstance(props, list):
-            props = set(props)
         try:
             self.collection.load()
             remove_num = 0
+            seen: Set[str] = set()
             for prop in props:
-                expr = f'property == "{self._deserialize_property(prop)}"'
+                serialized = self._deserialize_property(prop)
+                if serialized in seen:
+                    continue
+                seen.add(serialized)
+                expr = f"property == {json.dumps(serialized, ensure_ascii=False)}"
                 res = self.collection.delete(expr)
                 if hasattr(res, "delete_count"):
                     remove_num += res.delete_count

@@ -200,3 +200,21 @@ graph TD;
 # 5. Graph Tools
 
 Input Gremlin queries to execute corresponding operations.
+
+# 6. Admin Tools
+
+Enter the configured `ADMIN_TOKEN` in **Enter Password** and select **Submit** to view the server log.
+**Refresh LLM Server Log** and **Clear LLM Server Log** each check the password field against the current administrator token.
+Clearing the log permanently removes its contents.
+
+After changing `ADMIN_TOKEN` in the environment or `.env`, restart the application to load the change, then submit the new token.
+An empty environment variable does not override a value in `.env`. Check both sources when changing or removing the token.
+Log access is disabled if the effective token is missing, empty or the default (`xxxx`).
+A rejected action hides the log and leaves the file unchanged.
+Rejections are logged to the server console.
+A regular login does not grant log access.
+
+Gradio clients calling `read_llm_server_log` or `clear_llm_server_log` must pass the administrator token as `password`.
+With `gradio_client` 2.7.2, the default result is a pair. The first item contains the log or status message on success and is empty when access is denied.
+The second item updates the error message.
+The web interface also updates the panel, buttons and error message.

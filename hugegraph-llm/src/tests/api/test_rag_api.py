@@ -26,7 +26,7 @@ from hugegraph_llm.config import huge_settings, llm_settings
 
 pytestmark = pytest.mark.contract
 
-# FIXME: add negative-path tests for each /config/* endpoint that assert
+# FIXME: add negative-path tests for the model configuration endpoints that assert
 # provider/auth/connection failures surface distinct error details.
 # FIXME: add happy-path HTTP contract tests for /rag and /rag/graph response
 # shaping and output-flag filtering.
@@ -93,6 +93,27 @@ def test_graph_config_api_passes_graph_field_to_apply_graph_conf():
         "space_a",
         origin_call="http",
     )
+
+
+@pytest.mark.parametrize(
+    "result, expected_status, detail",
+    [
+        (-1, 400, "Could not connect to HugeGraph. Check the server URL and availability."),
+        (401, 401, "HugeGraph authentication failed. Check the username and password."),
+        (403, 403, "HugeGraph denied access to the graph."),
+        (404, 404, "HugeGraph could not find the graph. Check the graph and graphspace names."),
+        (502, 502, "HugeGraph connection check failed."),
+        (ValueError("private destination"), 400, "Invalid graph configuration. Check the server URL and password."),
+        (OSError("private path"), 503, "Configuration could not be saved. Check storage permissions."),
+    ],
+)
+def test_graph_config_api_reports_failure_without_exposing_callback_details(result, expected_status, detail):
+    client, _ = _make_test_client(apply_graph_conf=Mock(side_effect=[result]))
+
+    response = client.post("/config/graph", json={"graph": "custom_graph"})
+
+    assert response.status_code == expected_status
+    assert response.json() == {"detail": detail}
 
 
 def test_rag_api_invalid_request_body_returns_validation_shape():
@@ -400,6 +421,42 @@ def test_streaming_inference_does_not_persist_request_prompts(tmp_path, monkeypa
     assert mounted.read_text() == "# operator-owned prompt\n"
 
 
+@pytest.mark.parametrize("provided", [False, True])
+def test_batch_template_download_and_preview_without_upload(tmp_path, monkeypatch, provided):
+    import gradio as gr
+    import pandas as pd
+
+    from hugegraph_llm.config import paths
+    from hugegraph_llm.demo.rag_demo import rag_block
+
+    root = tmp_path / "resources"
+    monkeypatch.setattr(rag_block, "resource_path", str(root))
+    monkeypatch.setattr(paths, "PACKAGED_RESOURCES", tmp_path / "unpacked")
+    columns = [
+        "Question",
+        "Expected Answer",
+        "Basic LLM Answer",
+        "Vector-only Answer",
+        "Graph-only Answer",
+        "Graph-Vector Answer",
+    ]
+    expected = pd.DataFrame(columns=columns)
+    if provided:
+        (root / "demo").mkdir(parents=True)
+        expected.loc[0] = ["custom question", "expected", "basic", "vector", "graph", "both"]
+        expected.to_excel(root / "demo/questions_template.xlsx", index=False)
+
+    with gr.Blocks() as ui:
+        rag_block.create_rag_block()
+    download = next(block for block in ui.blocks.values() if getattr(block, "label", None) == "Download Template File")
+    preview = next(fn.fn for fn in ui.fns.values() if fn.fn.__name__ == "change_showing_excel")
+    assert download.value["orig_name"] == "questions_template.xlsx"
+    assert pd.read_excel(download.value["path"]).equals(expected)
+    assert preview(1).equals(expected)
+    assert not (tmp_path / "unpacked").exists()
+    assert root.exists() is provided
+
+
 def test_batch_upload_creates_output_directory_on_fresh_volume(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -645,3 +702,34 @@ def test_batch_upload_preserves_previous_file_and_cleans_up_on_save_failure(
 
     assert questions.read_bytes() == before
     assert list(questions.parent.iterdir()) == [questions]
+
+
+def test_rag_default_response_has_no_trace_field():
+    client, _ = _make_test_client()
+    response = client.post("/rag", json={"query": "q"})
+    assert response.status_code == status.HTTP_200_OK
+    body = response.json()
+    assert "trace" not in body
+    assert body["graph_only"] == "graph"
+
+
+def test_rag_include_trace_returns_graph_recall_fields():
+    trace = {
+        "keywords": ["alice"],
+        "match_vids": ["1:alice"],
+        "graph_result_flag": 1,
+        "gremlin": "g.V().limit(1)",
+        "graph_result": [{"id": "1:alice"}],
+        "vertex_degree_list": [],
+    }
+    client, callbacks = _make_test_client(
+        rag_answer_func=Mock(return_value=("raw", "vector", "graph", "graph_vector", trace))
+    )
+    response = client.post("/rag", json={"query": "q", "include_trace": True})
+    assert response.status_code == status.HTTP_200_OK
+    body = response.json()
+    assert body["trace"] == trace
+    # the answer fields keep their previous shape and output-flag filtering
+    assert body["graph_only"] == "graph"
+    assert "raw_answer" not in body
+    assert callbacks["rag_answer_func"].call_args.kwargs["include_trace"] is True

@@ -369,8 +369,6 @@ class EvalRunner:
             for step in case.script:
                 out = await broker.call_tool(sess["id"], str(step.get("tool")), dict(step.get("args") or {}))
                 outcomes.append(classify(str(out.get("outcome"))))
-                if classify(str(out.get("outcome"))) == "ok" and case.expect.idempotent:
-                    continue
             await broker.finish_session(sess["id"], {"eval": case.name})
             return outcomes
 
@@ -386,17 +384,28 @@ class EvalRunner:
             return False, {**details, "expected": list(case.expect.outcomes), "actual": first}
         details["outcomes"] = first
 
-        if case.expect.idempotent:
-            # the write steps must be refused on replay: rules see post-state
-            # (e.g. already-CLOSED), so a second execution means double-apply
+        if second is not None:
+            # A refusal on replay only counts if the first write succeeded.
+            details["replay"] = second
             for idx, step in enumerate(case.script):
-                if str(step.get("tool", "")).startswith("act_") and second[idx] == "ok":
+                tool = str(step.get("tool", ""))
+                if not tool.startswith("act_"):
+                    continue
+                if first[idx] != "ok":
                     return False, {
                         **details,
-                        "replay": second,
-                        "error": f"step {idx} ({step.get('tool')}) executed twice",
+                        "error": f"step {idx} ({tool}) expected success on first run, got {first[idx]!r}",
                     }
-            details["replay"] = second
+                # An archived target is gone, and a caller-supplied create
+                # key already exists. Both can stop replay before rule checks.
+                if second[idx] in {"rejected", "denied", "not_found", "revision_conflict"}:
+                    continue
+                if second[idx] == "ok":
+                    return False, {**details, "error": f"step {idx} ({tool}) executed twice"}
+                return False, {
+                    **details,
+                    "error": f"step {idx} ({tool}) unexpected replay outcome {second[idx]!r}",
+                }
         return True, details
 
 

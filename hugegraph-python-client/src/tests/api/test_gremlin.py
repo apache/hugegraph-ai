@@ -151,7 +151,13 @@ def test_gremlin_error_surface_is_explicit(client_utils):
         client_utils.gremlin.exec("g.V2()")
 
     message = str(exc_info.value)
-    assert "g.V2" in message or "No signature" in message or "NotFound" in message
+    if client_utils.version.version()["versions"]["core"].startswith("1.7."):
+        assert "No signature of method:" in message
+        assert ".V2() is applicable for argument types: ()" in message
+    else:
+        assert "SCRIPT_COMPILE_DENIED" in message
+        assert "Cannot find matching method" in message
+        assert "GraphTraversalSource#V2()" in message
 
 
 class _FailingGremlinSession:

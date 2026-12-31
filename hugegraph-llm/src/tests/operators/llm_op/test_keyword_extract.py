@@ -335,6 +335,45 @@ KEYWORDS: artificial intelligence:0.9, missing-score, bad score:not-a-number, gr
         self.assertIn("machine's learning", keywords)
         self.assertIn("neural's networks", keywords)
 
+    def test_run_reuses_extractor_across_different_queries(self):
+        """Test repeated run() calls with text=None do not leak query or max_keywords."""
+        llm = MagicMock(spec=BaseLLM)
+        llm.generate.side_effect = [
+            "KEYWORDS: alpha:0.9, beta:0.8, gamma:0.7",
+            "KEYWORDS: delta:0.9, epsilon:0.8, zeta:0.7",
+        ]
+        extractor = KeywordExtract(llm=llm, max_keywords=2)
+
+        first = extractor.run({"query": "first query", "max_keywords": 1, "extract_method": "llm"})
+        second = extractor.run({"query": "second query", "extract_method": "llm"})
+
+        self.assertEqual(first["query"], "first query")
+        self.assertEqual(first["keywords"], ["alpha"])
+        self.assertEqual(second["query"], "second query")
+        self.assertEqual(second["keywords"], ["delta", "epsilon"])
+        self.assertIsNone(extractor._query)
+
+    @patch("hugegraph_llm.operators.llm_op.keyword_extract.LLMs")
+    def test_run_textrank_does_not_initialize_llm_and_uses_context_max_keywords(self, mock_llms_class):
+        """Test textrank mode skips LLM initialization and respects context max_keywords."""
+        extractor = KeywordExtract(max_keywords=5)
+        with patch.object(
+            extractor._textrank_model,
+            "extract_keywords",
+            return_value={"graph": 0.9, "databases": 0.7, "entities": 0.5},
+        ) as mock_extract:
+            result = extractor.run(
+                {
+                    "query": "Graph databases store connected entities and relationships efficiently.",
+                    "extract_method": "textrank",
+                    "max_keywords": 2,
+                }
+            )
+
+        mock_llms_class.assert_not_called()
+        mock_extract.assert_called_once_with("Graph databases store connected entities and relationships efficiently.")
+        self.assertEqual(result["keywords"], ["graph", "databases"])
+
 
 if __name__ == "__main__":
     unittest.main()

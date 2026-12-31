@@ -191,7 +191,10 @@ class TestReleaseVersion(unittest.TestCase):
     def prepare_release_branch(self, *, stale_path=None):
         self.run_command("sync")
         self.copy_scripts("apache-release.sh")
-        shutil.copyfile(version.ROOT / ".gitattributes", self.root / ".gitattributes")
+        for path in (".gitattributes", ".gitignore", "ontogeny/web/.gitignore"):
+            target = self.root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(version.ROOT / path, target)
         self.git("init", "-q")
         self.git("config", "user.name", "Release Test")
         self.git("config", "user.email", "release-test@example.invalid")
@@ -287,6 +290,8 @@ class TestReleaseVersion(unittest.TestCase):
             self.assertFalse(any(name.startswith(prefix + "hugegraph-ml/") for name in names))
             self.assertFalse(any(name.startswith(prefix + "docker/") for name in names))
             self.assertNotIn(prefix + ".gitattributes", names)
+            self.assertNotIn(prefix + ".gitignore", names)
+            self.assertIn(prefix + "ontogeny/web/.gitignore", names)
             marker = archive.extractfile(f"apache-hugegraph-ai-{current}-src/release-branch-only.txt")
             assert marker is not None
             self.assertEqual(b"from the selected release commit\n", marker.read())

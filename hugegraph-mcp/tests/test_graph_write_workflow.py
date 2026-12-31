@@ -443,6 +443,37 @@ def _delete_edge_plan():
     )
 
 
+def _delete_edge_plan_for(edge_id: str):
+    return compile_graph_write_plan(
+        {
+            "operations": [
+                {
+                    "op": "delete_edge",
+                    "label": "knows",
+                    "source_label": "person",
+                    "target_label": "person",
+                    "source_match": {"id": "alice-id"},
+                    "target_match": {"id": "bob-id"},
+                    "target_id": edge_id,
+                }
+            ]
+        },
+        plan_context=_context(),
+        live_schema=_schema(),
+    )
+
+
+def _timeout_write_client() -> Mock:
+    """Write client whose Gremlin call times out, quoting the script in the error."""
+    client = Mock()
+
+    def _exec(query):
+        raise ServerError(f"TimeoutException: evaluationTimeout triggered for query: {query}")
+
+    client.exec.side_effect = _exec
+    return client
+
+
 def _forbidden_gremlin_response() -> requests.Response:
     """Build the 403 response shape HugeGraph returns for a refused write."""
     response = requests.Response()
@@ -607,6 +638,35 @@ def test_delete_edge_forbidden_response_is_rejected_not_unknown(monkeypatch):
     assert receipt.status is ApplyStatus.REJECTED
     assert receipt.reason_code == "WRITE_REJECTED_WITHOUT_SIDE_EFFECT"
     assert receipt.reconciliation_required is False
+
+
+def test_delete_edge_with_404_in_the_id_is_not_a_definite_rejection(monkeypatch):
+    """A Gremlin timeout that quotes the script is not a not-found.
+
+    The error carries the whole script, so an id containing "404" matched the
+    not-found marker and the delete was recorded as a definite rejection
+    instead of an unknown outcome the caller has to reconcile.
+    """
+    monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
+    edge_id = "S1:1404>1>>S2"
+    plan = _delete_edge_plan_for(edge_id)
+    operation = plan.operations[0]
+    edge = {"id": edge_id, "label": "knows"}
+    monkeypatch.setattr(
+        graph_write_adapter.gremlin_tools,
+        "execute_gremlin_read",
+        lambda _query: {"ok": True, "data": {"data": [edge]}},
+    )
+    monkeypatch.setattr(
+        graph_write_adapter.gremlin_tools,
+        "_get_write_client",
+        lambda: _timeout_write_client(),
+    )
+
+    receipt = graph_write_adapter.delete_edge_adapter(plan, operation, 1)
+
+    assert receipt.status is ApplyStatus.UNKNOWN
+    assert receipt.reconciliation_required is True
 
 
 def test_delete_edge_adapter_default_readonly_records_rejected_not_conflict(monkeypatch):

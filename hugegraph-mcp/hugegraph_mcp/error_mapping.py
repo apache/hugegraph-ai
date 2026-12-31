@@ -52,7 +52,6 @@ SCHEMA_MISSING_MARKERS = (
     "schema does not exist",
 )
 NOT_FOUND_MARKERS = (
-    "404",
     "notfound",
     "not found",
     "not exist",
@@ -122,7 +121,7 @@ def classify_hugegraph_exception(exc: Exception) -> ErrorClassification:
             return ErrorClassification(
                 error_type=ErrorType.AUTHORIZATION_FAILED,
                 retryable=False,
-                suggestion="Check that the HugeGraph user may run this write.",
+                suggestion="Check that the HugeGraph user has permission for this operation.",
                 reason="authorization_error",
             )
         return classify_hugegraph_error_message(str(exc))

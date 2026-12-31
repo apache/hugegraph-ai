@@ -16,6 +16,7 @@ from typing import ClassVar
 from unittest.mock import Mock
 
 import pytest
+from pyhugegraph.utils.exceptions import ServerError
 
 from hugegraph_mcp.tools import query_graph_data as query_module
 
@@ -274,25 +275,56 @@ def test_query_edge_page_requires_direction_with_vertex_id():
     assert "direction is required" in result["error"]["message"]
 
 
-def test_query_edge_page_rejects_vertex_id_with_nonempty_page(monkeypatch):
+@pytest.mark.parametrize(("vertex_id", "direction"), [("1:alice", "out"), (0, "IN")])
+def test_query_edge_page_continues_with_same_scope(monkeypatch, vertex_id, direction):
     manager = FakeGraphManager()
     monkeypatch.setattr(query_module, "_graph_manager", lambda: nullcontext(manager))
-
+    cursor = "Ab+C/DE=="
     result = query_module.query_graph_data(
-        target="edge",
-        operation="page",
-        label="knows",
-        vertex_id="1:alice",
-        direction="out",
-        limit=5,
-        page="p1",
+        target="edge", operation="page", label="knows", vertex_id=vertex_id, direction=direction, limit=5, page=cursor
+    )
+
+    assert result["ok"] is True
+    assert result["data"]["page"] == cursor
+    assert any("next_page" in action for action in result["next_actions"])
+    assert result["data"]["next_page"] == "edge-next"
+    assert manager.calls == [("getEdgeByPage", "knows", vertex_id, direction.upper(), 5, cursor, None)]
+
+
+@pytest.mark.parametrize("direction", [None, "invalid", "both"])
+def test_query_edge_page_rejects_unsupported_continuation(monkeypatch, direction):
+    manager = Mock()
+    monkeypatch.setattr(query_module, "_graph_manager", manager)
+    result = query_module.query_graph_data(
+        target="edge", operation="page", vertex_id="1:alice", direction=direction, page="p1"
+    )
+
+    assert result["error"]["type"] == "VALIDATION_ERROR"
+    if direction == "both":
+        assert "OUT" in result["error"]["suggestion"] and "IN" in result["error"]["suggestion"]
+    manager.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("message", "error_type"),
+    [("Server Exception: Invalid page: '0x1234'", "VALIDATION_ERROR"), ("Server unavailable", "SERVER_ERROR")],
+)
+def test_scoped_edge_page_does_not_retry_without_cursor(monkeypatch, message, error_type):
+    manager = Mock()
+    manager.get_edge_by_page.side_effect = ServerError(message)
+    monkeypatch.setattr(query_module, "_graph_manager", lambda: nullcontext(manager))
+    result = query_module.query_graph_data(
+        target="edge", operation="page", vertex_id="alice", direction="IN", page="invalid", limit=2
     )
 
     assert result["ok"] is False
-    assert result["error"]["type"] == "VALIDATION_ERROR"
-    assert "vertex_id" in result["error"]["suggestion"]
-    assert "page" in result["error"]["suggestion"]
-    assert manager.calls == []
+    assert result["error"]["type"] == error_type
+    if error_type == "VALIDATION_ERROR":
+        assert result["error"]["retryable"] is False
+        assert "without page" in result["error"]["suggestion"]
+    manager.get_edge_by_page.assert_called_once_with(
+        label=None, vertex_id="alice", direction="IN", limit=2, page="invalid", properties=None
+    )
 
 
 def test_query_edge_page_by_vertex_without_page(monkeypatch):
@@ -326,6 +358,9 @@ def test_query_edge_page_by_vertex_allows_empty_page(monkeypatch):
     )
 
     assert result["ok"] is True
+    assert result["data"]["next_page"] is None
+    assert any("BOTH" in warning for warning in result["warnings"])
+    assert any("OUT" in action and "IN" in action for action in result["next_actions"])
     assert manager.calls == [("getEdgeByPage", None, "1:alice", "BOTH", 100, "", None)]
 
 

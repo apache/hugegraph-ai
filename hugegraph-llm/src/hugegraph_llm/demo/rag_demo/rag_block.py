@@ -31,6 +31,15 @@ from hugegraph_llm.flows.scheduler import SchedulerSingleton
 from hugegraph_llm.utils.decorators import with_task_id
 from hugegraph_llm.utils.log import log
 
+TRACE_FIELDS = (
+    "keywords",
+    "match_vids",
+    "graph_result_flag",
+    "gremlin",
+    "graph_result",
+    "vertex_degree_list",
+)
+
 
 def rag_answer(
     text: str,
@@ -50,6 +59,7 @@ def rag_answer(
     topk_return_results=20,
     vector_dis_threshold=0.9,
     topk_per_keyword=1,
+    include_trace: bool = False,
 ) -> Tuple:
     """
     Generate an answer using the RAG (Retrieval-Augmented Generation) pipeline.
@@ -97,15 +107,25 @@ def rag_answer(
             topk_return_results=topk_return_results,
             vector_dis_threshold=vector_dis_threshold,
             topk_per_keyword=topk_per_keyword,
+            # The graph flows return their full state when this is set, which is
+            # where the trace fields live. It must stay separate from
+            # is_graph_rag_recall, which switches the flow into recall-only mode
+            # (no answer synthesis).
+            include_trace=include_trace,
         )
         if res.get("switch_to_bleu"):
             gr.Warning("Online reranker fails, automatically switches to local bleu rerank.")
-        return (
+        answers = (
             res.get("raw_answer", ""),
             res.get("vector_only_answer", ""),
             res.get("graph_only_answer", ""),
             res.get("graph_vector_answer", ""),
         )
+        if not include_trace:
+            return answers
+        # Same field names as the `/rag/graph` response so callers can compare.
+        trace = {key: res[key] for key in TRACE_FIELDS if key in res}
+        return (*answers, trace)
     except ValueError as e:
         log.critical(e)
         raise gr.Error(str(e))
@@ -362,8 +382,10 @@ def create_rag_block():
             df = pd.read_excel(answers_path, nrows=line_count)
         elif os.path.exists(questions_path):
             df = pd.read_excel(questions_path, nrows=line_count)
-        else:
+        elif os.path.isfile(questions_template_path):
             df = pd.read_excel(questions_template_path, nrows=line_count)
+        else:
+            df = pd.DataFrame(columns=tests_df_headers)
         return df
 
     def several_rag_answer(
@@ -415,8 +437,14 @@ def create_rag_block():
         with gr.Column():
             questions_file = gr.File(file_types=[".xlsx", ".csv"], label="Questions File (.xlsx & csv)")
         with gr.Column():
-            test_template_file = resource_file("demo", "questions_template.xlsx", root=resource_path)
-            gr.File(value=test_template_file, label="Download Template File")
+            if os.path.isfile(questions_template_path):
+                gr.File(value=questions_template_path, label="Download Template File")
+            else:
+                # Source releases exclude workbooks. Gradio caches the file during component creation.
+                with TemporaryDirectory(prefix="rag-template-") as tmp:
+                    template = os.path.join(tmp, "questions_template.xlsx")
+                    pd.DataFrame(columns=tests_df_headers).to_excel(template, index=False)
+                    gr.File(value=template, label="Download Template File")
             answer_max_line_count = gr.Number(1, label="Max Lines To Show", minimum=1, maximum=40)
             answers_btn = gr.Button("Generate Answer (Batch)", variant="primary")
     # TODO: Set individual progress bars for dataframe

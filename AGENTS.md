@@ -60,3 +60,12 @@ The exact Python ranges, extras and tool versions live in root and module `pypro
 - When automated testing is not practical, state the missing environment and provide the exact manual verification performed.
 
 Documentation-only changes require relative-link, package-name, import, command-working-directory and rendered-heading review plus `git diff --check`.
+
+## PR descriptions
+
+Use the [template](.github/PULL_REQUEST_TEMPLATE.md) and
+[writing guide](https://github.com/apache/hugegraph/blob/master/docs/CONTRIBUTING.md#write-the-pr-description)
+for every PR to describe the before/after behavior, report verification results and
+include an inline image with descriptive alt text under **Main Changes** (except
+typo-only fixes). Before requesting review, check that the image loads and that both
+the description and image match the latest diff.

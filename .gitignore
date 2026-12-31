@@ -24,6 +24,8 @@ downloads/
 eggs/
 .eggs/
 lib/
+# Keep tracked console sources visible to Git and Oxlint.
+!/ontogeny/web/src/lib/
 lib64/
 parts/
 sdist/

@@ -26,19 +26,23 @@ Module-specific guidance for AI agents. Root `../AGENTS.md` still applies; this 
 
 ## Build & Test
 
-From the repository root:
+Run from the repository root. See the [LLM workflow](../.github/workflows/hugegraph-llm.yml) for CI setup.
+Select unit and contract tests by [marker](../docs/quality/test-taxonomy.md) across the full tree. Some contract tests live under `integration/`.
 
 ```bash
-uv sync --extra llm --extra dev
+uv sync --extra llm --extra vectordb --extra dev
+SKIP_EXTERNAL_SERVICES=true uv run --no-sync pytest hugegraph-llm/src/tests \
+  -m "not integration and not hugegraph and not smoke and not external" -v --tb=short
 ```
 
-From `hugegraph-llm/`, these commands mirror the CI split:
+For the boundary and smoke tests, configure a disposable HugeGraph server first. The command below fails if the server is unavailable.
 
 ```bash
-SKIP_EXTERNAL_SERVICES=true uv run pytest src/tests/config/ src/tests/document/ src/tests/middleware/ src/tests/operators/ src/tests/models/ src/tests/indices/ src/tests/test_utils.py -v --tb=short
-SKIP_EXTERNAL_SERVICES=true uv run pytest src/tests/integration/test_graph_rag_pipeline.py src/tests/integration/test_kg_construction.py src/tests/integration/test_rag_pipeline.py -v --tb=short
+HUGEGRAPH_REQUIRED=true SKIP_EXTERNAL_SERVICES=false uv run --no-sync pytest hugegraph-llm/src/tests \
+  -m "(integration and hugegraph) or smoke" -v --tb=short
 ```
 
+- Append `--collect-only` to either pytest command to inspect the selection without running tests.
 - Use narrower `pytest` targets while iterating, but finish with coverage that matches the touched behavior.
 - For Python code changes, run root `uv run --extra dev ruff format --check .` and `uv run --extra dev ruff check .` before handoff.
 

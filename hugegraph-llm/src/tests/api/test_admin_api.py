@@ -15,9 +15,12 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import asyncio
+import logging
 import os
 from unittest.mock import Mock
 
+import gradio as gr
 import pytest
 from fastapi import APIRouter, FastAPI, status
 from fastapi.testclient import TestClient
@@ -134,3 +137,67 @@ def test_logs_streams_valid_log_file_under_logs_dir(monkeypatch):
 
     assert response.status_code == status.HTTP_200_OK
     log_stream.assert_called_once_with(os.path.join("logs", "llm-server.log"))
+
+
+@pytest.fixture(scope="module")
+def admin_click():
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("GRADIO_ANALYTICS_ENABLED", "false")
+        with gr.Blocks() as ui:
+            admin_block.create_admin_block()
+    clicks = {
+        ui.blocks[target].value: event
+        for event in ui.fns.values()
+        for target, trigger in event.targets
+        if trigger == "click"
+    }
+
+    def click(label, password):
+        event = clicks[label]
+        inputs = [password if component.type == "password" else "" for component in event.inputs]
+        return asyncio.run(ui.process_api(event, inputs))["data"]
+
+    return click
+
+
+@pytest.fixture
+def server_log(tmp_path, monkeypatch, admin_click):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(admin_settings, "admin_token", "initial")
+    path = tmp_path / "logs" / "llm-server.log"
+    path.parent.mkdir()
+    path.write_bytes(b"first\n")
+    assert admin_click("Submit", "initial")[0] == "first"
+    return path
+
+
+def test_admin_log_buttons_read_appends_and_clear(server_log, admin_click):
+    with server_log.open("ab") as stream:
+        stream.write(b"second\n")
+    assert admin_click("Refresh LLM Server Log", "initial")[0] == "first\nsecond"
+    assert admin_click("Clear LLM Server Log", "initial")[0] == "LLM Server log cleared."
+    assert server_log.read_bytes() == b""
+
+
+@pytest.mark.parametrize("button", ["Submit", "Refresh LLM Server Log", "Clear LLM Server Log"])
+@pytest.mark.parametrize(
+    ("current", "submitted", "error"),
+    [
+        ("initial", "ordinary", "Incorrect password. Access denied."),
+        ("rotated", "initial", "Incorrect password. Access denied."),
+        ("xxxx", "xxxx", "Admin token is not configured securely."),
+        ("", "", "Admin token is not configured securely."),
+        (None, "initial", "Admin token is not configured securely."),
+    ],
+)
+def test_admin_log_buttons_recheck_access(server_log, admin_click, monkeypatch, button, current, submitted, error):
+    monkeypatch.setattr(admin_settings, "admin_token", current)
+    # The application's file handler was opened before chdir. Point it at the same file as the buttons.
+    with server_log.open("a", encoding="utf-8") as stream:
+        monkeypatch.setattr(admin_block.log, "handlers", [logging.StreamHandler(stream)])
+        result = admin_click(button, submitted)
+    assert server_log.read_bytes() == b"first\n"
+    assert result[0] == ""
+    assert result[1]["visible"] is False
+    assert result[-1]["visible"] is True
+    assert result[-1]["value"] == error

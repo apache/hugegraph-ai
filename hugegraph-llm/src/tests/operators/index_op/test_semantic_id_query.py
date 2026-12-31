@@ -33,7 +33,7 @@ class MockVectorStore:
         self.search = MagicMock()
 
     @classmethod
-    def from_name(cls, dim, graph_name, index_name):
+    def from_name(cls, dim, *name, read_only=False):
         return cls()
 
 
@@ -73,6 +73,8 @@ class TestSemanticIdQuery(unittest.TestCase):
     def test_init(self, mock_settings, mock_resource_path):
         # Configure mocks
         mock_settings.graph_name = "test_graph"
+        mock_settings.graph_space = "DEFAULT"
+        mock_settings.graph_url = "http://127.0.0.1:8080"
         mock_settings.topk_per_keyword = 5
         mock_settings.vector_dis_threshold = 1.5
 
@@ -96,6 +98,8 @@ class TestSemanticIdQuery(unittest.TestCase):
     def test_run_by_query(self, mock_settings, mock_resource_path):
         # Configure mocks
         mock_settings.graph_name = "test_graph"
+        mock_settings.graph_space = "DEFAULT"
+        mock_settings.graph_url = "http://127.0.0.1:8080"
         mock_settings.topk_per_keyword = 5
         mock_settings.vector_dis_threshold = 1.5
 
@@ -121,6 +125,8 @@ class TestSemanticIdQuery(unittest.TestCase):
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient)
     def test_run_by_keywords_with_exact_match(self, mock_settings, mock_resource_path):
         mock_settings.graph_name = "test_graph"
+        mock_settings.graph_space = "DEFAULT"
+        mock_settings.graph_url = "http://127.0.0.1:8080"
         mock_settings.topk_per_keyword = 2
         mock_settings.vector_dis_threshold = 1.5
 
@@ -141,6 +147,8 @@ class TestSemanticIdQuery(unittest.TestCase):
     @patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient)
     def test_run_with_empty_keywords(self, mock_settings, mock_resource_path):
         mock_settings.graph_name = "test_graph"
+        mock_settings.graph_space = "DEFAULT"
+        mock_settings.graph_url = "http://127.0.0.1:8080"
         mock_settings.topk_per_keyword = 5
         mock_settings.vector_dis_threshold = 1.5
 
@@ -156,3 +164,66 @@ class TestSemanticIdQuery(unittest.TestCase):
 
             # Verify search was not called for empty keywords
             query.vector_index.search.assert_not_called()
+
+    def test_ignores_unowned_legacy_index_and_url_mismatch_without_creating_index(self):
+        from hugegraph_llm.indices.vector_index.faiss_vector_store import FaissVectorIndex
+        from hugegraph_llm.operators.index_op.build_semantic_index import (
+            _write_vid_index_meta,
+            legacy_vid_index_name_parts,
+            vid_index_name_parts,
+        )
+
+        mock_settings = MagicMock()
+        mock_settings.graph_name = "app_graph"
+        mock_settings.graph_space = "DEFAULT"
+        mock_settings.graph_url = "http://server-a:8080"
+        mock_settings.topk_per_keyword = 2
+        mock_settings.vector_dis_threshold = 1.5
+
+        with (
+            patch("hugegraph_llm.indices.vector_index.faiss_vector_store.resource_path", self.test_dir),
+            patch("hugegraph_llm.operators.index_op.build_semantic_index.resource_path", self.test_dir),
+            patch("hugegraph_llm.operators.index_op.build_semantic_index.huge_settings", mock_settings),
+            patch("hugegraph_llm.operators.index_op.semantic_id_query.resource_path", self.test_dir),
+            patch("hugegraph_llm.operators.index_op.semantic_id_query.huge_settings", mock_settings),
+            patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient),
+        ):
+            # Unowned legacy (graph_name, "graph_vids") exists on disk.
+            legacy_parts = legacy_vid_index_name_parts("app_graph")
+            legacy_index = FaissVectorIndex(4)
+            legacy_index.add([[1.0, 0.0, 0.0, 0.0]], ["1:legacy_secret"])
+            legacy_index.save_index_by_name(*legacy_parts)
+
+            for space in ("DEFAULT", "tenant_a"):
+                mock_settings.graph_space = space
+                canonical_parts = vid_index_name_parts("app_graph", space)
+                query = SemanticIdQuery(self.embedding, FaissVectorIndex, by="query", topk_per_query=5)
+                self.assertIsNone(query.vector_index)
+                self.assertEqual(query.run({"query": "query1"})["match_vids"], [])
+                self.assertFalse(FaissVectorIndex.exist(*canonical_parts))
+
+            # Verified canonical index for server-a works, then fails closed after graph_url switch.
+            mock_settings.graph_space = "DEFAULT"
+            canonical_parts = vid_index_name_parts("app_graph", "DEFAULT")
+            canonical_index = FaissVectorIndex(4)
+            canonical_index.add([[1.0, 0.0, 0.0, 0.0]], ["1:owned_vid"])
+            canonical_index.save_index_by_name(*canonical_parts)
+            _write_vid_index_meta(
+                "app_graph",
+                "DEFAULT",
+                total_vids=1,
+                added_count=1,
+                removed_count=0,
+                graph_url="http://server-a:8080",
+                backend="FaissVectorIndex",
+                embed_dim=4,
+            )
+
+            ok_query = SemanticIdQuery(self.embedding, FaissVectorIndex, by="query", topk_per_query=5)
+            self.assertIsNotNone(ok_query.vector_index)
+            self.assertEqual(ok_query.run({"query": "query1"})["match_vids"], ["1:owned_vid"])
+
+            mock_settings.graph_url = "http://server-b:8080"
+            switched_query = SemanticIdQuery(self.embedding, FaissVectorIndex, by="query", topk_per_query=5)
+            self.assertIsNone(switched_query.vector_index)
+            self.assertEqual(switched_query.run({"query": "query1"})["match_vids"], [])

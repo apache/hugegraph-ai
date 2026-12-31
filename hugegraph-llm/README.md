@@ -254,15 +254,17 @@ The system supports both English and Chinese prompts. To switch languages:
 > [!NOTE]
 > Save model connections in the web interface or API; test connectivity separately. Saved complete connections in `settings.yaml` override deployment defaults across restarts/upgrades. Blank keys retain the saved key; use the explicit clear action to remove it. Unconfigured extraction/Text2GQL follow Chat. Persist the writable resource directory (or `HUGEGRAPH_LLM_SETTINGS_PATH`); readonly `.env`/Secret mounts remain supported as bootstrap defaults. See [configuration rules](config.md#网页api-配置与部署默认值).
 
-### Legacy Thin API writes
+### Thin API writes and MCP endpoints
 
-The compatibility endpoints `POST /graph-import` and
-`POST /vid-embeddings/refresh` are disabled by default. They are intended only
+The write endpoints `POST /graph-import`, `POST /vid-embeddings/refresh`, and
+`POST /v1/vid-embeddings/refresh` are disabled by default. They are intended only
 for authenticated internal callers. To enable them, set `ENABLE_LOGIN=true`,
 replace the default `USER_TOKEN=4321` with a strong random secret, and set
 `HUGEGRAPH_LLM_ENABLE_THIN_WRITES=true`. Send the configured `USER_TOKEN` as a
-Bearer token. Prefer the HugeGraph MCP guarded write tools for user-facing
-workflows.
+Bearer token. Read-only MCP thin endpoints `POST /v1/vid-embeddings/search` and
+`POST /v1/retrieve-context` validate target `(graphspace, graph)` consistency and
+read physical-target-bound VID indexes (`graph_vids_pt_<target_hash>`) in read-only
+mode. Prefer the HugeGraph MCP guarded write tools for user-facing workflows.
 
 **LLM Provider Support**: Configure an OpenAI-compatible endpoint, model name, and API key, or use the built-in Ollama client. Provider support depends on the endpoint implementing the APIs and request parameters used by the application; an OpenAI-compatible URL alone does not guarantee compatibility.
 

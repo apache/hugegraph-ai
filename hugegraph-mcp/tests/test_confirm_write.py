@@ -58,7 +58,9 @@ def _plan() -> WritePlan:
 
 def test_repeated_confirmation_returns_persisted_status_without_second_attempt(
     tmp_path,
+    monkeypatch,
 ):
+    monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
     store = SQLitePlanStore(tmp_path)
     store.save_plan(_plan())
     calls = []
@@ -88,7 +90,8 @@ def test_repeated_confirmation_returns_persisted_status_without_second_attempt(
     assert calls == [("wp-confirm", "op-confirm", 1)]
 
 
-def test_concurrent_confirmation_has_one_adapter_attempt(tmp_path):
+def test_concurrent_confirmation_has_one_adapter_attempt(tmp_path, monkeypatch):
+    monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
     store = SQLitePlanStore(tmp_path)
     store.save_plan(_plan())
     registry = WriteExecutorRegistry()
@@ -120,7 +123,8 @@ def test_concurrent_confirmation_has_one_adapter_attempt(tmp_path):
     assert executor.status("wp-confirm")["data"]["status"] == "APPLIED"
 
 
-def test_expired_executor_is_fenced_from_overwriting_new_attempt(tmp_path):
+def test_expired_executor_is_fenced_from_overwriting_new_attempt(tmp_path, monkeypatch):
+    monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
     store = SQLitePlanStore(tmp_path)
     store.save_plan(_plan())
     entered = Barrier(2)
@@ -199,7 +203,8 @@ def test_claiming_each_operation_renews_lease_and_blocks_reconcile(tmp_path, mon
     assert result["error"]["details"]["reason_code"] == "EXECUTION_LEASE_ACTIVE"
 
 
-def test_missing_adapter_does_not_claim_plan(tmp_path):
+def test_missing_adapter_does_not_claim_plan(tmp_path, monkeypatch):
+    monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
     store = SQLitePlanStore(tmp_path)
     store.save_plan(_plan())
     executor = WriteExecutor(store=store, registry=WriteExecutorRegistry())
@@ -227,6 +232,7 @@ def test_status_preserves_active_executing_lease_and_redacts_payload(tmp_path):
 
 
 def test_public_confirm_tool_routes_only_plan_id(monkeypatch):
+    monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
     expected = envelope_ok({"plan_id": "wp-confirm", "status": "APPLIED"})
     calls = []
 

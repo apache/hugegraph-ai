@@ -21,9 +21,14 @@ from typing import Any, Dict, List, Literal, Tuple
 
 from pyhugegraph.client import PyHugeClient
 
-from hugegraph_llm.config import huge_settings, resource_path
+from hugegraph_llm.config import huge_settings, resource_path, runtime_config_lock
 from hugegraph_llm.indices.vector_index.base import VectorStoreBase
 from hugegraph_llm.models.embeddings.base import BaseEmbedding
+from hugegraph_llm.operators.index_op.build_semantic_index import (
+    normalize_graph_url,
+    resolve_existing_vid_index_parts,
+    vid_index_name_parts,
+)
 from hugegraph_llm.utils.log import log
 
 
@@ -39,21 +44,45 @@ class SemanticIdQuery:
         topk_per_keyword: int = huge_settings.topk_per_keyword,
         vector_dis_threshold: float = huge_settings.vector_dis_threshold,
     ):
-        self.index_dir = str(os.path.join(resource_path, huge_settings.graph_name, "graph_vids"))
-        self.vector_index = vector_index.from_name(
-            embedding.get_embedding_dim(), huge_settings.graph_name, "graph_vids"
+        with runtime_config_lock:
+            graph_name = huge_settings.graph_name
+            graph_space = huge_settings.graph_space
+            raw_graph_url = getattr(huge_settings, "graph_url", None)
+            graph_user = huge_settings.graph_user
+            graph_pwd = huge_settings.graph_pwd
+        normalized_url = normalize_graph_url(raw_graph_url)
+        resolved_parts = resolve_existing_vid_index_parts(
+            vector_index,
+            graph_name,
+            graph_space,
+            graph_url=normalized_url,
         )
+        has_exist_check = callable(getattr(vector_index, "exist", None))
+        if resolved_parts is not None:
+            index_parts: tuple[str, ...] | None = resolved_parts
+        elif normalized_url is not None:
+            index_parts = vid_index_name_parts(graph_name, graph_space, graph_url=normalized_url)
+        else:
+            index_parts = None
+        self.index_dir = str(os.path.join(resource_path, *index_parts)) if index_parts is not None else ""
+        if (has_exist_check and resolved_parts is None) or index_parts is None:
+            self.vector_index = None
+        else:
+            try:
+                self.vector_index = vector_index.from_name(embedding.get_embedding_dim(), *index_parts, read_only=True)
+            except TypeError:
+                self.vector_index = vector_index.from_name(embedding.get_embedding_dim(), *index_parts)
         self.embedding = embedding
         self.by = by
         self.topk_per_query = topk_per_query
         self.topk_per_keyword = topk_per_keyword
         self.vector_dis_threshold = vector_dis_threshold
         self._client = PyHugeClient(
-            url=huge_settings.graph_url,
-            graph=huge_settings.graph_name,
-            user=huge_settings.graph_user,
-            pwd=huge_settings.graph_pwd,
-            graphspace=huge_settings.graph_space,
+            url=raw_graph_url,
+            graph=graph_name,
+            user=graph_user,
+            pwd=graph_pwd,
+            graphspace=graph_space,
         )
 
     def _exact_match_vids(self, keywords: List[str]) -> Tuple[List[str], List[str]]:
@@ -77,6 +106,8 @@ class SemanticIdQuery:
         return searched_vids, list(unsearched_keywords)
 
     def _fuzzy_match_vids(self, keywords: List[str]) -> List[str]:
+        if self.vector_index is None:
+            return []
         fuzzy_match_result = []
         for keyword in keywords:
             keyword_vector = self.embedding.get_text_embedding(keyword)
@@ -92,11 +123,12 @@ class SemanticIdQuery:
     def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
         graph_query_list = set()
         if self.by == "query":
-            query = context["query"]
-            query_vector = self.embedding.get_text_embedding(query)
-            results = self.vector_index.search(query_vector, top_k=self.topk_per_query)
-            if results:
-                graph_query_list.update(results[: self.topk_per_query])
+            if self.vector_index is not None:
+                query = context["query"]
+                query_vector = self.embedding.get_text_embedding(query)
+                results = self.vector_index.search(query_vector, top_k=self.topk_per_query)
+                if results:
+                    graph_query_list.update(results[: self.topk_per_query])
         else:  # by keywords
             keywords = context.get("keywords", [])
             if not keywords:

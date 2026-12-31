@@ -8,7 +8,7 @@ Repository guidance for coding agents. Keep product usage in README files and us
 - `hugegraph-llm-sdk/` owns reusable schema design, validation and reviewed graph-extraction contracts. Keep its base installation independent of application and provider dependencies.
 - `hugegraph-llm/` owns GraphRAG, knowledge-graph construction, prompts, model integration, vector indexes, API/UI and application orchestration. Read its local guidance before editing it.
 - `hugegraph-python-client/` owns the HugeGraph Python protocol and public client APIs. Change it only when the client contract itself must change, then verify application callers.
-- `hugegraph-mcp/` owns MCP transport, tool contracts, safety defaults and write confirmation.
+- `hugegraph-mcp/` owns MCP transport, tool contracts, safety defaults and write confirmation. Read its local guidance before editing it.
 - `hugegraph-ml/` and `vermeer-python-client/` are lower-frequency standalone modules. Do not expand a change into them without a direct dependency or behavior reason.
 
 ## Load on demand
@@ -19,7 +19,7 @@ Repository guidance for coding agents. Keep product usage in README files and us
 | LLM application or GraphRAG | [`hugegraph-llm/`](hugegraph-llm/) and its local guidance |
 | Standalone SDK | [`hugegraph-llm-sdk/`](hugegraph-llm-sdk/) and [SDK architecture](docs/sdk/architecture.md) |
 | Python client | [`hugegraph-python-client/`](hugegraph-python-client/) |
-| MCP | [`hugegraph-mcp/`](hugegraph-mcp/) |
+| MCP | [`hugegraph-mcp/`](hugegraph-mcp/) and its local guidance |
 | Ontogeny | [Module guide](ontogeny/README.md) |
 | CI and test selection | [docs/quality/ci.md](docs/quality/ci.md) and [test taxonomy](docs/quality/test-taxonomy.md) |
 | Complex multi-file or API-contract work | [rules/README.md](rules/README.md) |

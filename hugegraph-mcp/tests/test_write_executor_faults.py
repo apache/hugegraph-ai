@@ -36,6 +36,11 @@ class InjectedCrashError(RuntimeError):
     """A deterministic process-boundary fault used by these tests."""
 
 
+@pytest.fixture(autouse=True)
+def _enable_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
+
+
 class FaultStore:
     """Delegate to SQLite while injecting one precisely placed failure."""
 

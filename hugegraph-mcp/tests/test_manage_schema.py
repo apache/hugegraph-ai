@@ -691,15 +691,16 @@ def test_manage_schema_dry_run(monkeypatch):
 def test_manage_schema_readonly_preview_does_not_issue_plan(monkeypatch):
     monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "true")
     monkeypatch.setattr(manage_schema_module.schema_tools, "get_live_schema", _empty_schema)
-    issue = Mock()
-    monkeypatch.setattr(manage_schema_module, "issue_plan", issue)
+    store_factory = Mock()
+    monkeypatch.setattr(manage_schema_module, "plan_store_from_config", store_factory)
 
     result = manage_schema(mode="dry_run", operations=[_property_key()])
 
     assert result["ok"] is True
     assert result["data"]["confirmable"] is False
     assert result["data"]["readonly_preview_only"] is True
-    issue.assert_not_called()
+    assert "plan_id" not in result["data"]
+    store_factory.assert_not_called()
 
 
 def test_manage_schema_dry_run_invalid_schema_has_no_plan_hash(monkeypatch):
@@ -1609,7 +1610,7 @@ def test_manage_schema_replayed_confirmation_does_not_apply_twice(monkeypatch):
 
 
 def test_manage_schema_unconsumed_schema_drift_does_not_consume_nonce(monkeypatch):
-    from hugegraph_mcp.confirmation_store import ConfirmationStore
+    from hugegraph_mcp.plan_store import plan_store_from_config
 
     monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
     state = _empty_schema()
@@ -1641,7 +1642,7 @@ def test_manage_schema_unconsumed_schema_drift_does_not_consume_nonce(monkeypatc
 
     assert stale["ok"] is False
     assert stale["error"]["type"] == "PLAN_HASH_MISMATCH"
-    assert ConfirmationStore.from_config().has_consumed(context["nonce"]) is False
+    assert plan_store_from_config().get_plan_record(dry_run["data"]["plan_id"])["status"] == "ISSUED"
     assert apply_calls == []
 
     state["schema"]["propertykeys"].clear()
@@ -2220,8 +2221,8 @@ def test_manage_schema_apply_readonly_blocks_after_valid_plan(monkeypatch):
 
 def test_manage_schema_dry_run_rejects_too_many_operations_before_plan(monkeypatch):
     monkeypatch.setattr(manage_schema_module.schema_tools, "get_live_schema", _empty_schema)
-    issue = Mock()
-    monkeypatch.setattr(manage_schema_module, "issue_plan", issue)
+    store_factory = Mock()
+    monkeypatch.setattr(manage_schema_module, "plan_store_from_config", store_factory)
     operations = [_property_key(f"pk_{idx}") for idx in range(201)]
 
     result = manage_schema(mode="dry_run", operations=operations)
@@ -2230,13 +2231,13 @@ def test_manage_schema_dry_run_rejects_too_many_operations_before_plan(monkeypat
     assert result["error"]["type"] == "VALIDATION_ERROR"
     assert "MAX_OPERATIONS" in result["error"]["details"]["errors"][0]["reason"]
     assert "plan_hash" not in (result.get("data") or {})
-    issue.assert_not_called()
+    store_factory.assert_not_called()
 
 
 def test_manage_schema_dry_run_rejects_oversized_payload_before_plan(monkeypatch):
     monkeypatch.setattr(manage_schema_module.schema_tools, "get_live_schema", _empty_schema)
-    issue = Mock()
-    monkeypatch.setattr(manage_schema_module, "issue_plan", issue)
+    store_factory = Mock()
+    monkeypatch.setattr(manage_schema_module, "plan_store_from_config", store_factory)
     operations = [
         {
             "type": "create_property_key",
@@ -2252,7 +2253,7 @@ def test_manage_schema_dry_run_rejects_oversized_payload_before_plan(monkeypatch
     assert result["error"]["type"] == "VALIDATION_ERROR"
     assert "MAX_PAYLOAD_BYTES" in result["error"]["details"]["errors"][0]["reason"]
     assert "plan_hash" not in (result.get("data") or {})
-    issue.assert_not_called()
+    store_factory.assert_not_called()
 
 
 def test_apply_schema_operations_requires_exactly_one_operation():
@@ -2377,7 +2378,7 @@ def test_schema_manager_uses_write_timeout(monkeypatch):
 
 
 def test_manage_schema_persists_unknown_receipt_when_manager_construction_fails(monkeypatch):
-    from hugegraph_mcp.confirmation_store import ConfirmationStore
+    from hugegraph_mcp.plan_store import plan_store_from_config
 
     monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
     monkeypatch.setattr(manage_schema_module.schema_tools, "get_live_schema", _empty_schema)
@@ -2402,12 +2403,15 @@ def test_manage_schema_persists_unknown_receipt_when_manager_construction_fails(
         expires_at=context["expires_at"],
     )
 
-    persisted = ConfirmationStore.from_config().operation_for_plan(dry_run["data"]["plan_hash"])
+    persisted = plan_store_from_config().get_plan_record(dry_run["data"]["plan_id"])
     assert result["ok"] is False
     assert result["error"]["type"] == "WRITE_OUTCOME_UNKNOWN"
+    assert persisted is not None
     assert persisted["status"] == "UNKNOWN"
-    assert persisted["receipt"]["status"] == "UNKNOWN"
-    assert "manager unavailable" in persisted["receipt"]["reason"]
+    assert persisted["operations"][0]["status"] == "UNKNOWN"
+    assert persisted["operations"][0]["attempt"] == 1
+    assert persisted["operations"][0]["receipt"]["status"] == "UNKNOWN"
+    assert "manager unavailable" in persisted["operations"][0]["receipt"]["reason"]
 
 
 def test_apply_schema_operations_success_uses_canonical_receipt(monkeypatch):
@@ -2436,7 +2440,7 @@ def test_apply_schema_operations_success_uses_canonical_receipt(monkeypatch):
 
 
 def test_manage_schema_rejects_lowercase_executor_status_as_unknown(monkeypatch):
-    from hugegraph_mcp.confirmation_store import ConfirmationStore
+    from hugegraph_mcp.plan_store import plan_store_from_config
 
     monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "false")
     monkeypatch.setattr(manage_schema_module.schema_tools, "get_live_schema", _empty_schema)
@@ -2461,13 +2465,16 @@ def test_manage_schema_rejects_lowercase_executor_status_as_unknown(monkeypatch)
         expires_at=context["expires_at"],
     )
 
-    persisted = ConfirmationStore.from_config().operation_for_plan(dry_run["data"]["plan_hash"])
+    persisted = plan_store_from_config().get_plan_record(dry_run["data"]["plan_id"])
     assert result["ok"] is False
     assert result["error"]["type"] == "WRITE_OUTCOME_UNKNOWN"
     assert result["error"]["details"]["status"] == "UNKNOWN"
+    assert persisted is not None
     assert persisted["status"] == "UNKNOWN"
-    assert persisted["receipt"]["status"] == "UNKNOWN"
-    assert "non-canonical receipt" in persisted["receipt"]["reason"]
+    assert persisted["operations"][0]["status"] == "UNKNOWN"
+    assert persisted["operations"][0]["attempt"] == 1
+    assert persisted["operations"][0]["receipt"]["status"] == "UNKNOWN"
+    assert "non-canonical receipt" in persisted["operations"][0]["receipt"]["reason"]
 
 
 def test_schema_batch_partial_compatibility_helpers_are_removed():

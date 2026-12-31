@@ -21,16 +21,13 @@ validation, Gremlin generation, and execution helpers live in focused modules.
 from typing import Any
 
 from hugegraph_mcp import gremlin_tools, schema_tools
-from hugegraph_mcp.config import MCPConfig
+from hugegraph_mcp.config import get_effective_config
 from hugegraph_mcp.confirmable_workflow import (
     confirm_required_error,
-    issue_plan,
-    load_issued_plan,
     mark_readonly_preview,
+    nonce_digest,
     plan_hash_error,
-    record_write_outcome,
-    replayed_plan_error,
-    verify_and_consume_issued_plan,
+    resolve_legacy_plan_for_confirm,
 )
 from hugegraph_mcp.envelope import ErrorType, envelope_err, envelope_ok
 from hugegraph_mcp.guard import Capability, guard
@@ -38,8 +35,13 @@ from hugegraph_mcp.plan_hash import (
     build_plan_context,
     compute_payload_digest,
     compute_plan_hash,
+    verify_plan_hash,
 )
-from hugegraph_mcp.plan_store import plan_store_from_config
+from hugegraph_mcp.plan_store import (
+    LegacyNonceConflictError,
+    PlanStoreUnavailableError,
+    plan_store_from_config,
+)
 from hugegraph_mcp.tools import ingest_graph_data
 from hugegraph_mcp.tools.graph_data_execute import (
     _fetch_live_schema,
@@ -151,7 +153,6 @@ def manage_graph_data(
         for operation in _operations(plan)
     )
     graph_create_unavailable = mode == "import"
-    issued_plan = None
     if not dry_run and confirm:
         violation = guard(Capability.DATA_WRITE)
         if violation is not None:
@@ -176,24 +177,74 @@ def manage_graph_data(
                 ),
                 retryable=False,
             )
-        replay_error = replayed_plan_error(nonce)
-        if replay_error is not None:
-            return replay_error
-        issued_plan, issued_plan_error = load_issued_plan(
-            nonce=nonce,
+        record, store, locator_err = resolve_legacy_plan_for_confirm(
             plan_hash=plan_hash,
+            nonce=nonce,
             expires_at=expires_at,
+            expected_tool_names={plan_tool_name},
+            mismatch_message="Provided plan_hash does not match the current graph data change plan.",
+            expired_message="Graph data change plan has expired.",
+            suggestion="Run dry_run=True again and use the returned plan_hash.",
         )
-        if issued_plan_error is not None:
-            return issued_plan_error
-        if issued_plan is None:
+        if locator_err is not None:
+            return locator_err
+        assert record is not None and store is not None
+
+        plan_id = str(record["plan_id"])
+        canonical_plan = store.get_plan(plan_id)
+        if canonical_plan is None or not canonical_plan.operations:
             return plan_hash_error(
                 error_type=ErrorType.PLAN_HASH_MISMATCH,
-                details={"reason": "The issued plan has no server-side payload."},
-                mismatch_message="The confirmation predates server-side plan storage.",
+                details={"plan_id": plan_id, "reason": "The issued plan has no executable canonical operations."},
+                mismatch_message="The confirmation predates canonical plan storage.",
                 suggestion="Run dry_run=True again and use the new confirmation plan.",
             )
-        plan = issued_plan
+        compiled_plan = {
+            "operations": [dict(op.to_dict()["target"]["mutation"]) for op in canonical_plan.operations],
+        }
+        mode_validation = _validate_mode_operations(mode, compiled_plan)
+        if not mode_validation["valid"]:
+            return envelope_err(
+                ErrorType.INVALID_GRAPH_DATA,
+                "Graph change plan contains operations outside the selected mode.",
+                details={"errors": mode_validation["errors"]},
+            )
+        live_schema = _fetch_live_schema()
+        if live_schema is None:
+            return envelope_err(
+                ErrorType.CONNECTION_FAILED,
+                "Cannot read live schema from HugeGraph Server. "
+                "Schema validation is required before graph data changes.",
+                suggestion="Ensure HugeGraph Server is running and accessible, then retry.",
+                retryable=True,
+            )
+        schema_summary = _schema_summary(live_schema)
+        valid, error_type, details = verify_plan_hash(
+            submitted_hash=plan_hash or "",
+            tool_name=plan_tool_name,
+            mode=mode,
+            payload_digest=_manage_graph_data_payload_digest(
+                compiled_plan,
+                extra_hash_context=extra_hash_context,
+            ),
+            schema_hash=compute_payload_digest(schema_summary) if schema_summary else None,
+            nonce=nonce,
+            expires_at=expires_at,
+            extra_context={"extra_hash_context": extra_hash_context or {}},
+        )
+        if not valid:
+            return plan_hash_error(
+                error_type=error_type,
+                details=details or {},
+                mismatch_message="Provided plan_hash does not match the current graph data change plan.",
+                expired_message="Graph data change plan has expired.",
+                suggestion="Run dry_run=True again and use the returned plan_hash.",
+            )
+
+        from hugegraph_mcp.write_executor import confirm_write
+
+        exec_result = confirm_write(plan_id, reject_if_already_claimed=True)
+        return _map_graph_executor_result(exec_result, compiled_plan, plan_id)
 
     # Read the live schema before writing. Do not execute without it because
     # primary keys, endpoints, and property validity depend on the real schema.
@@ -206,7 +257,7 @@ def manage_graph_data(
             retryable=True,
         )
 
-    if mode == "import" and graph_data is not None and issued_plan is None:
+    if mode == "import" and graph_data is not None:
         # import additionally validates the original graph_data for rules that
         # are difficult to express in change_plan: complete vertex keys,
         # resolvable edge endpoints, and duplicate identities in the payload.
@@ -236,24 +287,20 @@ def manage_graph_data(
             details={"errors": mode_validation["errors"]},
         )
 
-    if issued_plan is None:
-        dry_run_result = dry_run_graph_change_plan(plan, live_schema, extra_hash_context=extra_hash_context)
-        if not dry_run_result["valid"]:
-            errors = dry_run_result["errors"]
-            error_type = next(
-                (error["error_type"] for error in errors if isinstance(error, dict) and error.get("error_type")),
-                ErrorType.INVALID_GRAPH_DATA,
-            )
-            return envelope_err(
-                error_type,
-                "Graph change plan is invalid.",
-                details={"errors": errors},
-                warnings=dry_run_result.get("warnings", []),
-            )
-        compiled_plan = dry_run_result.pop("compiled_plan", plan)
-    else:
-        compiled_plan = plan
-        dry_run_result = {"valid": True, "warnings": []}
+    dry_run_result = dry_run_graph_change_plan(plan, live_schema, extra_hash_context=extra_hash_context)
+    if not dry_run_result["valid"]:
+        errors = dry_run_result["errors"]
+        error_type = next(
+            (error["error_type"] for error in errors if isinstance(error, dict) and error.get("error_type")),
+            ErrorType.INVALID_GRAPH_DATA,
+        )
+        return envelope_err(
+            error_type,
+            "Graph change plan is invalid.",
+            details={"errors": errors},
+            warnings=dry_run_result.get("warnings", []),
+        )
+    compiled_plan = {"operations": _operations(dry_run_result.pop("compiled_plan", plan))}
 
     plan_context, _ = _build_manage_graph_data_plan_context(
         tool_name=plan_tool_name,
@@ -271,7 +318,7 @@ def manage_graph_data(
     if dry_run:
         warnings = list(dry_run_result.get("warnings", []))
         next_actions: list[str] = []
-        if MCPConfig.from_env().is_readonly():
+        if get_effective_config().is_readonly():
             dry_run_result, readonly_warnings, readonly_next_actions = mark_readonly_preview(
                 dry_run_result,
                 warning=(
@@ -317,14 +364,7 @@ def manage_graph_data(
                 next_actions.append(
                     "Do not confirm this import until the required backend capabilities pass integration tests."
                 )
-        elif not MCPConfig.from_env().is_readonly():
-            issue_error = issue_plan(
-                plan_context,
-                target_bound_hash,
-                plan_payload=compiled_plan,
-            )
-            if issue_error is not None:
-                return issue_error
+        elif not get_effective_config().is_readonly():
             try:
                 canonical_plan = compile_graph_write_plan(
                     compiled_plan,
@@ -332,13 +372,40 @@ def manage_graph_data(
                     live_schema=live_schema,
                     tool_name=plan_tool_name,
                 )
-                plan_store_from_config().save_plan(canonical_plan)
             except Exception as exc:
                 return envelope_err(
                     ErrorType.FEATURE_DISABLED,
                     "The graph change cannot be persisted as an executable atomic plan.",
                     retryable=False,
                     details={"reason": str(exc)},
+                )
+            try:
+                plan_store_from_config().save_plan(
+                    canonical_plan,
+                    legacy_nonce_digest=nonce_digest(plan_context.nonce),
+                    legacy_plan_hash=target_bound_hash,
+                    legacy_expires_at=int(plan_context.expires_at),
+                )
+            except LegacyNonceConflictError:
+                return plan_hash_error(
+                    error_type=ErrorType.PLAN_HASH_MISMATCH,
+                    details={"reason": "The nonce is already bound to another issued plan."},
+                    mismatch_message="The confirmation nonce conflicts with another plan.",
+                    suggestion="Run dry_run=True again without supplying a nonce.",
+                )
+            except PlanStoreUnavailableError as exc:
+                return envelope_err(
+                    ErrorType.SERVER_ERROR,
+                    "The durable plan store is unavailable.",
+                    retryable=False,
+                    details={"reason": type(exc).__name__},
+                )
+            except Exception as exc:
+                return envelope_err(
+                    ErrorType.SERVER_ERROR,
+                    "The graph change plan could not be persisted safely.",
+                    retryable=False,
+                    details={"reason": type(exc).__name__},
                 )
             dry_run_result["plan_id"] = canonical_plan.plan_id
             dry_run_result["status"] = canonical_plan.status.value
@@ -356,104 +423,121 @@ def manage_graph_data(
     if violation is not None:
         return violation
 
-    if not confirm:
-        return confirm_required_error(
-            message="Graph data changes require confirm=True after a dry_run.",
-            suggestion=(
-                "Run dry_run=True, review preview and warnings, then pass confirm=True with the returned plan_hash."
-            ),
-        )
-
-    schema_summary = _schema_summary(live_schema)
-    valid, error_type, details, consumed_plan = verify_and_consume_issued_plan(
-        submitted_hash=plan_hash,
-        tool_name=plan_tool_name,
-        mode=mode,
-        payload_digest=_manage_graph_data_payload_digest(
-            compiled_plan,
-            extra_hash_context=extra_hash_context,
+    return confirm_required_error(
+        message="Graph data changes require confirm=True after a dry_run.",
+        suggestion=(
+            "Run dry_run=True, review preview and warnings, then pass confirm=True with the returned plan_hash."
         ),
-        schema_hash=compute_payload_digest(schema_summary) if schema_summary else None,
-        nonce=nonce,
-        expires_at=expires_at,
-        extra_context={"extra_hash_context": extra_hash_context or {}},
     )
-    if not valid:
-        return plan_hash_error(
-            error_type=error_type,
-            details=details,
-            mismatch_message="Provided plan_hash does not match the current graph data change plan.",
-            expired_message="Graph data change plan has expired.",
-            suggestion="Run dry_run=True again and use the returned plan_hash.",
-        )
-    if consumed_plan is None:
-        return envelope_err(
-            ErrorType.SERVER_ERROR,
-            "The consumed confirmation did not contain its server-side plan.",
-            retryable=False,
-        )
-    compiled_plan = consumed_plan
 
-    execute_result = execute_graph_change_plan(compiled_plan, live_schema=live_schema)
-    if isinstance(execute_result, dict) and execute_result.get("ok") is False:
-        error_type_value = execute_result["error"]["type"]
-        if error_type_value == ErrorType.WRITE_OUTCOME_UNKNOWN.value:
-            outcome = PlanStatus.UNKNOWN
-        elif error_type_value in {
-            ErrorType.WRITE_CONFLICT.value,
-            "BLOCKED_BY_RELATIONSHIPS",
-        }:
-            outcome = PlanStatus.CONFLICT
+
+def _map_graph_executor_result(
+    exec_result: dict[str, Any],
+    compiled_plan: dict[str, Any],
+    plan_id: str,
+) -> dict[str, Any]:
+    """Translate canonical WriteExecutor.confirm() output to legacy manage_graph_data shape."""
+    operations = _operations(compiled_plan)
+    planned = _mutation_summary(operations)
+
+    if exec_result.get("ok") is True:
+        data = exec_result.get("data") or {}
+        op_records = data.get("operations") or []
+        legacy_results: list[dict[str, Any]] = []
+        applied_ops: list[dict[str, Any]] = []
+        for idx, (raw_op, op_rec) in enumerate(zip(operations, op_records, strict=False)):
+            op_status = str(op_rec.get("status") or PlanStatus.APPLIED.value)
+            if op_status == ApplyStatus.APPLIED.value:
+                applied_ops.append(raw_op)
+            legacy_results.append(
+                {
+                    "operation_index": idx,
+                    "operation_id": op_rec.get("operation_id"),
+                    "op": str(raw_op.get("op") or raw_op.get("type")),
+                    "label": raw_op.get("label"),
+                    "target_id": raw_op.get("target_id"),
+                    "status": op_status,
+                    "receipt": op_rec.get("receipt"),
+                }
+            )
+        return envelope_ok(
+            {
+                "plan_id": plan_id,
+                "status": str(data.get("status") or PlanStatus.APPLIED.value),
+                "success": True,
+                "planned": planned,
+                "written": _mutation_summary(applied_ops),
+                "failed_items": [],
+                "warnings": [],
+                "retryable": False,
+                "compensation_suggestions": [],
+                "results": legacy_results,
+                "operations": op_records,
+                "mutation_summary": planned,
+            }
+        )
+
+    err = exec_result.get("error") or {}
+    err_type = str(err.get("type") or ErrorType.WRITE_OUTCOME_UNKNOWN.value)
+    exec_details = err.get("details") if isinstance(err.get("details"), dict) else {}
+    op_records = exec_details.get("operations") or []
+    legacy_results = []
+    failed_items: list[dict[str, Any]] = []
+    applied_ops = []
+    for idx, (raw_op, op_rec) in enumerate(zip(operations, op_records, strict=False)):
+        op_status = str(op_rec.get("status") or PlanStatus.UNKNOWN.value)
+        receipt = op_rec.get("receipt") if isinstance(op_rec.get("receipt"), dict) else {}
+        item = {
+            "operation_index": idx,
+            "operation_id": op_rec.get("operation_id"),
+            "op": str(raw_op.get("op") or raw_op.get("type")),
+            "label": raw_op.get("label"),
+            "target_id": raw_op.get("target_id"),
+            "status": op_status,
+            "reason_code": receipt.get("reason_code"),
+            "receipt": op_rec.get("receipt"),
+        }
+        if op_status in {ApplyStatus.APPLIED.value, ApplyStatus.ALREADY_APPLIED.value}:
+            if op_status == ApplyStatus.APPLIED.value:
+                applied_ops.append(raw_op)
+            legacy_results.append(item)
         else:
-            outcome = PlanStatus.REJECTED
-        record_write_outcome(
-            plan_hash=plan_hash,
-            status=outcome.value,
-            receipt=execute_result,
-        )
-        return envelope_err(
-            execute_result["error"]["type"],
-            execute_result["error"]["message"],
-            suggestion=execute_result["error"].get("suggestion"),
-            # Confirmation has already been consumed and the executor may
-            # have applied an unreported side effect. Require a fresh dry-run
-            # before any retry instead of encouraging blind replay.
-            retryable=False,
-            details=_normalize_execute_result(execute_result, compiled_plan),
-        )
+            failed_items.append(item)
 
-    normalized = _normalize_execute_result(execute_result, compiled_plan)
-    if normalized.get("success") is False:
-        outcome = PlanStatus(normalized["status"])
-        record_write_outcome(
-            plan_hash=plan_hash,
-            status=outcome.value,
-            receipt=normalized,
-        )
-        response_error = ErrorType.PARTIAL_APPLY if outcome is PlanStatus.PARTIAL else ErrorType.FLOW_EXECUTION_FAILED
-        return envelope_err(
-            response_error,
-            "Graph change execution did not complete successfully.",
-            retryable=bool(normalized.get("retryable")),
-            details=normalized,
-            warnings=normalized.get("warnings", []),
-        )
-
-    if not record_write_outcome(
-        plan_hash=plan_hash,
-        status=normalized["status"],
-        receipt=normalized,
-    ):
-        return envelope_err(
-            ErrorType.WRITE_OUTCOME_UNKNOWN,
-            "The write completed, but its durable receipt could not be recorded.",
-            retryable=False,
-            details={
-                "status": PlanStatus.UNKNOWN.value,
-                "reconciliation_required": True,
-            },
-        )
-    return envelope_ok(normalized)
+    status_value = str(exec_details.get("status") or PlanStatus.UNKNOWN.value)
+    details = {
+        **exec_details,
+        "plan_id": plan_id,
+        "status": status_value,
+        "success": False,
+        "planned": planned,
+        "written": _mutation_summary(applied_ops),
+        "failed_items": failed_items,
+        "warnings": [],
+        "retryable": False,
+        "compensation_suggestions": (
+            [f"Call reconcile_write_tool(plan_id={plan_id!r}) and inspect graph state before retrying."]
+            if status_value in {PlanStatus.PARTIAL.value, PlanStatus.UNKNOWN.value}
+            else []
+        ),
+        "results": legacy_results,
+        "operations": op_records,
+        "mutation_summary": planned,
+    }
+    next_actions = (
+        [f"Call reconcile_write_tool(plan_id={plan_id!r})."]
+        if err_type == ErrorType.WRITE_OUTCOME_UNKNOWN.value
+        or status_value in {PlanStatus.PARTIAL.value, PlanStatus.UNKNOWN.value}
+        else None
+    )
+    return envelope_err(
+        err_type,
+        str(err.get("message") or "Graph change execution did not complete successfully."),
+        suggestion=err.get("suggestion"),
+        retryable=False,
+        details=details,
+        next_actions=next_actions,
+    )
 
 
 def _build_manage_graph_data_plan_context(

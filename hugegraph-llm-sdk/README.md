@@ -6,6 +6,10 @@ Standalone Python interface for HugeGraph-LLM capabilities. The distribution nam
 
 The SDK name leaves room for future composable LLM capabilities while its current scope remains focused on graph design and extraction. It follows HugeGraph property-graph rules and depends only on Pydantic in its base installation. Model provider adapters are installed on demand as extras; the SDK does not load legacy application configs, read or write `.env` / YAML files, create log files, or configure host application logging.
 
+## Package boundaries
+
+The [eval SDK](eval/README.md) lives under `eval/` as a separate workspace package and distribution, `hugegraph-llm-eval` (import `hugegraph_llm_eval`). It is not included in the extraction SDK's wheel or source distribution, and neither package implicitly depends on the other. Consumers integrate evaluation through its public input and result contracts.
+
 ## Install into Another Project
 
 This SDK is provided from the current source tree and is not yet assumed to be published on a public package index. Install it from a repository path or from a locally built wheel.

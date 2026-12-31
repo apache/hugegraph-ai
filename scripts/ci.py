@@ -27,13 +27,23 @@ ROOT = Path(__file__).resolve().parents[1]
 MODULES = {
     "client": "hugegraph-python-client",
     "sdk": "hugegraph-llm-sdk",
+    "eval": "hugegraph-llm-sdk/eval",
     "llm": "hugegraph-llm",
     "mcp": "hugegraph-mcp",
     "ontogeny": "ontogeny",
 }
+WORKFLOWS = {
+    "client": "hugegraph-python-client.yml",
+    "sdk": "hugegraph-llm-sdk.yml",
+    "eval": "hugegraph-llm-eval.yml",
+    "llm": "hugegraph-llm.yml",
+    "mcp": "hugegraph-mcp.yml",
+    "ontogeny": "ontogeny.yml",
+}
 FULL_PYTHONS = {
     "client": ["3.12", "3.13", "3.14"],
     "sdk": ["3.12", "3.13", "3.14"],
+    "eval": ["3.12", "3.13", "3.14"],
     "llm": ["3.12", "3.13", "3.14"],
     "mcp": ["3.12", "3.13", "3.14"],
     "ontogeny": ["3.12", "3.13", "3.14"],
@@ -103,8 +113,9 @@ def select(paths: list[str], *, full: bool = False, test_set: str = "mainline") 
         is_pyproject = Path(path).name == "pyproject.toml"
         is_documentation = Path(path).suffix.lower() in (".md", ".rst")
         # Module documentation/examples are inputs to contract tests too.
-        in_module = any(path.startswith(module + "/") for module in MODULES.values())
-        if is_documentation and not in_module:
+        owners = [key for key, module in MODULES.items() if path.startswith(module + "/")]
+        owner = max(owners, key=lambda key: len(MODULES[key]), default=None)
+        if is_documentation and owner is None:
             continue
         if not is_documentation:
             flags["license"] = True
@@ -113,8 +124,10 @@ def select(paths: list[str], *, full: bool = False, test_set: str = "mainline") 
         if path in SHARED or path.startswith(".github/actions/"):
             for key in (*MODULES, "quality"):
                 flags[key] = True
-        for key, module in MODULES.items():
-            if path.startswith(module + "/") or path == f".github/workflows/{module}.yml":
+        if owner is not None:
+            flags[owner] = True
+        for key, workflow in WORKFLOWS.items():
+            if path == f".github/workflows/{workflow}":
                 flags[key] = True
         # Python helpers under docker/ still exercise LLM behavior. Unknown
         # non-documentation deployment files retain the conservative LLM fallback.

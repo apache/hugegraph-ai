@@ -12,6 +12,7 @@ This directory indexes cross-module architecture, quality and release documentat
 | Run integration tests with HugeGraph | [quality/hugegraph-integration.md](quality/hugegraph-integration.md) |
 | Maintain the coverage ratchet | [quality/coverage-ratchet.md](quality/coverage-ratchet.md) |
 | Understand SDK ownership and extension boundaries | [sdk/architecture.md](sdk/architecture.md) |
+| Understand evaluation SDK contracts and architecture | [sdk/eval-architecture.md](sdk/eval-architecture.md) |
 | Prepare a release | [releasing.md](releasing.md) |
 | Work on GraphRAG, extraction or the application API | [`hugegraph-llm/`](../hugegraph-llm/) |
 | Integrate the standalone SDK | [`hugegraph-llm-sdk/`](../hugegraph-llm-sdk/) |

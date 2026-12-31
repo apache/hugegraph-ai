@@ -29,7 +29,9 @@ from hugegraph_mcp.config import MCPConfig
 from hugegraph_mcp.envelope import ErrorType, envelope_err
 from hugegraph_mcp.gremlin_tools import execute_gremlin_read, execute_gremlin_write
 from hugegraph_mcp.guard import Capability
+from hugegraph_mcp.prompts import register_prompts
 from hugegraph_mcp.reconciler import reconcile_write
+from hugegraph_mcp.resources import register_resources
 from hugegraph_mcp.tools.extract_graph_data import extract_graph_data
 from hugegraph_mcp.tools.generate_gremlin import generate_gremlin
 from hugegraph_mcp.tools.inspect_graph import inspect_graph
@@ -297,7 +299,10 @@ def inspect_schema_tool(
 
     Capability: READ.
     filter_kind values: property_key, vertex_label, edge_label, index_label.
-    filter_name requires filter_kind and selects one schema object by name.
+    filter_name selects one object within filter_kind, but the response still includes the full summary.
+    If your client supports resources, prefer hugegraph://current/summary for schema counts,
+    hugegraph://current/schema/edge_label/page/0 for edge directions, and
+    hugegraph://current/schema/{kind}/name/{name} for one definition (use the catalog URI).
     include_raw_schema returns the raw HugeGraph schema; include_relations and
     include_index_labels control relation/index sections.
     """
@@ -675,6 +680,16 @@ def execute_gremlin_write_tool(gremlin_query: str) -> dict:
     )
 
 
+def _register_read_context(app: FastMCP) -> None:
+    if ACTIVE_TOOLSET != "core":
+        return
+    register_resources(app)
+    register_prompts(app)
+
+
+_register_read_context(mcp)
+
+
 def create_http_server() -> FastMCP:
     """Register only reviewed read tools, independently of the stdio registry."""
     from hugegraph_mcp.http_transport import http_read_tool, read_verifier
@@ -688,6 +703,7 @@ def create_http_server() -> FastMCP:
     available = frozenset(tool.__name__ for tool in tools)
     for tool in tools:
         server.add_tool(http_read_tool(tool, available))
+    _register_read_context(server)
     return server
 
 

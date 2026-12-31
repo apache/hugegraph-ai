@@ -110,15 +110,15 @@ def test_public_tool_contract_can_reload_as_legacy(monkeypatch):
 
     importlib.reload(server_module)
 
-    async def _tool_names():
-        list_tools = getattr(server_module.mcp, "_mcp_list_tools", None)
-        if list_tools is None:
-            list_tools = server_module.mcp._list_tools
-        tools = await list_tools()
-        return {tool.name for tool in tools}
+    async def check_legacy_contract():
+        async with Client(server_module.mcp) as client:
+            assert {tool.name for tool in await client.list_tools()} == LEGACY_TOOL_NAMES
+            assert await client.list_resources() == []
+            assert await client.list_resource_templates() == []
+            assert await client.list_prompts() == []
 
     try:
-        assert asyncio.run(_tool_names()) == LEGACY_TOOL_NAMES
+        asyncio.run(check_legacy_contract())
     finally:
         monkeypatch.delenv("HUGEGRAPH_MCP_TOOLSET", raising=False)
         importlib.reload(server_module)

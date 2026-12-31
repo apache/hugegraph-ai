@@ -62,10 +62,40 @@ uvx hugegraph-mcp@1.8.0
 
 Connect to `http://127.0.0.1:8000/mcp`. Send an RS256 JWT from the configured issuer as an Authorization bearer token on every request.
 The token must have the configured audience, an expiration time and the `hugegraph:read` scope. Restart after rotating the RSA public key.
-HTTP exposes only `inspect_graph_tool`, `inspect_schema_tool` and `query_graph_data_tool` under one shared graph account.
+The HTTP tool list contains only `inspect_graph_tool`, `inspect_schema_tool` and `query_graph_data_tool` under one shared graph account.
 The stateless server does not issue tokens, listen remotely or isolate tenants. Unset `HUGEGRAPH_MCP_TRANSPORT` and restart to restore stdio.
 
 For a source checkout, use the developer environment below and run `python -m hugegraph_mcp.server` instead of uvx. In-flight reads may be interrupted on shutdown.
+
+## Read-only resources and prompts
+
+The default core toolset exposes these interfaces over stdio and Streamable HTTP. HTTP requires the same bearer token and `hugegraph:read` scope as the tools.
+The legacy toolset does not register them.
+
+| Interface | Usage |
+| --- | --- |
+| `hugegraph://current/summary` | Read the graph name, graphspace and counts of property keys, vertex labels, edge labels and index labels. These count definitions, not vertices or edges. |
+| `hugegraph://current/schema` | Read the same structured definitions as `data.summary` from `inspect_schema_tool(include_relations=false)`. |
+| `hugegraph://current/schema/{kind}/page/{offset}` | Browse names in sorted order from offset 0. Edge labels show both endpoints when available. |
+| `hugegraph://current/schema/{kind}/name/{name}` | Read a single definition by exact name without the full summary. |
+| `explore_graph` | Get a schema exploration guide without arguments. |
+| `plan_graph_query` | Pass a `question` of 1 to 2000 characters after trimming to plan a read-only query. |
+
+Discover the templates via `resources/templates/list`. Supported kinds are `vertex_label`, `edge_label`, `property_key` and `index_label`.
+For a known label read `hugegraph://current/schema/vertex_label/name/person` directly. For relationships start at `hugegraph://current/schema/edge_label/page/0`.
+Follow the encoded `items[].uri` for details and `next_uri` for subsequent pages until it is null.
+Pages contain at most 20 items and shrink to meet item and byte limits. A single oversized item returns an error.
+Each page or definition fetches the full backend schema. Pagination bounds the client response only. Restart at offset 0 after schema changes.
+For a single read-only question on a stable schema, a client can reuse a successful response for the same URI and identity. Discard it after the question, on a schema or account change, or when a fresh read is requested.
+If FastMCP or URI normalization prevents a detail link (for example, a name of `.`), the item has `uri: null`.
+Use `inspect_schema_tool` with the page's `kind` as `filter_kind` and the item's `name` as `filter_name`.
+
+All schema views fetch the backend schema and validate its collections. The summary uses list lengths. The full resource checks the item limit before normalizing definitions.
+All resources return JSON. The URI segment `current` always refers to the configured graph.
+Each read fetches the current schema without scanning graph data, contacting AI services or opening the write ledger.
+`HUGEGRAPH_MCP_MAX_RESULT_ITEMS` limits the total number of definitions across the four schema categories. Use the catalog if the schema exceeds this limit.
+`HUGEGRAPH_MCP_MAX_RESULT_BYTES` limits each JSON payload in UTF-8 bytes. Oversized or unavailable resources return an error.
+Rendering a prompt only produces text and never executes a query.
 
 ## Developer Notes
 

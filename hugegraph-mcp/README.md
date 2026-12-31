@@ -95,7 +95,7 @@ Structured query `limit` defaults to `100` and must be an integer in `1–500`; 
 
 ## Public Tool Surface
 
-The default `core` toolset registers 16 tools. The `legacy` compatibility toolset registers 10 tools and omits the six core-only tools. Registration does not imply that every operation is enabled.
+The default `core` toolset registers 17 tools. The `legacy` compatibility toolset registers 10 tools and omits the seven core-only tools. Registration does not imply that every operation is enabled.
 
 | Tool | Toolset | Description |
 |------|----------|-------------|
@@ -111,6 +111,7 @@ The default `core` toolset registers 16 tools. The `legacy` compatibility toolse
 | `execute_gremlin_write_tool` | legacy, core | Registered for compatibility; public raw execution currently returns `FEATURE_DISABLED` |
 | `inspect_schema_tool` | core | Inspect and filter schema objects and relations |
 | `query_graph_data_tool` | core | Perform typed, bounded vertex and edge reads |
+| `graph_rag_query_tool` | core | Recall graph context through HugeGraph-AI GraphRAG; requires `HUGEGRAPH_MCP_ALLOW_AI=true` and `HUGEGRAPH_MCP_AI_GRAPH_READONLY=true` |
 | `mutate_graph_properties_tool` | core | Preview property changes; confirmation is disabled without atomic CAS |
 | `confirm_write_tool` | core | Confirm one persisted plan by `plan_id` |
 | `get_write_status_tool` | core | Read the durable plan and operation outcome by `plan_id` |
@@ -217,10 +218,13 @@ Structured reads remain available. `generate_gremlin_tool(execute=false)` additi
 | `HUGEGRAPH_MCP_TOOLSET` | `core` | `core` or `legacy`; empty/unknown values prevent startup |
 | `HUGEGRAPH_MCP_READONLY` | `true` | Disable all controlled writes when true |
 | `HUGEGRAPH_MCP_ALLOW_AI` | `false` | Allow HugeGraph-AI calls |
+| `HUGEGRAPH_MCP_AI_GRAPH_READONLY` | `false` | Assert that HugeGraph-AI uses a read-only HugeGraph principal; required before GraphRAG execution tools are enabled |
+| `HUGEGRAPH_MCP_AI_GENERATED_GREMLIN` | `false` | Allow HugeGraph-AI to execute generated Gremlin; enable only when the server has an execution timeout and result/byte budget |
 | `HUGEGRAPH_MCP_ADMIN_MODE` | `false` | Enable eligible admin/debug tools |
 | `HUGEGRAPH_AI_URL` | `http://127.0.0.1:8001` | HugeGraph-AI URL |
 | `HUGEGRAPH_AI_TOKEN` | unset | Optional HugeGraph-AI bearer token |
 | `HUGEGRAPH_AI_GRAPH_URL` | unset | Deprecated, ignored; configure `GRAPH_URL` on the AI service instead |
+| `HUGEGRAPH_MCP_AI_GRAPH_URL` | `HUGEGRAPH_URL` | Expected `GRAPH_URL` of the AI service; used to verify the GraphRAG server when MCP and AI use different hostnames |
 | `HUGEGRAPH_CONNECT_TIMEOUT_SECONDS` | `0.5` | HugeGraph connection timeout; range `0.001..86400` |
 | `HUGEGRAPH_READ_TIMEOUT_SECONDS` | `15` | Structured HugeGraph read timeout; range `0.001..86400` |
 | `HUGEGRAPH_WRITE_TIMEOUT_SECONDS` | `15` | HugeGraph data and schema write timeout; range `0.001..86400` |
@@ -235,7 +239,7 @@ Structured reads remain available. `generate_gremlin_tool(execute=false)` additi
 
 Boolean values accept `1/true/yes/on` and `0/false/no/off`, case-insensitively. Invalid values use safe defaults. Invalid, non-finite, or out-of-range numeric values use the documented defaults.
 
-Recommended defaults are `HUGEGRAPH_MCP_READONLY=true`, `HUGEGRAPH_MCP_ALLOW_AI=false`, and `HUGEGRAPH_MCP_ADMIN_MODE=false`.
+Recommended defaults are `HUGEGRAPH_MCP_READONLY=true`, `HUGEGRAPH_MCP_ALLOW_AI=false`, `HUGEGRAPH_MCP_AI_GRAPH_READONLY=false`, and `HUGEGRAPH_MCP_ADMIN_MODE=false`.
 
 ### AI Service Configuration
 
@@ -247,9 +251,19 @@ Docker), and its graph/graphspace must match the MCP target. Changing MCP's
 `HUGEGRAPH_URL` does not reconfigure the AI service. `HUGEGRAPH_AI_GRAPH_URL` is
 ignored and is not a way to override the AI target.
 For the default MCP target `DEFAULT/hugegraph`, set AI `GRAPH_NAME=hugegraph`.
+
 An unset, null, empty, or whitespace-only AI graphspace is equivalent to
 `GRAPH_SPACE=DEFAULT` for target validation. This comparison does not change
-stored configuration or the existing vector-index path convention.
+stored configuration. The `graph_vids` index is scoped by graphspace and the
+full server endpoint, including any proxy path, so two targets cannot reuse
+each other's vertex ids. On upgrade, a legacy FAISS index is adopted only when
+it records the same graph, graphspace and server; an index without that
+provenance requires `GRAPH_INDEX_LEGACY_ADOPTION_TARGET=graph|graphspace|server` for the
+single verified target. Adoption copies to a temporary directory and publishes it
+atomically; other vector backends need a rebuild. The old bare-name index is
+kept for older instances and is only removed by an explicit index clean.
+
+GraphRAG execution calls model-generated Gremlin inside the AI service, so it is disabled unless you configure the AI service with a HugeGraph principal that has read-only permissions and then set `HUGEGRAPH_MCP_AI_GRAPH_READONLY=true`. Never set this assertion when the AI service uses writable credentials. GraphRAG requests send the MCP target's graph, graphspace and server URL, and the AI service rejects a mismatch before executing the recall. Generated Gremlin stays disabled (`gremlin_tmpl_num=-1`, subgraph fallback) unless `HUGEGRAPH_MCP_AI_GENERATED_GREMLIN=true` asserts a server-side execution timeout and result/byte budget. When MCP and the AI service reach the same server under different hostnames, set `HUGEGRAPH_MCP_AI_GRAPH_URL` to the AI-side `GRAPH_URL`; otherwise both sides must use exactly the same endpoint spelling. For example, the Docker setup uses `http://server:8080` inside the AI container and `http://127.0.0.1:8080` on the host.
 
 Refresh requires MCP writes enabled, admin mode, AI enabled, and `confirm=true`.
 For the current AI source, also set `ENABLE_LOGIN=true` and

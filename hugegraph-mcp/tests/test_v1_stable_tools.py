@@ -63,6 +63,7 @@ CORE_TOOL_NAMES = LEGACY_TOOL_NAMES | {
     "query_graph_data_tool",
     "reconcile_write_tool",
     "mutate_graph_properties_tool",
+    "graph_rag_query_tool",
 }
 
 

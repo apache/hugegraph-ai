@@ -59,7 +59,9 @@ class RAGVectorOnlyFlow(BaseFlow):
         prepared_input.vector_only_answer = vector_only_answer
         prepared_input.graph_only_answer = graph_only_answer
         prepared_input.graph_vector_answer = graph_vector_answer
-        prepared_input.vector_dis_threshold = vector_dis_threshold or huge_settings.vector_dis_threshold
+        prepared_input.vector_dis_threshold = (
+            vector_dis_threshold if vector_dis_threshold is not None else huge_settings.vector_dis_threshold
+        )
         prepared_input.topk_return_results = topk_return_results or huge_settings.topk_return_results
         prepared_input.rerank_method = rerank_method
         prepared_input.near_neighbor_first = near_neighbor_first

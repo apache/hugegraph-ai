@@ -17,7 +17,9 @@
 
 
 import os
-from typing import Any, Dict, List, Literal, Tuple
+import threading
+import time
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from pyhugegraph.client import PyHugeClient
 
@@ -29,6 +31,11 @@ from hugegraph_llm.utils.log import log
 
 class SemanticIdQuery:
     ID_QUERY_TEMPL = "g.V({vids_str}).limit(8)"
+    _SCHEMA_CACHE_TTL_SECONDS = 5.0
+    _schema_cache_lock = threading.Lock()
+    _schema_fetch_locks: Dict[Tuple[str, str, Optional[str], Optional[str]], threading.Lock] = {}
+    _vertex_label_count_cache: Dict[Tuple[str, str, Optional[str], Optional[str]], Tuple[int, float]] = {}
+    _cache_generation: int = 0
 
     def __init__(
         self,
@@ -48,18 +55,64 @@ class SemanticIdQuery:
         self.topk_per_query = topk_per_query
         self.topk_per_keyword = topk_per_keyword
         self.vector_dis_threshold = vector_dis_threshold
-        self._client = PyHugeClient(
-            url=huge_settings.graph_url,
-            graph=huge_settings.graph_name,
-            user=huge_settings.graph_user,
-            pwd=huge_settings.graph_pwd,
-            graphspace=huge_settings.graph_space,
+        graph_url = huge_settings.graph_url
+        graph_name = huge_settings.graph_name
+        graph_space = huge_settings.graph_space
+        graph_user = huge_settings.graph_user
+        self._cache_key: Tuple[str, str, Optional[str], Optional[str]] = (
+            graph_url,
+            graph_name,
+            graph_space,
+            graph_user,
         )
+        self._client = PyHugeClient(
+            url=graph_url,
+            graph=graph_name,
+            user=graph_user,
+            pwd=huge_settings.graph_pwd,
+            graphspace=graph_space,
+        )
+
+    @classmethod
+    def clear_vertex_label_count_cache(
+        cls, cache_key: Optional[Tuple[str, str, Optional[str], Optional[str]]] = None
+    ) -> None:
+        with cls._schema_cache_lock:
+            cls._cache_generation += 1
+            if cache_key is None:
+                cls._vertex_label_count_cache.clear()
+            else:
+                cls._vertex_label_count_cache.pop(cache_key, None)
+
+    def _get_vertex_label_count(self) -> int:
+        cache_key = self._cache_key
+        now = time.monotonic()
+        with self._schema_cache_lock:
+            cached = self._vertex_label_count_cache.get(cache_key)
+            if cached is not None and (now - cached[1]) < self._SCHEMA_CACHE_TTL_SECONDS:
+                return cached[0]
+            fetch_lock = self._schema_fetch_locks.setdefault(cache_key, threading.Lock())
+
+        with fetch_lock:
+            now = time.monotonic()
+            with self._schema_cache_lock:
+                cached = self._vertex_label_count_cache.get(cache_key)
+                if cached is not None and (now - cached[1]) < self._SCHEMA_CACHE_TTL_SECONDS:
+                    return cached[0]
+                fetch_generation = self._cache_generation
+
+            vertex_label_num = len(self._client.schema().get_vertex_labels())
+            with self._schema_cache_lock:
+                if self._cache_generation == fetch_generation:
+                    self._vertex_label_count_cache[cache_key] = (
+                        vertex_label_num,
+                        time.monotonic(),
+                    )
+            return vertex_label_num
 
     def _exact_match_vids(self, keywords: List[str]) -> Tuple[List[str], List[str]]:
         assert keywords, "keywords can't be empty, please check the logic"
-        # TODO: we should add a global GraphSchemaCache to avoid calling the server every time
-        vertex_label_num = len(self._client.schema().get_vertex_labels())
+        vertex_label_num = self._get_vertex_label_count()
         possible_vids = set(keywords)
         for i in range(vertex_label_num):
             possible_vids.update([f"{i + 1}:{keyword}" for keyword in keywords])

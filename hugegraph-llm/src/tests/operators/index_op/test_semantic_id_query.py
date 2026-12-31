@@ -19,6 +19,7 @@
 
 import shutil
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -60,6 +61,7 @@ class MockPyHugeClient:
 
 class TestSemanticIdQuery(unittest.TestCase):
     def setUp(self):
+        SemanticIdQuery.clear_vertex_label_count_cache()
         self.test_dir = tempfile.mkdtemp()
         self.embedding = MockEmbedding()
         self.mock_vector_store_class = MockVectorStore
@@ -156,3 +158,215 @@ class TestSemanticIdQuery(unittest.TestCase):
 
             # Verify search was not called for empty keywords
             query.vector_index.search.assert_not_called()
+
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.time.monotonic")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.resource_path")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.huge_settings")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient)
+    def test_vertex_label_count_cache_hit_and_ttl_expiry(self, mock_settings, mock_resource_path, mock_monotonic):
+        mock_settings.graph_url = "http://localhost:8080"
+        mock_settings.graph_name = "test_graph"
+        mock_settings.graph_space = "DEFAULT"
+        mock_settings.topk_per_keyword = 5
+        mock_settings.vector_dis_threshold = 1.5
+
+        with patch("os.path.join", return_value=self.test_dir):
+            query = SemanticIdQuery(self.embedding, self.mock_vector_store_class, by="keywords")
+
+            # First call populates cache
+            mock_monotonic.return_value = 100.0
+            self.assertEqual(query._get_vertex_label_count(), 2)
+            self.assertEqual(query._client.schema().get_vertex_labels.call_count, 1)
+
+            # Second call within TTL hits cache
+            mock_monotonic.return_value = 104.0
+            self.assertEqual(query._get_vertex_label_count(), 2)
+            self.assertEqual(query._client.schema().get_vertex_labels.call_count, 1)
+
+            # Third call after TTL expiry refetches
+            query._client.schema().get_vertex_labels.return_value = ["person", "movie", "book"]
+            mock_monotonic.return_value = 106.0
+            self.assertEqual(query._get_vertex_label_count(), 3)
+            self.assertEqual(query._client.schema().get_vertex_labels.call_count, 2)
+
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.time.monotonic", return_value=10.0)
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.resource_path")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.huge_settings")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient)
+    def test_vertex_label_count_cache_separate_graph_keys(self, mock_settings, mock_resource_path, mock_monotonic):
+        mock_settings.graph_url = "http://localhost:8080"
+        mock_settings.graph_space = "DEFAULT"
+        mock_settings.topk_per_keyword = 5
+        mock_settings.vector_dis_threshold = 1.5
+
+        with patch("os.path.join", return_value=self.test_dir):
+            mock_settings.graph_name = "graph_a"
+            q_a = SemanticIdQuery(self.embedding, self.mock_vector_store_class, by="keywords")
+            q_a._client.schema().get_vertex_labels.return_value = ["person"]
+            self.assertEqual(q_a._get_vertex_label_count(), 1)
+
+            mock_settings.graph_name = "graph_b"
+            q_b = SemanticIdQuery(self.embedding, self.mock_vector_store_class, by="keywords")
+            q_b._client.schema().get_vertex_labels.return_value = ["person", "movie", "book", "tag"]
+            self.assertEqual(q_b._get_vertex_label_count(), 4)
+
+            self.assertEqual(q_a._client.schema().get_vertex_labels.call_count, 1)
+            self.assertEqual(q_b._client.schema().get_vertex_labels.call_count, 1)
+
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.time.monotonic", return_value=10.0)
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.resource_path")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.huge_settings")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient)
+    def test_clear_vertex_label_count_cache(self, mock_settings, mock_resource_path, mock_monotonic):
+        mock_settings.graph_url = "http://localhost:8080"
+        mock_settings.graph_name = "test_graph"
+        mock_settings.graph_space = "DEFAULT"
+        mock_settings.topk_per_keyword = 5
+        mock_settings.vector_dis_threshold = 1.5
+
+        with patch("os.path.join", return_value=self.test_dir):
+            query = SemanticIdQuery(self.embedding, self.mock_vector_store_class, by="keywords")
+            self.assertEqual(query._get_vertex_label_count(), 2)
+
+            SemanticIdQuery.clear_vertex_label_count_cache()
+            query._client.schema().get_vertex_labels.return_value = ["person", "movie", "book"]
+            self.assertEqual(query._get_vertex_label_count(), 3)
+            self.assertEqual(query._client.schema().get_vertex_labels.call_count, 2)
+
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.time.monotonic", return_value=10.0)
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.resource_path")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.huge_settings")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient)
+    def test_vertex_label_count_cache_key_snapshot(self, mock_settings, mock_resource_path, mock_monotonic):
+        mock_settings.graph_url = "http://localhost:8080"
+        mock_settings.graph_user = "user_a"
+        mock_settings.graph_space = "DEFAULT"
+        mock_settings.topk_per_keyword = 5
+        mock_settings.vector_dis_threshold = 1.5
+
+        with patch("os.path.join", return_value=self.test_dir):
+            mock_settings.graph_name = "graph_a"
+            q_a = SemanticIdQuery(self.embedding, self.mock_vector_store_class, by="keywords")
+            q_a._client.schema().get_vertex_labels.return_value = ["person"]
+
+            # Mutate global settings to graph_b after q_a is constructed
+            mock_settings.graph_name = "graph_b"
+            q_b = SemanticIdQuery(self.embedding, self.mock_vector_store_class, by="keywords")
+            q_b._client.schema().get_vertex_labels.return_value = ["person", "movie", "book", "tag"]
+
+            # q_a must still read/write under graph_a's key, not graph_b's
+            self.assertEqual(q_a._get_vertex_label_count(), 1)
+            self.assertEqual(q_b._get_vertex_label_count(), 4)
+            self.assertIn(
+                ("http://localhost:8080", "graph_a", "DEFAULT", "user_a"), SemanticIdQuery._vertex_label_count_cache
+            )
+            self.assertIn(
+                ("http://localhost:8080", "graph_b", "DEFAULT", "user_a"), SemanticIdQuery._vertex_label_count_cache
+            )
+
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.time.monotonic", return_value=10.0)
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.resource_path")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.huge_settings")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient)
+    def test_vertex_label_count_cache_no_stale_write_after_invalidation(
+        self, mock_settings, mock_resource_path, mock_monotonic
+    ):
+        mock_settings.graph_url = "http://localhost:8080"
+        mock_settings.graph_name = "test_graph"
+        mock_settings.graph_space = "DEFAULT"
+        mock_settings.topk_per_keyword = 5
+        mock_settings.vector_dis_threshold = 1.5
+
+        fetch_started = threading.Event()
+        allow_finish = threading.Event()
+        results = []
+
+        def slow_get_vertex_labels():
+            fetch_started.set()
+            allow_finish.wait(timeout=5.0)
+            return ["person"]
+
+        with patch("os.path.join", return_value=self.test_dir):
+            query = SemanticIdQuery(self.embedding, self.mock_vector_store_class, by="keywords")
+            query._client.schema().get_vertex_labels.side_effect = slow_get_vertex_labels
+
+            worker = threading.Thread(target=lambda: results.append(query._get_vertex_label_count()))
+            worker.start()
+
+            # Wait until the in-flight fetch has started, then invalidate the cache
+            self.assertTrue(fetch_started.wait(timeout=5.0))
+            SemanticIdQuery.clear_vertex_label_count_cache()
+            allow_finish.set()
+            worker.join(timeout=5.0)
+
+            self.assertEqual(results, [1])
+
+            # The stale in-flight fetch must not have repopulated the cache
+            query._client.schema().get_vertex_labels.side_effect = None
+            query._client.schema().get_vertex_labels.return_value = ["person", "movie", "book"]
+            self.assertEqual(query._get_vertex_label_count(), 3)
+            self.assertEqual(query._client.schema().get_vertex_labels.call_count, 2)
+
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.time.monotonic", return_value=10.0)
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.resource_path")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.huge_settings")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient)
+    def test_vertex_label_count_cache_scoped_by_user(self, mock_settings, mock_resource_path, mock_monotonic):
+        mock_settings.graph_url = "http://localhost:8080"
+        mock_settings.graph_name = "test_graph"
+        mock_settings.graph_space = "DEFAULT"
+        mock_settings.topk_per_keyword = 5
+        mock_settings.vector_dis_threshold = 1.5
+
+        with patch("os.path.join", return_value=self.test_dir):
+            mock_settings.graph_user = "restricted_user"
+            q_restricted = SemanticIdQuery(self.embedding, self.mock_vector_store_class, by="keywords")
+            q_restricted._client.schema().get_vertex_labels.return_value = ["person"]
+
+            mock_settings.graph_user = "admin_user"
+            q_admin = SemanticIdQuery(self.embedding, self.mock_vector_store_class, by="keywords")
+            q_admin._client.schema().get_vertex_labels.return_value = ["person", "movie", "book"]
+
+            self.assertEqual(q_restricted._get_vertex_label_count(), 1)
+            self.assertEqual(q_admin._get_vertex_label_count(), 3)
+            self.assertEqual(q_restricted._client.schema().get_vertex_labels.call_count, 1)
+            self.assertEqual(q_admin._client.schema().get_vertex_labels.call_count, 1)
+
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.time.monotonic", return_value=10.0)
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.resource_path")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.huge_settings")
+    @patch("hugegraph_llm.operators.index_op.semantic_id_query.PyHugeClient", new=MockPyHugeClient)
+    def test_vertex_label_count_cache_coalesces_concurrent_misses(
+        self, mock_settings, mock_resource_path, mock_monotonic
+    ):
+        mock_settings.graph_url = "http://localhost:8080"
+        mock_settings.graph_name = "test_graph"
+        mock_settings.graph_space = "DEFAULT"
+        mock_settings.graph_user = "admin_user"
+        mock_settings.topk_per_keyword = 5
+        mock_settings.vector_dis_threshold = 1.5
+
+        first_started = threading.Event()
+        allow_first_finish = threading.Event()
+        results = []
+
+        def slow_get_vertex_labels():
+            first_started.set()
+            allow_first_finish.wait(timeout=5.0)
+            return ["person", "movie"]
+
+        with patch("os.path.join", return_value=self.test_dir):
+            query = SemanticIdQuery(self.embedding, self.mock_vector_store_class, by="keywords")
+            query._client.schema().get_vertex_labels.side_effect = slow_get_vertex_labels
+
+            t1 = threading.Thread(target=lambda: results.append(query._get_vertex_label_count()))
+            t2 = threading.Thread(target=lambda: results.append(query._get_vertex_label_count()))
+            t1.start()
+            self.assertTrue(first_started.wait(timeout=5.0))
+            t2.start()
+            allow_first_finish.set()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+
+            self.assertEqual(results, [2, 2])
+            self.assertEqual(query._client.schema().get_vertex_labels.call_count, 1)

@@ -336,7 +336,9 @@ def query_graph_data_tool(
     - condition: exact-match properties only; no Gremlin full-scan fallback.
     limit defaults to 100, rejects values above 500, and respects configured result
     limits. Oversized ID batches/results are rejected, not truncated. For edge page/condition,
-    direction is required when vertex_id is provided.
+    direction is required when vertex_id is provided. For operation='page', resume OUT or IN
+    with data.next_page as page and the same vertex_id, direction and filters. Page each
+    direction separately. BOTH only returns a first page and may omit edges on some servers.
     """
     return _call_public_tool(
         "query_graph_data_tool",

@@ -103,6 +103,11 @@ Windows PowerShell：
 {"name":"query_graph_data_tool","arguments":{"target":"vertex","operation":"page","label":"person","limit":5}}
 ```
 
+分页查询某个顶点的边时，调用 `query_graph_data_tool`，指定 `target="edge"`、`operation="page"`、`vertex_id` 和 `direction="OUT"` 或 `"IN"`。
+保持查询条件不变，将非空的 `data.next_page` 原样传入下一次请求的 `page`。令牌为空或 null 时停止。
+更换图、顶点、方向或筛选条件后，应去掉令牌重新查询。各页分别读取实时数据，无法保证来自同一快照。
+部分服务端在 `BOTH` 跨方向翻页时会漏边，因此 `BOTH` 仅支持读取第一页。需要双向结果时，分别对 OUT 和 IN 翻页，按边 ID 对自环去重。
+
 [架构与规划](docs/architecture.md) · [完整集成检查](docs/integration.md) · [发布顺序](docs/releasing.md)
 
 使用 MCP Inspector 可以验证连接，并调用 `inspect_graph_tool(include_counts=true)` 查看图状态：

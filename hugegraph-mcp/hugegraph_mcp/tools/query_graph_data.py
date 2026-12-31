@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from pyhugegraph.client import PyHugeClient
+from pyhugegraph.utils.exceptions import ServerError
 from pyhugegraph.utils.id_format import format_vertex_id
 
 from hugegraph_mcp.config import MCPConfig
@@ -67,6 +68,7 @@ def query_graph_data(
     result item limit. ID batches larger than the effective limit are rejected.
     Oversized results are rejected without truncation or a continuation cursor.
     Edge page/condition with vertex_id must also pass direction=OUT|IN|BOTH.
+    To continue an OUT or IN page, pass next_page as page with the same vertex_id and filters.
     """
 
     warnings: list[str] = []
@@ -89,6 +91,7 @@ def query_graph_data(
     bounded_limit = min(DEFAULT_LIMIT if limit is None else int(limit), MAX_LIMIT, cfg.max_result_items)
     normalized_direction = _normalize_direction(direction)
 
+    scoped_page = target == "edge" and operation == "page" and vertex_id is not None
     try:
         normalized_ids = _normalize_ids(ids, warnings, target=target) if operation == "get_by_ids" else []
         if operation == "get_by_ids" and len(normalized_ids) > bounded_limit:
@@ -112,7 +115,34 @@ def query_graph_data(
                 direction=normalized_direction,
             )
     except Exception as exc:
+        if (
+            scoped_page
+            and page
+            and isinstance(exc, ServerError)
+            and str(exc).startswith("Server Exception: Invalid page:")
+        ):
+            return _validation_error(
+                "HugeGraph rejected the edge page token.",
+                "Restart the same query without page and use the new data.next_page unchanged.",
+                {"field": "page"},
+            )
         return _query_error(exc)
+
+    if scoped_page:
+        actions = []
+        if normalized_direction == "BOTH":
+            # Do not advertise a cursor that this operation cannot safely resume.
+            next_page = None
+            warnings.append("BOTH can omit edges on some servers. Only the first page is supported.")
+            actions.append("Start separate OUT and IN queries without a page token. Deduplicate self-loops by edge ID.")
+        elif next_page:
+            actions.append("Repeat the same query with data.next_page as page. Keep vertex_id and direction.")
+    else:
+        actions = [
+            "Use mutate_graph_properties_tool dry_run before changing returned items.",
+            "If a condition query needs an index, use operation='get_by_id' with an exact ID, "
+            "or ask an administrator to create the index outside MCP.",
+        ]
 
     items = _normalize_items(result)
     data = {
@@ -134,15 +164,7 @@ def query_graph_data(
     )
     if guard_error is not None:
         return guard_error
-    return envelope_ok(
-        data,
-        warnings=warnings,
-        next_actions=[
-            "Use mutate_graph_properties_tool dry_run before changing returned items.",
-            "If a condition query needs an index, use operation='get_by_id' with an exact ID, "
-            "or ask an administrator to create the index outside MCP.",
-        ],
-    )
+    return envelope_ok(data, warnings=warnings, next_actions=actions)
 
 
 def _validate_inputs(
@@ -226,25 +248,23 @@ def _validate_inputs(
             {"operation": operation, "properties": properties},
         )
     if target == "edge" and operation in {"page", "condition"}:
-        if operation == "page" and vertex_id is not None and not _is_blank(page):
-            return _validation_error(
-                "vertex_id and page cannot be combined for edge page queries.",
-                (
-                    "For a vertex-scoped query, pass vertex_id and direction without "
-                    "page. For ordinary pagination, pass page without vertex_id."
-                ),
-                {"vertex_id": vertex_id, "page": page},
-            )
         if vertex_id is not None and direction is None:
             return _validation_error(
                 "direction is required when querying edges by vertex_id.",
                 "Pass direction='OUT', 'IN', or 'BOTH'.",
                 {"vertex_id": vertex_id, "direction": direction},
             )
-        if vertex_id is not None and _normalize_direction(direction) is None:
+        normalized_direction = _normalize_direction(direction)
+        if vertex_id is not None and normalized_direction is None:
             return _validation_error(
                 f"Unsupported direction: {direction!r}.",
                 "Pass direction='OUT', 'IN', or 'BOTH'.",
+                {"vertex_id": vertex_id, "direction": direction},
+            )
+        if operation == "page" and vertex_id is not None and page and normalized_direction == "BOTH":
+            return _validation_error(
+                "Cannot resume a BOTH edge page reliably.",
+                "Restart with separate OUT and IN queries, each with its own page token.",
                 {"vertex_id": vertex_id, "direction": direction},
             )
         if vertex_id is None and direction is not None:

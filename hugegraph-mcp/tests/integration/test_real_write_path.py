@@ -60,6 +60,45 @@ def hugegraph_client(monkeypatch):
     return client
 
 
+def test_read_only_edge_pages_keep_vertex_and_direction(hugegraph_client, monkeypatch):
+    names = _schema_names("edge_page")
+    _ensure_custom_id_schema(hugegraph_client, names)
+    graph = hugegraph_client.graph()
+    center = uuid4().hex
+    peers = [uuid4().hex for _ in range(13)]
+    graph.add_vertices([{"id": vid, "label": names.vertex_label, "properties": {}} for vid in [center, *peers]])
+    graph.add_edge(names.edge_label, peers[0], peers[1], {})
+    expected = {}
+    for direction in ("OUT", "IN"):
+        pairs = [(center, peer) if direction == "OUT" else (peer, center) for peer in peers]
+        edges = graph.add_edges(
+            [(names.edge_label, src, dst, names.vertex_label, names.vertex_label, {}) for src, dst in pairs]
+        )
+        expected[direction] = {edge.id for edge in edges}
+
+    monkeypatch.setenv("HUGEGRAPH_MCP_READONLY", "true")
+    for direction, edge_ids in expected.items():
+        query = {
+            "target": "edge",
+            "operation": "page",
+            "label": names.edge_label,
+            "vertex_id": center,
+            "direction": direction,
+            "limit": 10,
+        }
+        first = server.query_graph_data_tool(**query)
+        assert first["ok"] and first["data"]["count"] == 10
+        cursor = first["data"]["next_page"]
+        assert cursor
+        second = server.query_graph_data_tool(**query, page=cursor)
+        assert second["ok"] and second["data"]["count"] == 3
+        assert not second["data"]["next_page"]
+        items = first["data"]["items"] + second["data"]["items"]
+        assert len(edge_ids) == 13
+        assert {item["id"] for item in items} == edge_ids
+        assert not any("next_page" in action for action in second["next_actions"])
+
+
 def test_id_based_ingest_is_preview_only_without_create_capability(
     hugegraph_client,
 ):

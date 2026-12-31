@@ -104,6 +104,12 @@ After connecting, call `inspect_graph_tool(include_raw_schema=true)` and check t
 {"name":"query_graph_data_tool","arguments":{"target":"vertex","operation":"page","label":"person","limit":5}}
 ```
 
+To page through a vertex's edges, call `query_graph_data_tool` with `target="edge"`, `operation="page"`, `vertex_id` and `direction="OUT"` or `"IN"`.
+Pass each nonempty `data.next_page` unchanged as `page` on the same query. Stop when the token is empty or null.
+Start over without a token if the graph, vertex, direction or filters change. Pages are live reads, not a snapshot.
+Some servers can omit edges when `BOTH` crosses directions. Only the first page is available for `BOTH`.
+For both directions, page OUT and IN separately and deduplicate self-loops by edge ID.
+
 [Architecture and roadmap](docs/architecture.md) · [Integration checklist](docs/integration.md) · [Release order](docs/releasing.md)
 
 MCP Inspector can verify the connection and run `inspect_graph_tool(include_counts=true)`:

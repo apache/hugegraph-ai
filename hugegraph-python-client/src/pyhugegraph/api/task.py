@@ -51,6 +51,10 @@ class TaskManager(HugeParamsBase):
 
     def wait(self, task_id, timeout: float = 300, poll_interval: float = 1) -> dict:
         """Wait for success and load the result once. Timeout does not cancel the job."""
+        with self.session.operation():
+            return self._wait(task_id, timeout, poll_interval)
+
+    def _wait(self, task_id, timeout: float, poll_interval: float) -> dict:
         self.validate_wait(timeout, poll_interval)
         deadline = time.monotonic() + timeout
 

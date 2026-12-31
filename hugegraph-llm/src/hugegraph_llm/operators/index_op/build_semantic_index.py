@@ -55,33 +55,16 @@ class BuildSemanticIndex:
                 embeddings.extend(batch_embeddings)
         return embeddings
 
-    def run(self, context: Dict[str, Any], rebuild: bool = False) -> Dict[str, Any]:
-        """Build or incrementally update the vertex semantic vector index.
-
-        Args:
-            context: Pipeline context containing ``"vertices"``. Set
-                ``context["rebuild"] = True`` (or pass ``rebuild=True``) to
-                remove all existing ``graph_vids`` entries and re-embed every
-                present vertex, e.g., to refresh primary-key VIDs containing
-                ``:`` indexed by older versions (or clean ``graph_vids`` first
-                before re-running Update Vid Embedding).
-            rebuild: If ``True``, rebuild the entire ``graph_vids`` index
-                instead of only embedding newly added vertices.
-        """
+    def run(self, context: Dict[str, Any]) -> Dict[str, Any]:
         vertexlabels = self.sm.schema.get_schema()["vertexlabels"]
         all_pk_flag = bool(vertexlabels) and all(data.get("id_strategy") == "PRIMARY_KEY" for data in vertexlabels)
 
         past_vids = self.vid_index.get_all_properties()
         # TODO: We should build vid vector index separately, especially when the vertices may be very large
         present_vids = context["vertices"]  # Warning: data truncated by fetch_graph_data.py
-        if rebuild or context.get("rebuild", False):
-            removed_vids = set(past_vids)
-            removed_num = self.vid_index.remove(removed_vids) if removed_vids else 0
-            added_vids = list(set(present_vids))
-        else:
-            removed_vids = set(past_vids) - set(present_vids)
-            removed_num = self.vid_index.remove(removed_vids)
-            added_vids = list(set(present_vids) - set(past_vids))
+        removed_vids = set(past_vids) - set(present_vids)
+        removed_num = self.vid_index.remove(removed_vids)
+        added_vids = list(set(present_vids) - set(past_vids))
 
         if added_vids:
             vids_to_process = self._extract_names(added_vids) if all_pk_flag else added_vids

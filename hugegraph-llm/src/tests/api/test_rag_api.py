@@ -26,7 +26,7 @@ from hugegraph_llm.config import huge_settings, llm_settings
 
 pytestmark = pytest.mark.contract
 
-# FIXME: add negative-path tests for each /config/* endpoint that assert
+# FIXME: add negative-path tests for the model configuration endpoints that assert
 # provider/auth/connection failures surface distinct error details.
 # FIXME: add happy-path HTTP contract tests for /rag and /rag/graph response
 # shaping and output-flag filtering.
@@ -93,6 +93,27 @@ def test_graph_config_api_passes_graph_field_to_apply_graph_conf():
         "space_a",
         origin_call="http",
     )
+
+
+@pytest.mark.parametrize(
+    "result, expected_status, detail",
+    [
+        (-1, 400, "Could not connect to HugeGraph. Check the server URL and availability."),
+        (401, 401, "HugeGraph authentication failed. Check the username and password."),
+        (403, 403, "HugeGraph denied access to the graph."),
+        (404, 404, "HugeGraph could not find the graph. Check the graph and graphspace names."),
+        (502, 502, "HugeGraph connection check failed."),
+        (ValueError("private destination"), 400, "Invalid graph configuration. Check the server URL and password."),
+        (OSError("private path"), 503, "Configuration could not be saved. Check storage permissions."),
+    ],
+)
+def test_graph_config_api_reports_failure_without_exposing_callback_details(result, expected_status, detail):
+    client, _ = _make_test_client(apply_graph_conf=Mock(side_effect=[result]))
+
+    response = client.post("/config/graph", json={"graph": "custom_graph"})
+
+    assert response.status_code == expected_status
+    assert response.json() == {"detail": detail}
 
 
 def test_rag_api_invalid_request_body_returns_validation_shape():

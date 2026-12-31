@@ -19,6 +19,7 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
+from hugegraph_llm.models.embeddings.base import EmbeddingCancelled
 from hugegraph_llm.models.embeddings.openai import OpenAIEmbedding
 
 
@@ -78,3 +79,24 @@ class TestOpenAIEmbedding(unittest.TestCase):
 
         # Verify the result has the correct dimension
         self.assertEqual(len(result), 5)  # Our mock embedding has 5 dimensions
+
+    @patch("hugegraph_llm.models.embeddings.openai.OpenAI")
+    @patch("hugegraph_llm.models.embeddings.openai.AsyncOpenAI")
+    def test_get_texts_embeddings_stops_after_first_request(self, mock_async_openai_class, mock_openai_class):
+        """The should_stop hook must be honored by the real provider implementation."""
+        mock_client = MagicMock()
+        mock_openai_class.return_value = mock_client
+        stopped = False
+
+        def create(*args, **kwargs):
+            nonlocal stopped
+            stopped = True
+            return self.mock_response
+
+        mock_client.embeddings.create.side_effect = create
+        embedding = OpenAIEmbedding(api_key="test-key")
+
+        with self.assertRaises(EmbeddingCancelled):
+            embedding.get_texts_embeddings(["a", "b"], batch_size=1, should_stop=lambda: stopped)
+
+        self.assertEqual(mock_client.embeddings.create.call_count, 1)

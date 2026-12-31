@@ -93,6 +93,11 @@ jobs:
           git archive HEAD | tar -x -C "$archive_dir"
           test ! -e "$archive_dir/hugegraph-ml"
           test ! -e "$archive_dir/docker"
+          if [[ -n "$(find "$archive_dir" -type d -empty -print -quit)" ]]; then
+            echo "Source archive contains empty directories"
+            find "$archive_dir" -type d -empty -print
+            exit 1
+          fi
           uv build --all-packages "$archive_dir" --out-dir "$archive_dir/dist"
           uv sync --project "$archive_dir" --all-packages
           uv pip check --python "$archive_dir/.venv/bin/python"

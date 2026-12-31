@@ -11,19 +11,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Gremlin 安全分类器 — 兼容 wrapper。
+"""Compatibility wrapper for the Gremlin read-only classifier.
 
-.. deprecated::
-    实际实现已迁入 gremlin_policy.py。本模块保留公共 API 以兼容现有导入。
-    新代码应使用 gremlin_policy.check_gremlin_read() 或 GremlinPolicy.check_read()。
-
-原模块文档：
-    不是完整的 Gremlin parser，而是保守的安全门：
-    - safe: 明确只读遍历（g.V()/g.E() + 已知只读方法）
-    - unsafe: 检测到 write/mutate 方法或模式
-    - uncertain: 无法确定 → 拒绝执行
-
-    宁可误拒 ambiguous 查询，也不放行潜在写操作。
+The implementation lives in ``pyhugegraph.utils.gremlin_policy`` and is
+re-exported through ``hugegraph_mcp.gremlin_policy``.  New code should use
+``gremlin_policy.check_gremlin_read()`` or ``GremlinPolicy.check_read()``.
 """
 
 # Compatibility imports: re-export the public API from gremlin_policy.

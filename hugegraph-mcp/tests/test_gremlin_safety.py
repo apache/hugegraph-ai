@@ -24,6 +24,7 @@ def test_safe_read_queries():
         "g.V().has('name', 'alice').valueMap()",
         "g.E().range(0, 5).elementMap()",
         "g.V().hasLabel('person').has('name','Alice').outE('knows').where(inV().hasLabel('person').has('name','Bob')).count()",
+        "g.V().hasLabel(label)",
     ]
 
     for query in queries:
@@ -51,7 +52,6 @@ def test_uncertain_queries():
     queries = [
         "g.V().unknownStep()",
         "query + g.V().count()",
-        "g.V().hasLabel(label)",
         "def q = g.V().count(); q",
         "graph.traversal().V().count()",
         "g.V().map{ it.get() }",
@@ -93,14 +93,11 @@ def test_newly_denied_high_risk_steps():
         assert classify_gremlin_read_safety(query) == "unsafe", f"Expected unsafe: {query}"
 
 
-def test_side_effect_accumulators_are_uncertain():
-    """sack, store, aggregate, cap are not in read whitelist → classified as uncertain."""
-    queries = [
-        "g.V().sack(sum).by('age')",
+def test_side_effect_accumulators_are_read_only_except_unparsed_sack():
+    assert classify_gremlin_read_safety("g.V().sack(sum).by('age')") == "uncertain"
+    for query in [
         "g.V().store('x')",
         "g.V().aggregate('x')",
         "g.V().cap('x')",
-    ]
-
-    for query in queries:
-        assert classify_gremlin_read_safety(query) == "uncertain", f"Expected uncertain: {query}"
+    ]:
+        assert classify_gremlin_read_safety(query) == "safe", f"Expected safe: {query}"

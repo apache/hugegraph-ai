@@ -31,8 +31,9 @@ limitations under the License.
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { fireEvent, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
+import { buildZip } from '../lib/zip'
 import { renderWithProviders } from '../test/render'
 import { mockFetch } from '../test/setup'
 import { DomainSwitcher } from './DomainSwitcher'
@@ -50,6 +51,30 @@ function fileAt(path: string, content: string): File {
   return f
 }
 
+const MANIFEST = 'apiVersion: ontogeny/v1\nkind: Ontology\n'
+
+function deferredFileAt(path: string, content: string) {
+  const file = fileAt(path, content)
+  let resolve!: (bytes: ArrayBuffer) => void
+  const pending = new Promise<ArrayBuffer>(done => { resolve = done })
+  Object.defineProperty(file, 'arrayBuffer', { value: () => pending })
+  return {
+    file,
+    async finishRead() {
+      await act(async () => {
+        resolve(new TextEncoder().encode(content).buffer)
+        await pending
+        await new Promise<void>(r => queueMicrotask(r))
+        await new Promise<void>(r => queueMicrotask(r))
+      })
+    },
+  }
+}
+
+function selectFolder(...files: File[]) {
+  fireEvent.change(screen.getByTestId('domain-folder-input'), { target: { files } })
+}
+
 async function openImportTab() {
   await waitFor(() => expect(screen.getByTestId('domain-switcher')).toBeInTheDocument())
   fireEvent.click(screen.getByTestId('domain-switcher'))
@@ -58,6 +83,25 @@ async function openImportTab() {
   await waitFor(() => expect(screen.getByTestId('domain-mode-import')).toBeInTheDocument())
   fireEvent.click(screen.getByTestId('domain-mode-import'))
   await waitFor(() => expect(screen.getByTestId('domain-folder-input')).toBeInTheDocument())
+}
+
+async function renderImportDialog() {
+  const { calls } = mockFetch([
+    { match: '/auth/me', body: { principal: { id: 'admin' }, dev_auth: true } },
+    { match: '/meta/ontology', body: { package: 'manufacturing', objects: {}, links: {}, actions: {}, functions: {} } },
+    { match: /\/admin\/domains$/, body: DOMAINS },
+    { match: '/admin/domains/import',
+      body: { name: 'imported', display: 'Imported', objects: 1, links: 0, actions: 0, active: true } },
+  ])
+  renderWithProviders(<DomainSwitcher />)
+  await openImportTab()
+
+  return async function submitImport() {
+    fireEvent.click(screen.getByTestId('domain-create-confirm'))
+    const uploaded = () => calls.find(c => c.url.includes('/admin/domains/import'))?.init?.body
+    await waitFor(() => expect(uploaded()).toBeInstanceOf(File))
+    return uploaded() as File
+  }
 }
 
 describe('New domain dialog: import a whole folder', () => {
@@ -158,5 +202,84 @@ describe('New domain dialog: import a whole folder', () => {
     expect(err.textContent).toContain('unknown target type ghost')
     expect(err.textContent).toContain('FN-ENTRY@Function/y')
     // the dialog stays open with the details -- the operator can read them
+  })
+
+  it('clears the previous folder while reading its replacement', async () => {
+    const submitImport = await renderImportDialog()
+    selectFolder(fileAt('alpha/ontology.yaml', MANIFEST), fileAt('alpha/objects/alpha.yaml', '# alpha\n'))
+    expect(await screen.findByTestId('domain-zip-name')).toHaveTextContent('alpha')
+    expect(screen.getByTestId('domain-create-confirm')).toBeEnabled()
+
+    const beta = deferredFileAt('beta/ontology.yaml', MANIFEST)
+    selectFolder(beta.file, fileAt('beta/objects/beta.yaml', '# beta\n'))
+    expect(screen.queryByTestId('domain-zip-name')).toBeNull()
+    expect(screen.getByTestId('domain-create-confirm')).toBeDisabled()
+
+    await beta.finishRead()
+    await waitFor(() => expect(screen.getByTestId('domain-zip-name')).toHaveTextContent('beta'))
+    expect(screen.getByTestId('domain-create-confirm')).toBeEnabled()
+    const sent = await submitImport()
+    expect(sent.name).toBe('beta.zip')
+    const text = new TextDecoder().decode(await sent.arrayBuffer())
+    expect(text).toContain('objects/beta.yaml')
+    expect(text).not.toContain('objects/alpha.yaml')
+  })
+
+  it('uploads the latest folder when the first read finishes last', async () => {
+    const submitImport = await renderImportDialog()
+    const slow = deferredFileAt('slow-domain/ontology.yaml', MANIFEST)
+    selectFolder(slow.file)
+    selectFolder(fileAt('fast-domain/ontology.yaml', MANIFEST))
+    expect(await screen.findByTestId('domain-zip-name')).toHaveTextContent('fast-domain')
+
+    await slow.finishRead()
+    expect(screen.getByTestId('domain-zip-name')).toHaveTextContent('fast-domain')
+    expect(screen.queryByTestId('domain-import-problems')).toBeNull()
+    const sent = await submitImport()
+    expect(sent.name).toBe('fast-domain.zip')
+  })
+
+  it('uploads the picked ZIP even if an earlier folder finishes reading later', async () => {
+    const submitImport = await renderImportDialog()
+    const stale = deferredFileAt('stale-folder/ontology.yaml', MANIFEST)
+    selectFolder(stale.file)
+    const zip = buildZip([{ path: 'ontology.yaml', data: new TextEncoder().encode(MANIFEST) }])
+    const picked = new File([zip], 'picked.zip', { type: 'application/zip' })
+    fireEvent.change(screen.getByTestId('domain-zip-input'), { target: { files: [picked] } })
+    expect(await screen.findByTestId('domain-zip-name')).toHaveTextContent('picked.zip')
+
+    await stale.finishRead()
+    const summaries = screen.queryAllByTestId('domain-zip-name').map(el => el.textContent)
+    expect(summaries).toEqual([expect.stringContaining('picked.zip')])
+    expect(screen.queryByTestId('domain-import-problems')).toBeNull()
+    const sent = await submitImport()
+    expect(sent.name).toBe('picked.zip')
+    expect(sent).toBe(picked)
+  })
+
+  it('ignores late validation problems after clearing the folder selection', async () => {
+    await renderImportDialog()
+    const cleared = deferredFileAt('cleared-folder/readme.md', 'no manifest')
+    selectFolder(cleared.file)
+    selectFolder()
+
+    await cleared.finishRead()
+    expect(screen.queryByTestId('domain-zip-name')).toBeNull()
+    expect(screen.queryByTestId('domain-import-problems')).toBeNull()
+    expect(screen.getByTestId('domain-create-confirm')).toBeDisabled()
+  })
+
+  it('ignores a folder read from a previous opening of the dialog', async () => {
+    await renderImportDialog()
+    const closed = deferredFileAt('closed-folder/ontology.yaml', MANIFEST)
+    selectFolder(closed.file)
+    fireEvent.click(screen.getByTestId('domain-create-cancel'))
+    await waitFor(() => expect(screen.queryByTestId('domain-create-dialog')).toBeNull())
+    await openImportTab()
+
+    await closed.finishRead()
+    expect(screen.queryByTestId('domain-zip-name')).toBeNull()
+    expect(screen.queryByTestId('domain-import-problems')).toBeNull()
+    expect(screen.getByTestId('domain-create-confirm')).toBeDisabled()
   })
 })

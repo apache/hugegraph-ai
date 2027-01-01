@@ -15,6 +15,10 @@ on:
         description: Primary runtime for the integration job
         required: true
         type: string
+      uv-version:
+        description: uv version from the root configuration
+        required: true
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
@@ -32,15 +36,18 @@ jobs:
         python-version: ${{ fromJSON(inputs.python-versions) }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: ./.github/actions/setup-python-env
+        id: python-env
         with:
           python-version: ${{ matrix.python-version }}
+          uv-version: ${{ inputs.uv-version }}
+          component: ontogeny
       - name: Install
         working-directory: ontogeny
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install -e '.[mcp]' pytest pytest-asyncio httpx
+          uv venv .venv
+          uv --no-config pip install --python .venv/bin/python \
+            -e '.[mcp]' pytest pytest-asyncio httpx
       - name: Zero-coupling gate (stage 1)
         working-directory: ontogeny
         run: |
@@ -66,6 +73,9 @@ jobs:
       - name: Tests
         working-directory: ontogeny
         run: .venv/bin/pytest -q
+      - name: Prune uv cache before upload
+        if: always() && steps.python-env.outcome == 'success'
+        run: uv cache prune --ci
 
   frontend:
     runs-on: ubuntu-latest
@@ -96,14 +106,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: ./.github/actions/setup-python-env
+        id: python-env
         with:
           python-version: ${{ inputs.primary-python }}
+          uv-version: ${{ inputs.uv-version }}
+          component: ontogeny
       - name: Install backend with PostgreSQL support
         working-directory: ontogeny
         run: |
-          python -m venv .venv
-          .venv/bin/pip install -e '.[postgres,mcp]' pytest pytest-asyncio httpx
+          uv venv .venv
+          uv --no-config pip install --python .venv/bin/python \
+            -e '.[postgres,mcp]' pytest pytest-asyncio httpx
       - name: Start temporary PostgreSQL
         run: |
           export POSTGRES_PASSWORD="$(python -c 'import secrets; print(secrets.token_hex(24))')"
@@ -150,20 +164,26 @@ jobs:
         run: |
           docker stop ontogeny-ci-postgres >/dev/null 2>&1 || true
           rm -f "$RUNNER_TEMP/ontogeny-postgres-password" "$RUNNER_TEMP/ontogeny-postgres-port"
+      - name: Prune uv cache before upload
+        if: always() && steps.python-env.outcome == 'success'
+        run: uv cache prune --ci
 
   integration:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: ./.github/actions/setup-python-env
+        id: python-env
         with:
           python-version: ${{ inputs.primary-python }}
+          uv-version: ${{ inputs.uv-version }}
+          component: ontogeny
       - name: Install backend
         working-directory: ontogeny
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install -e '.[mcp]' pytest pytest-asyncio httpx
+          uv venv .venv
+          uv --no-config pip install --python .venv/bin/python \
+            -e '.[mcp]' pytest pytest-asyncio httpx
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -175,3 +195,6 @@ jobs:
       - name: Integration tests (real server)
         working-directory: ontogeny/web
         run: npm run test:e2e
+      - name: Prune uv cache before upload
+        if: always() && steps.python-env.outcome == 'success'
+        run: uv cache prune --ci

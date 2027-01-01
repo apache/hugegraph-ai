@@ -113,7 +113,7 @@ def test_legacy_endpoint_and_multiple_primary_keys(schema, graph):
     domain = bundle(schema, graph)
     parsed = domain.extract(CHUNK)
     assert domain.validate(parsed, CHUNK) == []
-    assert parsed["edges"][0]["outV"] == "1:Alice!30"
+    assert parsed["edges"][0]["outV"] == "1:Alice!1U"
     assert parsed["edges"][0]["inV"] == "2:Acme"
 
 

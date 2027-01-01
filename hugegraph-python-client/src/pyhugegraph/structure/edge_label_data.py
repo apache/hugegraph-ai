@@ -18,6 +18,20 @@
 
 class EdgeLabelData:
     def __init__(self, dic):
+        if dic.get("edgelabel_type") == "PARENT":
+            # The server omits these fields for a PARENT label; its SUB labels carry them.
+            dic = {
+                "source_label": None,
+                "target_label": None,
+                "frequency": None,
+                "sort_keys": [],
+                "nullable_keys": [],
+                "index_labels": [],
+                "properties": [],
+                "enable_label_index": None,
+                "user_data": {},
+                **dic,
+            }
         self.__id = dic["id"]
         self.__name = dic["name"]
         self.__source_label = dic["source_label"]

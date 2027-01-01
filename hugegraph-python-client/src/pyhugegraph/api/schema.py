@@ -106,7 +106,12 @@ class SchemaManager(HugeParamsBase):
         :return: A list of relationship links/paths for all edge_labels, or None if not found.
         """
         if response := self.request("edge_label.list", params={"names": names}):
-            return [EdgeLabelData(item).relations() for item in response["edgelabels"]]
+            # A PARENT label has no endpoints of its own; its SUB labels list the real relations.
+            return [
+                EdgeLabelData(item).relations()
+                for item in response["edgelabels"]
+                if item.get("edgelabel_type") != "PARENT"
+            ]
         return None
 
     def get_index_label(self, name) -> IndexLabelData | None:

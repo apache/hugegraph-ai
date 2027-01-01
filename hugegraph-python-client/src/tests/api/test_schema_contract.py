@@ -16,8 +16,10 @@
 # under the License.
 
 import json
+from types import SimpleNamespace
 
 import pytest
+from pyhugegraph.api.schema import SchemaManager
 from pyhugegraph.api.schema_manage.edge_label import EdgeLabel
 from pyhugegraph.api.schema_manage.index_label import IndexLabel
 from pyhugegraph.api.schema_manage.property_key import PropertyKey
@@ -199,3 +201,50 @@ def test_schema_builder_write_clears_parameters(builder_cls, action):
     getattr(builder, action)()
 
     assert builder.get_parameter_holder().get_dic() == {}
+
+
+def _edge_label_manager(response):
+    cfg = SimpleNamespace(gs_supported=True, graphspace="DEFAULT", graph_name="hugegraph")
+    return SchemaManager(SimpleNamespace(cfg=cfg, request=lambda *_args, **_kwargs: response))
+
+
+def test_edge_label_reads_accept_parent_labels():
+    # HugeGraph returns only these fields for a PARENT label; links appear once it has children.
+    parent = {
+        "id": 1,
+        "name": "transfer",
+        "edgelabel_type": "PARENT",
+        "links": [{"person": "person"}],
+    }
+    child = {
+        "id": 2,
+        "name": "pay",
+        "edgelabel_type": "SUB",
+        "parent_label": "transfer",
+        "source_label": "person",
+        "target_label": "person",
+        "frequency": "SINGLE",
+        "sort_keys": [],
+        "nullable_keys": [],
+        "index_labels": [],
+        "properties": ["amount"],
+        "enable_label_index": True,
+        "user_data": {},
+    }
+    schema = _edge_label_manager({"edgelabels": [parent, child]})
+
+    labels = schema.get_edge_labels()
+
+    assert [label.name for label in labels] == ["transfer", "pay"]
+    assert (labels[0].source_label, labels[0].target_label, labels[0].frequency) == (None, None, None)
+    assert (labels[0].properties, labels[0].sort_keys, labels[0].userdata) == ([], [], {})
+    assert labels[1].properties == ["amount"]
+    assert schema.get_relations() == ["person--pay-->person"]
+    assert _edge_label_manager(parent).get_edge_label("transfer").name == "transfer"
+
+
+def test_edge_label_read_still_rejects_incomplete_normal_labels():
+    schema = _edge_label_manager({"id": 1, "name": "knows", "edgelabel_type": "NORMAL"})
+
+    with pytest.raises(KeyError, match="source_label"):
+        schema.get_edge_label("knows")

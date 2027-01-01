@@ -137,6 +137,11 @@ class ResponseValidation:
         self._content_type = content_type
         self._strict = strict
 
+    def check_redirect(self, response: requests.Response) -> None:
+        """Guarded calls never follow redirects, even when the body looks like a successful result."""
+        if self._content_type != "raw" and response.is_redirect:
+            raise requests.HTTPError(f"HTTP {response.status_code} redirect not followed", response=response)
+
     def __call__(self, response: requests.Response, method: str, path: str):
         """
         Validate the HTTP response according to the provided content type and strictness.

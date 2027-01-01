@@ -26,7 +26,7 @@ export HUGEGRAPH_MCP_READONLY=true
 uvx hugegraph-mcp@1.8.0
 ```
 
-The process speaks MCP JSON-RPC on stdout. Keep `HUGEGRAPH_MCP_READONLY=true` unless controlled writes are required. Leave `HUGEGRAPH_MCP_TOOLSET` unset for the default `core` toolset. To select the 10-tool compatibility toolset, use `legacy`. For migration from `1.7.1`, see [Toolset Naming and Migration](#toolset-naming-and-migration).
+By default the process speaks MCP JSON-RPC on stdout. Keep `HUGEGRAPH_MCP_READONLY=true` unless controlled writes are required. Leave `HUGEGRAPH_MCP_TOOLSET` unset for the default `core` toolset. To select the 10-tool compatibility toolset, use `legacy`. For migration from `1.7.1`, see [Toolset Naming and Migration](#toolset-naming-and-migration).
 
 For MCP clients that accept JSON server configuration:
 
@@ -47,6 +47,25 @@ For MCP clients that accept JSON server configuration:
   }
 }
 ```
+
+## Optional read-only Streamable HTTP
+
+Keep the graph settings above and use a read-only graph account. Start a dedicated process for one trusted local application with the default core toolset, admin mode off and AI disabled.
+
+```bash
+export HUGEGRAPH_MCP_TRANSPORT=streamable-http
+export HUGEGRAPH_MCP_OAUTH_ISSUER=https://issuer.example.org
+export HUGEGRAPH_MCP_OAUTH_AUDIENCE=https://mcp.example.org/mcp
+export HUGEGRAPH_MCP_OAUTH_PUBLIC_KEY_FILE=/etc/hugegraph/issuer-public.pem
+uvx hugegraph-mcp@1.8.0
+```
+
+Connect to `http://127.0.0.1:8000/mcp`. Send an RS256 JWT from the configured issuer as an Authorization bearer token on every request.
+The token must have the configured audience, an expiration time and the `hugegraph:read` scope. Restart after rotating the RSA public key.
+HTTP exposes only `inspect_graph_tool`, `inspect_schema_tool` and `query_graph_data_tool` under one shared graph account.
+The stateless server does not issue tokens, listen remotely or isolate tenants. Unset `HUGEGRAPH_MCP_TRANSPORT` and restart to restore stdio.
+
+For a source checkout, use the developer environment below and run `python -m hugegraph_mcp.server` instead of uvx. In-flight reads may be interrupted on shutdown.
 
 ## Developer Notes
 
@@ -215,6 +234,11 @@ Structured reads remain available. `generate_gremlin_tool(execute=false)` additi
 | `HUGEGRAPH_USER` | `admin` | HugeGraph username |
 | `HUGEGRAPH_PASSWORD` | empty | HugeGraph password |
 | `HUGEGRAPH_MCP_TOOLSET` | `core` | `core` or `legacy`; empty/unknown values prevent startup |
+| `HUGEGRAPH_MCP_TRANSPORT` | stdio | Choose stdio or streamable-http |
+| `HUGEGRAPH_MCP_HTTP_PORT` | 8000 | Loopback port (1–65535) |
+| `HUGEGRAPH_MCP_OAUTH_ISSUER` | — | Required JWT issuer for HTTP |
+| `HUGEGRAPH_MCP_OAUTH_AUDIENCE` | — | Required JWT audience for HTTP |
+| `HUGEGRAPH_MCP_OAUTH_PUBLIC_KEY_FILE` | — | Required RSA public key file (PEM) for HTTP |
 | `HUGEGRAPH_MCP_READONLY` | `true` | Disable all controlled writes when true |
 | `HUGEGRAPH_MCP_ALLOW_AI` | `false` | Allow HugeGraph-AI calls |
 | `HUGEGRAPH_MCP_ADMIN_MODE` | `false` | Enable eligible admin/debug tools |

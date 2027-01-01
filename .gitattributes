@@ -18,3 +18,8 @@ style/ export-ignore
 scripts/ export-ignore
 hugegraph-llm/src/hugegraph_llm/resources/backup-graph-data-4020/ export-ignore
 docker/ export-ignore
+
+# Omit documentation screenshots from source archives. Keep web application icons.
+/docs/images/ export-ignore
+/ontogeny/docs/en/img/ export-ignore
+/ontogeny/docs/zh/img/ export-ignore

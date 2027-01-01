@@ -83,7 +83,8 @@ class RestResource(HGraphContext):
         for key in endpoint["vertex_path"]:
             if key in values:
                 values[key] = format_vertex_id(values[key])
-        path = ServerAdapter(cfg).adapt_path(endpoint["path"])
+        adapter = ServerAdapter(cfg)
+        path = adapter.adapt_path(endpoint["path"])
         required = re.findall(r"{(\w+)}", path)
         for key in required:
             if values.get(key) is None:
@@ -112,7 +113,15 @@ class RestResource(HGraphContext):
             else:
                 kwargs["data"] = json.dumps(body, ensure_ascii=False)
         merged_headers = {key: value for key, value in (headers or {}).items() if value is not None}
-        merged_headers.setdefault("Content-Type", endpoint["content_type"])
+        request_type = endpoint["content_type"]
+        if operation in {"graphs.create", "graphs.create_by_text"} and adapter.requires_json_graph_config():
+            # 1.7.0 accepts only JSON. The text overload already carries JSON
+            # text, so change the media type without serializing it again.
+            request_type = "application/json"
+            if body is _UNSET and query.get("clone_graph_name"):
+                # The server reads the configuration map even without overrides.
+                kwargs["data"] = "{}"
+        merged_headers.setdefault("Content-Type", request_type)
         if query:
             kwargs["params"] = query
         content_type = endpoint.get("response_type", "json")

@@ -19,6 +19,7 @@
 """Exercise deployment configuration through the real settings sources and files."""
 
 import errno
+import os
 
 import pytest
 import yaml
@@ -63,7 +64,9 @@ def test_saved_complete_connection_survives_deployment_upgrade(saved_config, mon
     assert reloaded.window_size == 13
     assert "new-deployment-secret" not in base_config.settings_path().read_text()
     assert env.read_bytes() == before + b"WINDOW_SIZE=13\n"
-    assert base_config.settings_path().stat().st_mode & 0o777 == 0o600
+    # Windows chmod only controls the read-only flag, not POSIX owner/group permissions.
+    if os.name != "nt":
+        assert base_config.settings_path().stat().st_mode & 0o777 == 0o600
 
 
 def test_offline_saved_edit_is_loaded_on_restart(saved_config):
@@ -135,14 +138,17 @@ def test_single_file_mount_fallback_and_existing_mode(saved_config, monkeypatch)
     save_chat(client)
     path = base_config.settings_path()
     path.chmod(0o660)
-    inode = path.stat().st_ino
+    before = path.stat()
+    expected_mode = before.st_mode & 0o777 if os.name == "nt" else 0o660
 
     def busy(*_):
         raise OSError(errno.EBUSY, "synthetic mount")
 
     monkeypatch.setattr(base_config.os, "replace", busy)
     assert save_chat(client, api_key="", language_model="changed").status_code == 201
-    assert path.stat().st_ino == inode and path.stat().st_mode & 0o777 == 0o660
+    after = path.stat()
+    assert after.st_ino == before.st_ino
+    assert after.st_mode & 0o777 == expected_mode
     assert LLMConfig().openai_chat_language_model == "changed"
     assert settings.openai_chat_api_key == "synthetic-user-key"
 

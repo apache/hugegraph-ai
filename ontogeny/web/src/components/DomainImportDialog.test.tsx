@@ -61,7 +61,7 @@ async function openImportTab() {
 }
 
 describe('New domain dialog: import a whole folder', () => {
-  it('packs a picked folder into a valid zip and uploads it', async () => {
+  it.each(['immediate', 'normal'])('packs and uploads the picked folder on %s submit', async (timing) => {
     const { calls } = mockFetch([
       { match: '/auth/me', body: { principal: { id: 'admin' }, dev_auth: true } },
       { match: '/meta/ontology', body: { package: 'manufacturing', objects: {}, links: {}, actions: {}, functions: {} } },
@@ -72,6 +72,17 @@ describe('New domain dialog: import a whole folder', () => {
     renderWithProviders(<DomainSwitcher />)
     await openImportTab()
 
+    const submit = screen.getByTestId('domain-create-confirm') as HTMLButtonElement
+    if (timing === 'immediate') {
+      // Click in the first enabled render, before passive effects catch up.
+      const observer = new MutationObserver(() => {
+        if (submit.disabled) return
+        observer.disconnect()
+        submit.click()
+      })
+      observer.observe(submit, { attributes: true, attributeFilter: ['disabled'] })
+    }
+
     fireEvent.change(screen.getByTestId('domain-folder-input'), {
       target: { files: [
         fileAt('picked-domain/ontology.yaml', 'apiVersion: ontogeny/v1\nkind: Ontology\n'),
@@ -79,9 +90,10 @@ describe('New domain dialog: import a whole folder', () => {
         fileAt('picked-domain/objects/b.yaml', '# b\n'),
       ] },
     })
-    await waitFor(() => expect(screen.getByTestId('domain-zip-name')).toHaveTextContent('picked-domain'))
-
-    fireEvent.click(screen.getByTestId('domain-create-confirm'))
+    if (timing === 'normal') {
+      await waitFor(() => expect(screen.getByTestId('domain-zip-name')).toHaveTextContent('picked-domain'))
+      fireEvent.click(submit)
+    }
     await waitFor(() => {
       const upload = calls.find(c => c.url.includes('/admin/domains/import'))
       expect(upload).toBeTruthy()
@@ -91,6 +103,7 @@ describe('New domain dialog: import a whole folder', () => {
     // verified through the same structural reader the zip tests use
     const upload = calls.find(c => c.url.includes('/admin/domains/import'))!
     const sent = upload.init!.body as File
+    expect(sent).toBeInstanceOf(File)
     expect(sent.name).toBe('picked-domain.zip')
     const bytes = new Uint8Array(await sent.arrayBuffer())
     expect(bytes[0]).toBe(0x50) // P

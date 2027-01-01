@@ -271,6 +271,9 @@ function DomainOption({ domain: d, switching, onPick }: {
   )
 }
 
+type DomainFolder = { name: string; entries: ZipEntry[] }
+type DomainSubmission = { folder: DomainFolder } | { file: File } | Parameters<typeof apiClient.createDomain>[0]
+
 /** "New domain" dialog: scaffold + activate in one step, so creating a domain
  *  lands you inside it (the builder is the very next stop for modelling). */
 function CreateDomainDialog({ open, onClose, existingNames, onCreated }: {
@@ -289,7 +292,7 @@ function CreateDomainDialog({ open, onClose, existingNames, onCreated }: {
   // or a whole package FOLDER (zipped client-side before upload)
   const [mode, setMode] = useState<'scaffold' | 'import'>('scaffold')
   const [file, setFile] = useState<File | null>(null)
-  const [folder, setFolder] = useState<{ name: string; entries: ZipEntry[] } | null>(null)
+  const [folder, setFolder] = useState<DomainFolder | null>(null)
   // problems that make the CURRENT selection unuploadable, shown as a list
   // (client-side preflight); server-side refusals arrive via create.error
   const [problems, setProblems] = useState<string[]>([])
@@ -344,19 +347,14 @@ function CreateDomainDialog({ open, onClose, existingNames, onCreated }: {
   const nameOk = NAME_RE.test(name.trim()) && !nameTaken
 
   const create = useMutation({
-    mutationFn: async () => {
-      if (mode === 'import') {
-        const payload = folder
-          ? new File([buildZip(folder.entries)], `${folder.name}.zip`, { type: 'application/zip' })
-          : (file as File)
-        return apiClient.importDomain(payload, true)
+    mutationFn: async (input: DomainSubmission) => {
+      if ('folder' in input) {
+        const { entries, name } = input.folder
+        const zip = new File([buildZip(entries)], `${name}.zip`, { type: 'application/zip' })
+        return apiClient.importDomain(zip, true)
       }
-      return apiClient.createDomain({
-        name: name.trim(),
-        display: display.trim() || undefined,
-        description: description.trim() || undefined,
-        activate: true,
-      })
+      if ('file' in input) return apiClient.importDomain(input.file, true)
+      return apiClient.createDomain(input)
     },
     onSuccess: () => {
       // the new domain is now live server-side: move the whole cache to it
@@ -366,6 +364,22 @@ function CreateDomainDialog({ open, onClose, existingNames, onCreated }: {
       onClose()
     },
   })
+
+  // Submit the selection that enabled this button. The mutation observer
+  // may still hold the previous render's options after a folder read.
+  const submit = () => {
+    if (mode === 'import') {
+      if (folder) create.mutate({ folder })
+      else if (file) create.mutate({ file })
+      return
+    }
+    create.mutate({
+      name: name.trim(),
+      display: display.trim() || undefined,
+      description: description.trim() || undefined,
+      activate: true,
+    })
+  }
 
   if (!open) return null
 
@@ -540,7 +554,7 @@ function CreateDomainDialog({ open, onClose, existingNames, onCreated }: {
             disabled={create.isPending || (mode === 'scaffold'
               ? !nameOk
               : !(file || (folder && !problems.length)))}
-            onClick={() => create.mutate()}
+            onClick={submit}
           >
             {create.isPending
               ? t(mode === 'scaffold' ? 'domain.creating' : 'domain.importing')

@@ -58,8 +58,8 @@ def get_live_schema() -> dict[str, Any]:
     返回: {schema, simple_schema, graphspace?, readonly}
     """
 
-    client = _build_client()
-    raw_schema = client.schema().get_schema()
+    with _build_client() as client:
+        raw_schema = client.schema().get_schema()
 
     if raw_schema is None:
         raise ValueError("Failed to retrieve schema from HugeGraph server")

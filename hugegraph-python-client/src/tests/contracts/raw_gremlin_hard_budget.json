@@ -16,7 +16,7 @@
     },
     "streaming_http_byte_cap": {
       "owner": "pyhugegraph_transport",
-      "status": "unsupported_response_is_fully_materialized"
+      "status": "opt_in_via_session_request_guard"
     }
   },
   "post_materialization_item_and_byte_limits": "output_guard_only"

@@ -38,9 +38,13 @@ from hugegraph_mcp.write_plan import (
 )
 
 _AMBIGUOUS_ERRORS = {
+    "CONNECTION_ERROR",
     "CONNECTION_FAILED",
+    "HTTP_ERROR",
     "SERVER_ERROR",
     "TIMEOUT",
+    "TIMEOUT_ERROR",
+    "UNKNOWN_ERROR",
     "WRITE_OUTCOME_UNKNOWN",
 }
 
@@ -164,7 +168,10 @@ def _delete_adapter(plan: WritePlan, operation: OperationPlan, attempt: int) -> 
             after,
             committed=True,
         )
-    return _post_write_receipt(plan, operation, attempt, write_result, ApplyStatus.CONFLICT, after)
+    after_status = (
+        ApplyStatus.RETRYABLE_NOT_APPLIED if after == dict(operation.expected_state) else ApplyStatus.CONFLICT
+    )
+    return _post_write_receipt(plan, operation, attempt, write_result, after_status, after)
 
 
 def create_vertex_reader(_plan: WritePlan, operation: OperationPlan) -> Mapping[str, Any]:
@@ -381,7 +388,7 @@ def _post_write_receipt(
     elif observed_status is ApplyStatus.CONFLICT:
         status = ApplyStatus.CONFLICT
         reason = "POST_WRITE_STATE_CONFLICT"
-    elif _is_ambiguous_write_result(write_result):
+    elif write_reported_success or _is_ambiguous_write_result(write_result):
         status = ApplyStatus.UNKNOWN
         reason = "WRITE_RESULT_AMBIGUOUS"
     else:
@@ -398,14 +405,24 @@ def _post_write_receipt(
     )
 
 
+def _normalize_error_type(value: Any) -> str | None:
+    if isinstance(value, str):
+        normalized = value.strip().upper()
+        return normalized or None
+    return None
+
+
 def _is_ambiguous_write_result(result: Any) -> bool:
     if not isinstance(result, dict):
         return True
     if result.get("ok") is False:
-        return str(result.get("error", {}).get("type")) in _AMBIGUOUS_ERRORS
+        error = result.get("error")
+        error_type = _normalize_error_type(error.get("type") if isinstance(error, dict) else None)
+        return error_type is None or error_type in _AMBIGUOUS_ERRORS
     if result.get("success") is False:
-        return str(result.get("error_type", "")).upper() in _AMBIGUOUS_ERRORS
-    return False
+        error_type = _normalize_error_type(result.get("error_type"))
+        return error_type is None or error_type in _AMBIGUOUS_ERRORS
+    return True
 
 
 def _target_mismatch_receipt(plan: WritePlan, operation: OperationPlan, attempt: int) -> ApplyReceipt | None:

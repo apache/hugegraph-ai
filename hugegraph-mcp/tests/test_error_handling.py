@@ -312,6 +312,50 @@ def test_pyhugegraph_server_error_preserves_retryable_classification(exception, 
     assert result["error"]["retryable"] is expected_retryable
 
 
+def test_pyhugegraph_server_error_from_403_is_authorization_failure():
+    """pyhugegraph wraps a 403 in ServerError; the status must still classify."""
+    response = requests.Response()
+    response.status_code = 403
+    response._content = b""
+    server_error = ServerError("Server Exception: ")
+    server_error.__cause__ = requests.exceptions.HTTPError("403 Client Error", response=response)
+
+    classification = classify_hugegraph_exception(server_error)
+
+    assert classification.error_type == ErrorType.AUTHORIZATION_FAILED
+    assert classification.reason == "authorization_error"
+    assert classification.retryable is False
+
+
+def test_pyhugegraph_server_error_from_404_is_not_found():
+    """pyhugegraph wraps a 404 in ServerError; the status must still classify.
+
+    The refusal body is frequently empty, so the status code is the only place
+    a genuine 404 can be read from. It is a definite rejection, not a
+    retryable server error.
+    """
+    response = requests.Response()
+    response.status_code = 404
+    response._content = b""
+    server_error = ServerError("Server Exception: ")
+    server_error.__cause__ = requests.exceptions.HTTPError("404 Client Error", response=response)
+
+    classification = classify_hugegraph_exception(server_error)
+
+    assert classification.error_type == ErrorType.NOT_FOUND
+    assert classification.reason == "not_found"
+    assert classification.retryable is False
+
+
+def test_pyhugegraph_server_error_without_status_code_stays_server_error():
+    """A ServerError without a recoverable status keeps the server error mapping."""
+    classification = classify_hugegraph_exception(ServerError("Server Exception: unknown error"))
+
+    assert classification.error_type == ErrorType.SERVER_ERROR
+    assert classification.reason == "server_error"
+    assert classification.retryable is True
+
+
 def test_readonly_mode_error():
     """Test readonly mode error handling."""
     with patch.dict("os.environ", {"HUGEGRAPH_MCP_READONLY": "true"}):

@@ -52,12 +52,32 @@ SCHEMA_MISSING_MARKERS = (
     "schema does not exist",
 )
 NOT_FOUND_MARKERS = (
-    "404",
     "notfound",
     "not found",
     "not exist",
     "does not exist",
 )
+
+_MAX_CAUSE_DEPTH = 5
+
+
+def _recover_http_status_code(exc: Exception) -> int | None:
+    """Recover the HTTP status code from a chained ``requests`` HTTPError.
+
+    ``pyhugegraph`` reports every non-2xx response as ``ServerError`` and chains
+    the original ``requests`` ``HTTPError`` as ``__cause__``.  The status code
+    only survives there, because the refusal body is frequently empty.
+    """
+    cause: BaseException | None = exc.__cause__
+    depth = 0
+    while cause is not None and depth < _MAX_CAUSE_DEPTH:
+        response = getattr(cause, "response", None)
+        status_code = getattr(response, "status_code", None)
+        if isinstance(status_code, int):
+            return status_code
+        cause = cause.__cause__
+        depth += 1
+    return None
 
 
 def classify_hugegraph_exception(exc: Exception) -> ErrorClassification:
@@ -97,6 +117,26 @@ def classify_hugegraph_exception(exc: Exception) -> ErrorClassification:
             reason="server_error",
         )
     if isinstance(exc, ServerError):
+        status_code = _recover_http_status_code(exc)
+        if status_code == 403:
+            return ErrorClassification(
+                error_type=ErrorType.AUTHORIZATION_FAILED,
+                retryable=False,
+                suggestion="Check that the HugeGraph user has permission for this operation.",
+                reason="authorization_error",
+            )
+        if status_code == 404:
+            # A real 404 is a definite rejection: the id, the target type, the
+            # graph or the graphspace does not exist. The refusal body is often
+            # empty, so the status is the only place this can be read from --
+            # but it must be read from the status, not from the "404" text of
+            # an id, which would match any id that happens to contain it.
+            return ErrorClassification(
+                error_type=ErrorType.NOT_FOUND,
+                retryable=False,
+                suggestion="Verify the id, target type, graph, and graphspace before retrying.",
+                reason="not_found",
+            )
         return classify_hugegraph_error_message(str(exc))
     return classify_hugegraph_error_message(str(exc))
 

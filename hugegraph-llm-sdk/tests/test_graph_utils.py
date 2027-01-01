@@ -11,6 +11,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
+
 import pytest
 
 from hugegraph_llm_sdk.graph_utils import primary_key_id
@@ -33,3 +35,43 @@ PERSON = {"id": 1, "name": "person", "primary_keys": ["name", "city"]}
 )
 def test_primary_key_id_escapes_text_keys_like_hugegraph_splicing(vertex_label, properties, expected):
     assert primary_key_id(vertex_label, properties) == expected
+
+
+@pytest.mark.parametrize(
+    ("data_type", "value", "expected"),
+    [
+        # Expected numeric values come from HugeGraph's LongEncodingTest.
+        ("INT", 0, "1:10"),
+        ("INT", 23, "1:1N"),
+        ("INT", 1234, "1:2JI"),
+        ("BYTE", 127, "1:21~"),
+        ("BYTE", -128, "1:0B7~~~~~~~~z0"),
+        ("INT", -1, "1:0B7~~~~~~~~~~"),
+        ("INT", 2**31 - 1, "1:61~~~~~"),
+        ("LONG", 2**63 - 1, "1:B7~~~~~~~~~~"),
+        ("LONG", -(2**63), "1:010"),
+        (None, 1234, "1:2JI"),
+        ("BOOLEAN", True, "1:true"),
+        ("BOOLEAN", False, "1:false"),
+        ("TEXT", "1234", "1:1234"),
+        ("DOUBLE", 1.234, "1:B3~okcR8i3aO"),
+        ("DOUBLE", 2.1, "1:B400oCoCoCoD"),
+        ("DOUBLE", sys.float_info.max, "1:B7~k~~~~~~~~"),
+        ("DOUBLE", 5e-324, "1:11"),
+        ("FLOAT", 3.1415926, "1:610IG~Q"),
+        ("FLOAT", -1, "1:0B7~~~~~0V~~~"),
+        ("FLOAT", float.fromhex("0x1.fffffep+127"), "1:61~V~~~"),
+        ("DATE", 1545062400000, "1:7MUxuK00"),
+        # The server timezone decides this ID, so the text stays as written.
+        ("DATE", "2018-12-18", "1:2018-12-18"),
+        # Values the declared type cannot hold stay readable for validation.
+        ("FLOAT", 1e300, "1:1e+300"),
+        ("DOUBLE", 10**400, f"1:{10**400}"),
+        ("LONG", 2**63, f"1:{2**63}"),
+    ],
+)
+def test_primary_key_id_matches_server_value_encoding(data_type, value, expected):
+    label = {"id": 1, "name": "order", "primary_keys": ["key"]}
+    property_keys = {"key": {"name": "key", "data_type": data_type}} if data_type else None
+
+    assert primary_key_id(label, {"key": value}, property_keys) == expected

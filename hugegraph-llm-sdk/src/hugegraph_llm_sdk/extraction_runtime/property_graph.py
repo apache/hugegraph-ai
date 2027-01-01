@@ -24,7 +24,11 @@ from decimal import Decimal
 from uuid import UUID
 
 from hugegraph_llm_sdk.extraction_runtime.review import ChunkInput, Issue, ReviewResult
-from hugegraph_llm_sdk.graph_utils import generate_extract_property_graph_prompt, primary_key_id
+from hugegraph_llm_sdk.graph_utils import (
+    _float_identity,
+    generate_extract_property_graph_prompt,
+    primary_key_id,
+)
 from hugegraph_llm_sdk.prompts import GraphPrompts
 
 # The midpoint above the largest finite float32 rounds to infinity, not to FLOAT_MAX.
@@ -99,30 +103,6 @@ def _primary_keys(definition: dict) -> list:
         if not strategy or str(strategy).upper() in ("DEFAULT", "PRIMARY_KEY")
         else []
     )
-
-
-def _float_identity(value) -> tuple[bool, int]:
-    """Round the decimal Number.toString value directly to IEEE float32, ties to even."""
-    # struct's binary64 -> binary32 rounds 1.0000000596046448 down, whereas
-    # Java Float.valueOf(Number.toString()) rounds its decimal spelling up.
-    decimal = Decimal(str(value))
-    numerator, denominator = decimal.copy_abs().as_integer_ratio()
-    if not numerator:
-        return decimal.is_signed(), 0
-    exponent = numerator.bit_length() - denominator.bit_length()
-    below_power = (numerator < denominator << exponent) if exponent >= 0 else (numerator << -exponent < denominator)
-    if below_power:
-        exponent -= 1
-    # One integer unit below is the least positive float32 subnormal, 2**-149.
-    shift = max(exponent - 23, -149)
-    if shift >= 0:
-        denominator <<= shift
-    else:
-        numerator <<= -shift
-    rounded, remainder = divmod(numerator, denominator)
-    if 2 * remainder > denominator or (2 * remainder == denominator and rounded % 2):
-        rounded += 1
-    return decimal.is_signed(), rounded << (shift + 149)
 
 
 def _date_identity(value) -> tuple[str, int] | None:
@@ -441,7 +421,7 @@ class PropertyGraphBundle:
             definition = self.vertex_labels.get(item["label"])
             if definition is None or not isinstance(item.get("properties"), dict):
                 continue
-            canonical = primary_key_id(definition, item["properties"])
+            canonical = primary_key_id(definition, item["properties"], self.property_keys)
             target = canonical if canonical is not None else item.get("id")
             if not _valid_id(target):
                 continue
@@ -465,7 +445,7 @@ class PropertyGraphBundle:
                     label = legacy.get("label")
                     definition = self.vertex_labels.get(label) if isinstance(label, str) else None
                     if definition is not None and isinstance(legacy.get("properties"), dict):
-                        vertex_id = primary_key_id(definition, legacy["properties"])
+                        vertex_id = primary_key_id(definition, legacy["properties"], self.property_keys)
                 if isinstance(label, str) and _valid_id(vertex_id):
                     matches = aliases.get((label, vertex_id))
                     if matches:

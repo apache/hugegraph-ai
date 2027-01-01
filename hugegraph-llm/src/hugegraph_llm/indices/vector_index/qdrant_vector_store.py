@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import json
 import uuid
 from typing import Any, Dict, List, Set, Union
 
@@ -84,37 +85,48 @@ class QdrantVectorIndex(VectorStoreBase):
         self.client.upsert(collection_name=self.name, points=points, wait=True)
 
     def remove(self, props: Union[Set[Any], List[Any]]) -> int:
-        if isinstance(props, list):
-            props = set(props)
+        if not props:
+            return 0
 
-        remove_num = 0
-
-        for prop in props:
-            serialized_prop = prop
-            search_result = self.client.scroll(
-                collection_name=self.name,
-                scroll_filter=models.Filter(
-                    must=[
-                        models.FieldCondition(
-                            key="property",
-                            match=models.MatchValue(value=serialized_prop),
-                        )
-                    ]
-                ),
-                limit=1000,
+        # JSON keys preserve type and list order while ignoring object key order.
+        targets = {json.dumps(prop, sort_keys=True): prop for prop in props}
+        scroll_filter = None
+        if all(isinstance(prop, (str, int, bool)) for prop in targets.values()):
+            scroll_filter = models.Filter(
+                should=[
+                    models.FieldCondition(key="property", match=models.MatchValue(value=prop))
+                    for prop in targets.values()
+                ]
             )
-            if search_result and search_result[0]:
-                point_ids = [point.id for point in search_result[0]]
 
-                if point_ids:
-                    _ = self.client.delete(
-                        collection_name=self.name,
-                        points_selector=models.PointIdsList(points=point_ids),
-                        wait=True,
-                    )
-                    remove_num += len(point_ids)
-
-        return remove_num
+        removed = 0
+        offset = None
+        while True:
+            points, offset = self.client.scroll(
+                collection_name=self.name,
+                scroll_filter=scroll_filter,
+                offset=offset,
+                limit=1000,
+                with_payload=["property"],
+                with_vectors=False,
+            )
+            # A scalar filter can also match an element of an array. Check the whole property.
+            point_ids = [
+                point.id
+                for point in points
+                if point.payload
+                and "property" in point.payload
+                and json.dumps(point.payload["property"], sort_keys=True) in targets
+            ]
+            if point_ids:
+                self.client.delete(
+                    collection_name=self.name,
+                    points_selector=models.PointIdsList(points=point_ids),
+                    wait=True,
+                )
+                removed += len(point_ids)
+            if offset is None:
+                return removed
 
     def search(self, query_vector: List[float], top_k: int = 5, dis_threshold: float = 0.9):
         search_result = self.client.query_points(

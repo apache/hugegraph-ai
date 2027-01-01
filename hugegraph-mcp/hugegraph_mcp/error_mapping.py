@@ -117,12 +117,25 @@ def classify_hugegraph_exception(exc: Exception) -> ErrorClassification:
             reason="server_error",
         )
     if isinstance(exc, ServerError):
-        if _recover_http_status_code(exc) == 403:
+        status_code = _recover_http_status_code(exc)
+        if status_code == 403:
             return ErrorClassification(
                 error_type=ErrorType.AUTHORIZATION_FAILED,
                 retryable=False,
                 suggestion="Check that the HugeGraph user has permission for this operation.",
                 reason="authorization_error",
+            )
+        if status_code == 404:
+            # A real 404 is a definite rejection: the id, the target type, the
+            # graph or the graphspace does not exist. The refusal body is often
+            # empty, so the status is the only place this can be read from --
+            # but it must be read from the status, not from the "404" text of
+            # an id, which would match any id that happens to contain it.
+            return ErrorClassification(
+                error_type=ErrorType.NOT_FOUND,
+                retryable=False,
+                suggestion="Verify the id, target type, graph, and graphspace before retrying.",
+                reason="not_found",
             )
         return classify_hugegraph_error_message(str(exc))
     return classify_hugegraph_error_message(str(exc))

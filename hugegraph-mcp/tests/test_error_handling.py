@@ -327,6 +327,26 @@ def test_pyhugegraph_server_error_from_403_is_authorization_failure():
     assert classification.retryable is False
 
 
+def test_pyhugegraph_server_error_from_404_is_not_found():
+    """pyhugegraph wraps a 404 in ServerError; the status must still classify.
+
+    The refusal body is frequently empty, so the status code is the only place
+    a genuine 404 can be read from. It is a definite rejection, not a
+    retryable server error.
+    """
+    response = requests.Response()
+    response.status_code = 404
+    response._content = b""
+    server_error = ServerError("Server Exception: ")
+    server_error.__cause__ = requests.exceptions.HTTPError("404 Client Error", response=response)
+
+    classification = classify_hugegraph_exception(server_error)
+
+    assert classification.error_type == ErrorType.NOT_FOUND
+    assert classification.reason == "not_found"
+    assert classification.retryable is False
+
+
 def test_pyhugegraph_server_error_without_status_code_stays_server_error():
     """A ServerError without a recoverable status keeps the server error mapping."""
     classification = classify_hugegraph_exception(ServerError("Server Exception: unknown error"))

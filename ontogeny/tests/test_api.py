@@ -299,6 +299,28 @@ class TestEndToEnd:
         versions = r.json()["versions"]
         assert len(versions) == 2 and versions[0]["_valid_to"] is not None
 
+    async def test_unmapped_field_counts_queries_not_filter_branches(self, client):
+        c, _ = client
+        filt = {"or": [{"shift": "DAY"}, {"shift": "NIGHT"}]}
+
+        async def aggregate_after(n):
+            for i in range(n):
+                response = await c.post(
+                    "/api/v1/objects/wafer-lot/query",
+                    json={"filter": filt},
+                    headers=_hdr({**PRODUCT, "id": f"operator-{i % 2}"}),
+                )
+                assert response.status_code == 404
+            result = await c.post("/api/v1/evolve/aggregate")
+            return [s["evidence"] for s in result.json()["created"] if s["kind"] == "unmapped_filter_field"]
+
+        # Six predicates in three requests are still below the five-query threshold.
+        assert await aggregate_after(3) == []
+        [evidence] = await aggregate_after(2)
+        assert evidence["field"] == "shift"
+        assert evidence["count"] == evidence["error_count"] == 5
+        assert evidence["distinct_principals"] == 2
+
     async def test_evolve_loop_via_api(self, client):
         c, sc = client
         # the eval suite queries lots, steps, tests and field failures: all of

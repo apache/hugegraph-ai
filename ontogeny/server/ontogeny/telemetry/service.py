@@ -26,13 +26,14 @@ from __future__ import annotations
 import datetime as _dt
 import hashlib
 import json
+from collections import Counter
 from typing import Any
 
 from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, case, func, select
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..db import Base
-from ..evolve.models import EvolveSignalRow
+from ..evolve.models import EvolveSignalRow, ProposalRow
 
 
 def _utcnow() -> _dt.datetime:
@@ -141,15 +142,15 @@ class TelemetryService:
         }
         th.update({k: v for k, v in (thresholds or {}).items() if v is not None})
         since = _utcnow() - _dt.timedelta(hours=window_hours)
-        created = await self._detect_signals(session, since, th)
-        created += await self._detect_quarantine(session, since)
         known = await self._known_signal_keys(session, since)
+        created = await self._detect_signals(session, since, th, known)
+        created += await self._detect_quarantine(session, since)
         fresh = [sig for sig in created if _signal_key(sig) not in known]
         for sig in fresh:
             session.add(EvolveSignalRow(kind=sig["kind"], evidence=sig["evidence"]))
         return fresh
 
-    async def _detect_signals(self, session, since, th: dict[str, float]) -> list[dict]:
+    async def _detect_signals(self, session, since, th: dict[str, float], known: set[str]) -> list[dict]:
         created: list[dict] = []
 
         # 1) empty-result rate per object type
@@ -179,7 +180,9 @@ class TelemetryService:
         unmapped_min = int(th.get("unmapped_filter_min", 5))
         hot_min = int(th.get("hot_query_min", 3))
         for q in qrows:
-            for field in _filter_fields(q.filter):
+            # A range or a disjunction can mention the same field several times
+            # in one query. Its outcome should count only once for that field.
+            for field, occurrences in Counter(_filter_fields(q.filter)).items():
                 obj = self.compiled.objects.get(q.object_type)
                 if obj is not None and field not in obj.spec.properties and not field.startswith("_"):
                     key = (q.object_type, field)
@@ -188,6 +191,8 @@ class TelemetryService:
                         {
                             "count": 0,
                             "principals": set(),
+                            "predicates": 0,
+                            "failed_predicates": 0,
                             "error_count": 0,
                             "non_error_count": 0,
                             "first_seen": q.ts,
@@ -195,6 +200,9 @@ class TelemetryService:
                         },
                     )
                     entry["count"] += 1
+                    entry["predicates"] += occurrences
+                    if q.error:
+                        entry["failed_predicates"] += occurrences
                     if q.principal_hash:
                         entry["principals"].add(q.principal_hash)
                     entry["error_count" if q.error else "non_error_count"] += 1
@@ -208,14 +216,24 @@ class TelemetryService:
                 entry["count"] += 1
         for (object_type, field), entry in sorted(unmapped.items()):
             if entry["count"] >= unmapped_min:
+                common = {"object_type": object_type, "field": field, "distinct_principals": len(entry["principals"])}
+                # Compare the same queries in the old units only while a legacy
+                # proposal is active. Six predicates need not be six queries.
+                legacy = {
+                    **common,
+                    "count": entry["predicates"],
+                    "error_count": entry["failed_predicates"],
+                    "non_error_count": entry["predicates"] - entry["failed_predicates"],
+                }
+                if _signal_key({"kind": "unmapped_filter_field", "evidence": legacy}) in known:
+                    continue
                 created.append(
                     {
                         "kind": "unmapped_filter_field",
                         "evidence": {
-                            "object_type": object_type,
-                            "field": field,
+                            **common,
+                            "count_unit": "query",
                             "count": entry["count"],
-                            "distinct_principals": len(entry["principals"]),
                             "error_count": entry["error_count"],
                             "non_error_count": entry["non_error_count"],
                             "first_seen": entry["first_seen"].isoformat(),
@@ -357,12 +375,17 @@ class TelemetryService:
 
     async def _known_signal_keys(self, session, since) -> set[str]:
         """(kind, evidence) fingerprints already recorded inside the window."""
-        rows = (
-            await session.execute(
-                select(EvolveSignalRow.kind, EvolveSignalRow.evidence).where(EvolveSignalRow.created_at >= since)
+        active = select(ProposalRow.signal_id).where(ProposalRow.status != "rejected")
+        rows = await session.execute(
+            select(EvolveSignalRow.kind, EvolveSignalRow.evidence, EvolveSignalRow.id.in_(active)).where(
+                EvolveSignalRow.created_at >= since
             )
-        ).all()
-        return {_signal_key({"kind": kind, "evidence": evidence or {}}) for kind, evidence in rows}
+        )
+        return {
+            _signal_key({"kind": kind, "evidence": evidence or {}})
+            for kind, evidence, handled in rows
+            if kind != "unmapped_filter_field" or (evidence or {}).get("count_unit") or handled
+        }
 
 
 def _signal_key(sig: dict) -> str:

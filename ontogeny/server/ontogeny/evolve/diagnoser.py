@@ -60,6 +60,10 @@ def diagnose(signals: list[EvolveSignalRow], compiled) -> list[dict[str, Any]]:
                     }
                 )
                 continue
+            # Legacy counts include repeated predicates. Keep the historical row
+            # for audit, but wait for aggregation to establish per-query evidence.
+            if ev.get("count_unit") != "query":
+                continue
             concrete.append(
                 {
                     "kind": "add-optional-property",

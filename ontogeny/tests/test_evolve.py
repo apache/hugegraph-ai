@@ -222,6 +222,86 @@ class TestTelemetry:
 
 
 class TestDiagnoseAndPropose:
+    async def test_legacy_predicate_counts_cannot_trigger_a_schema_proposal(self, client):
+        c, sc = client
+        filt = {"or": [{"shift": "DAY"}, {"shift": "NIGHT"}]}
+
+        async def record_three_queries(session):
+            for i in range(3):
+                await sc.telemetry.record_query(session, "wafer-lot", {"id": f"u{i % 2}"}, filt, 2.0, 0, error=True)
+
+        async with sc.sessionmaker() as s:
+            await record_three_queries(s)
+            # Before the upgrade each OR branch counted as a separate query.
+            legacy = {
+                "object_type": "wafer-lot",
+                "field": "shift",
+                "count": 6,
+                "distinct_principals": 2,
+                "error_count": 6,
+                "non_error_count": 0,
+            }
+            s.add(EvolveSignalRow(kind="unmapped_filter_field", evidence=legacy))
+            await s.commit()
+
+        response = await c.post("/api/v1/evolve/diagnose")
+        assert response.status_code == 200
+        assert response.json()["proposals"] == []
+
+        # A fresh six-query signal must not be deduplicated against the old six predicates.
+        async with sc.sessionmaker() as s:
+            await record_three_queries(s)
+            await s.commit()
+        response = await c.post("/api/v1/evolve/cycle")
+        assert response.status_code == 200
+        result = response.json()
+        assert [signal["evidence"]["count"] for signal in result["signals_created"]] == [6]
+        assert [p["gap_kind"] for p in result["proposals"]] == ["add-optional-property"]
+
+    @pytest.mark.parametrize("repeat", [False, True])
+    @pytest.mark.parametrize("reject", [False, True])
+    async def test_upgrade_respects_active_unmapped_proposal(self, client, repeat, reject):
+        c, sc = client
+        field = {"shift": "DAY"}
+        async with sc.sessionmaker() as s:
+            for i in range(5):
+                filt = {"or": [field, {"shift": "NIGHT"}]} if repeat and i == 0 else field
+                await sc.telemetry.record_query(s, "wafer-lot", {"id": f"u{i % 2}"}, filt, 2.0, 0, error=True)
+            # Seed the pre-upgrade signal and the proposal already handling it.
+            predicates = 6 if repeat else 5
+            evidence = {
+                "object_type": "wafer-lot",
+                "field": "shift",
+                "count": predicates,
+                "distinct_principals": 2,
+                "error_count": predicates,
+                "non_error_count": 0,
+            }
+            signal = EvolveSignalRow(kind="unmapped_filter_field", evidence=evidence)
+            s.add(signal)
+            await s.flush()
+            proposal = ProposalRow(signal_id=signal.id, gap_kind="add-optional-property", diff=[], rationale="existing")
+            s.add(proposal)
+            await s.commit()
+
+        response = await c.post("/api/v1/evolve/cycle")
+        assert response.status_code == 200
+        assert response.json()["proposals"] == []
+
+        if reject:
+            response = await c.post(f"/api/v1/evolve/proposals/{proposal.id}/reject", json={"reason": "retry"})
+            assert response.status_code == 200
+        else:
+            async with sc.sessionmaker() as s:
+                await sc.telemetry.record_query(s, "wafer-lot", {"id": "u1"}, field, 2.0, 0, error=True)
+                await s.commit()
+
+        response = await c.post("/api/v1/evolve/cycle")
+        assert response.status_code == 200
+        result = response.json()
+        assert [sig["evidence"]["count"] for sig in result["signals_created"]] == [5 if reject else 6]
+        assert [p["gap_kind"] for p in result["proposals"]] == ["add-optional-property"]
+
     async def test_anonymous_http_queries_do_not_count_as_distinct_principal(self, client):
         c, _ = client
         path = "/api/v1/objects/wafer-lot/query"
@@ -310,6 +390,7 @@ class TestDiagnoseAndPropose:
             "object_type": "wafer-lot",
             "field": "lot_id",
             "count": 6,
+            "count_unit": "query",
             "distinct_principals": 2,
             "error_count": 1,
             "non_error_count": 5,

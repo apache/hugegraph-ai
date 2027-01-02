@@ -65,7 +65,20 @@ Documentation-only changes require relative-link, package-name, import, command-
 
 Use the [template](.github/PULL_REQUEST_TEMPLATE.md) and
 [writing guide](https://github.com/apache/hugegraph/blob/master/docs/CONTRIBUTING.md#write-the-pr-description)
-for every PR to describe the before/after behavior, report verification results and
-include an inline image with descriptive alt text under **Main Changes** (except
-typo-only fixes). Before requesting review, check that the image loads and that both
-the description and image match the latest diff.
+to describe the problem, decision, trade-off and verification results.
+End with one line for **Impact** and **Docs**. For test-only
+PRs, lead with the corrected expectation and say whether production behavior changes.
+Label any forced mock results or show only what you measured.
+
+Every PR except a typo-only fix must include **both** under **Main Changes**.
+
+- A compact Unicode diagram in a fenced `text` block. Aim for about 32 columns
+  for short diagrams. Preview at 360 px with images hidden.
+- An inline image with descriptive alt text. Put the key comparison early.
+  Prefer a GIF when motion explains the change more clearly than stills, as
+  in [apache/hugegraph#3653](https://github.com/apache/hugegraph/pull/3653). Make the first
+  frame clear on its own. Keep the outcome visible or label intermediate values
+  so readers can join mid-loop. Do not use Graphviz or chains of text boxes.
+
+Both views can cover the same step. Check alignment, image loading and accuracy
+against the latest diff before requesting review.

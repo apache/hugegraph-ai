@@ -18,6 +18,7 @@
 # pylint: disable=logging-fstring-interpolation
 
 import json
+from urllib.parse import quote
 
 from pyhugegraph.api.common import HugeParamsBase
 from pyhugegraph.utils.huge_decorator import decorator_create, decorator_params
@@ -75,8 +76,11 @@ class IndexLabel(HugeParamsBase):
 
     @decorator_params
     def if_not_exist(self) -> "IndexLabel":
-        path = f"schema/indexlabels/{self._parameter_holder.get_value('name')}"
-        if _ := self._sess.request(path, validator=ResponseValidation(strict=False)):
+        name = self._parameter_holder.get_value("name")
+        # Probe the collection endpoint: HugeGraph 1.8.0 answers an encoded
+        # slash in a path segment with an empty HTTP 500.
+        path = "schema/indexlabels"
+        if _ := self._sess.request(path, params={"names": name}, validator=ResponseValidation(strict=False)):
             self._parameter_holder.set("not_exist", False)
         return self
 
@@ -100,7 +104,7 @@ class IndexLabel(HugeParamsBase):
     @decorator_params
     def remove(self):
         name = self._parameter_holder.get_value("name")
-        path = f"schema/indexlabels/{name}"
+        path = f"schema/indexlabels/{quote(str(name), safe='')}"
         self.clean_parameter_holder()
         if response := self._sess.request(path, "DELETE"):
             return f'remove IndexLabel success, Detail: "{response!s}"'

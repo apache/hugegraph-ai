@@ -16,6 +16,7 @@
 # under the License.
 
 import json
+from urllib.parse import quote
 
 from pyhugegraph.api.common import HugeParamsBase
 from pyhugegraph.utils.huge_decorator import decorator_create, decorator_params
@@ -126,8 +127,11 @@ class PropertyKey(HugeParamsBase):
         return self
 
     def if_not_exist(self) -> "PropertyKey":
-        path = f"schema/propertykeys/{self._parameter_holder.get_value('name')}"
-        if _ := self._sess.request(path, validator=ResponseValidation(strict=False)):
+        name = self._parameter_holder.get_value("name")
+        # Probe the collection endpoint: HugeGraph 1.8.0 answers an encoded
+        # slash in a path segment with an empty HTTP 500.
+        path = "schema/propertykeys"
+        if _ := self._sess.request(path, params={"names": name}, validator=ResponseValidation(strict=False)):
             self._parameter_holder.set("not_exist", False)
         return self
 
@@ -158,7 +162,7 @@ class PropertyKey(HugeParamsBase):
             user_data = {}
         data = {"name": property_name, "user_data": user_data}
 
-        path = f"schema/propertykeys/{property_name}/?action=append"
+        path = f"schema/propertykeys/{quote(str(property_name), safe='')}/?action=append"
         self.clean_parameter_holder()
         if response := self._sess.request(path, "PUT", data=json.dumps(data)):
             return f"append PropertyKey success, Detail: {response!s}"
@@ -173,7 +177,7 @@ class PropertyKey(HugeParamsBase):
             user_data = {}
         data = {"name": property_name, "user_data": user_data}
 
-        path = f"schema/propertykeys/{property_name}/?action=eliminate"
+        path = f"schema/propertykeys/{quote(str(property_name), safe='')}/?action=eliminate"
         self.clean_parameter_holder()
         if response := self._sess.request(path, "PUT", data=json.dumps(data)):
             return f"eliminate PropertyKey success, Detail: {response!s}"
@@ -183,7 +187,7 @@ class PropertyKey(HugeParamsBase):
     @decorator_params
     def remove(self):
         dic = self._parameter_holder.get_dic()
-        path = f"schema/propertykeys/{dic['name']}"
+        path = f"schema/propertykeys/{quote(str(dic['name']), safe='')}"
         self.clean_parameter_holder()
         if response := self._sess.request(path, "DELETE"):
             return f"delete PropertyKey success, Detail: {response!s}"

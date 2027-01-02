@@ -97,14 +97,16 @@ def schema_create_adapter(plan: WritePlan, operation: OperationPlan, attempt: in
     mismatch = _target_mismatch(plan, operation, attempt)
     if mismatch is not None:
         return mismatch
-    if guard(Capability.SCHEMA_WRITE) is not None:
+    violation = guard(Capability.SCHEMA_WRITE)
+    if violation is not None:
+        reason_code = str((violation.get("error") or {}).get("type") or "READONLY_VIOLATION")
         return _receipt(
             plan,
             operation,
             attempt,
             ApplyStatus.REJECTED,
             {"write_allowed": False},
-            reason_code="READONLY_VIOLATION",
+            reason_code=reason_code,
         )
 
     # Delayed import prevents a module cycle: manage_schema imports the plan

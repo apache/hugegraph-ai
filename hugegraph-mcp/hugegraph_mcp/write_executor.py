@@ -21,7 +21,9 @@ from collections.abc import Callable
 from dataclasses import replace
 from math import ceil
 
+from hugegraph_mcp.config import MCPConfig
 from hugegraph_mcp.envelope import ErrorType, envelope_err, envelope_ok
+from hugegraph_mcp.guard import Capability, guard_write
 from hugegraph_mcp.plan_store import (
     PlanStore,
     PlanTransitionError,
@@ -290,10 +292,11 @@ register_schema_write_adapters(DEFAULT_WRITE_EXECUTOR_REGISTRY)
 
 
 def confirm_write(plan_id: str) -> dict:
+    cfg = MCPConfig.from_env()
+    violation = guard_write(Capability.DATA_WRITE, cfg=cfg)
+    if violation is not None:
+        return violation
     try:
-        from hugegraph_mcp.config import MCPConfig
-
-        cfg = MCPConfig.from_env()
         store = plan_store_from_config(cfg)
     except Exception as exc:
         return envelope_err(

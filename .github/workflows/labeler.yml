@@ -18,22 +18,54 @@
 #
 
 name: "Pull Request Labeler"
+
 on:
-- pull_request_target
+  workflow_run:
+    workflows: ["HugeGraph AI CI"]
+    types: [requested]
+
+permissions: {}
 
 jobs:
   triage:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.path == '.github/workflows/ci.yml'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: write
-    runs-on: ubuntu-latest
     steps:
-      - name: Clone repository
-        uses: actions/checkout@v4
+      - name: Find the open pull request for this revision
+        id: pr
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
-          repository: "${{ github.repository }}"
-      - name: Add labels
-        uses: actions/labeler@v5
+          script: |
+            const run = context.payload.workflow_run
+            if (!run.head_repository || !run.head_branch) return
+
+            // Fork runs can have an empty pull_requests array.
+            const [owner] = run.head_repository.full_name.split('/')
+            const pulls = await github.paginate(github.rest.pulls.list, {
+              ...context.repo,
+              state: 'open',
+              head: `${owner}:${run.head_branch}`,
+              per_page: 100
+            })
+            const matches = pulls.filter(pr =>
+              pr.head.repo?.id === run.head_repository.id &&
+              pr.head.ref === run.head_branch &&
+              pr.head.sha === run.head_sha
+            )
+            if (matches.length !== 1) {
+              core.info('No unique open PR at this revision. Skipping labels.')
+              return
+            }
+            core.setOutput('number', matches[0].number)
+
+      # Without a checkout, labeler reads the rules from the default branch via the API.
+      - name: Sync labels
+        if: steps.pr.outputs.number != ''
+        uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
         with:
-          repo-token: "${{ secrets.GITHUB_TOKEN }}"
+          pr-number: ${{ steps.pr.outputs.number }}
           sync-labels: true

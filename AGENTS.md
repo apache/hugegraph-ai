@@ -63,40 +63,19 @@ Documentation-only changes require relative-link, package-name, import, command-
 
 ## PR descriptions
 
-Keep PR titles in English, including in localized previews. Preserve code, queries and identifiers.
+Before drafting or updating a PR, read the [template](.github/PULL_REQUEST_TEMPLATE.md)
+and [writing guide](https://github.com/apache/hugegraph/blob/master/docs/CONTRIBUTING.md#write-the-pr-description).
 
-Use the [template](.github/PULL_REQUEST_TEMPLATE.md) and [writing guide](https://github.com/apache/hugegraph/blob/master/docs/CONTRIBUTING.md#write-the-pr-description).
-Open with a plain-language example of the feature, trigger, result and consequence.
-Distinguish illustrative examples from reproductions.
-For tests, explain the corrected expectation and whether production behavior changes.
-
-Turn raw data into knowledge reviewers can use. Start from the behavior that
-must hold. Explain why the old approach fails and why this choice addresses it.
-In verification, lead with a **conclusion**. Use short Markdown bullets or a
-compact comparison table to show which observation would catch the regression,
-what the control rules out and which important risk remains untested.
-Distinguish measured results from predictions and label forced mock outcomes.
-Keep key evidence visible. Fold long details in a closed `<details>` with a clear `<summary>`.
-Omit CI summaries, formatting checks, hashes, job IDs, logs and publishing notes.
-Use current defaults unless another configuration matters or is required.
-End with one line for **Impact** and **Docs**.
-
-Every PR except a typo-only fix must include **both** under **Main Changes**.
-
-- A compact Unicode diagram in a fenced `text` block. Draw the relationship
-  that explains the result. Use timelines for timing, aligned comparisons for
-  changes, and trees only for genuine branches. Aim for about 32 columns for
-  short diagrams. Preview at 360 px with images hidden.
-- One or more inline images with descriptive alt text. Lead with the highest-risk decision.
-  Use multiple images when one view would omit an independent mechanism or crowd
-  the comparison. Keep interacting steps together. Use prose or a table for simple facts.
-  Prefer a GIF when motion explains the change more clearly than stills, as
-  in [apache/hugegraph#3653](https://github.com/apache/hugegraph/pull/3653). Make the first
-  frame clear on its own. Keep the outcome visible or label intermediate values
-  so readers can join mid-loop. Do not use Graphviz or chains of text boxes.
-
-Before requesting review, check rendering and accuracy against the latest diff.
-For complex or unfamiliar changes, ask a fresh read-only reviewer when available.
-Give them the finished draft and images first. Can they explain the problem,
-decision, evidence and limits? Then compare their reading with the diff and
-test evidence. Fix material gaps before publishing.
+- Keep titles in English. Preserve code, queries and identifiers.
+- Explain the problem with a concrete example, the decision and its trade-offs.
+- Turn observations into knowledge. Lead verification with conclusions,
+  decisive evidence and limitations. Distinguish measured results from
+  predictions and mock outcomes.
+- Keep key evidence visible. Fold lengthy supporting details in closed
+  `<details>` blocks. Omit CI summaries, hashes and routine logs.
+- Except for typo-only fixes, include a compact Unicode diagram (avoid generic
+  box chains; use trees only for genuine branches) and inline PNG/GIF images.
+  Match the visual form to the problem, split complex changes when useful,
+  and prefer GIFs only when motion improves understanding.
+- Verify the draft and rendered PNG/GIF assets against the latest diff.
+  For complex changes, use an independent read-only reviewer when available.

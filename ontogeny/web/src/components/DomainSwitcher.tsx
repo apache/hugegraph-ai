@@ -293,6 +293,8 @@ function CreateDomainDialog({ open, onClose, existingNames, onCreated }: {
   const [mode, setMode] = useState<'scaffold' | 'import'>('scaffold')
   const [file, setFile] = useState<File | null>(null)
   const [folder, setFolder] = useState<DomainFolder | null>(null)
+  // Ignore folder reads that finish after another pick or a dialog reset.
+  const pickSeqRef = useRef(0)
   // problems that make the CURRENT selection unuploadable, shown as a list
   // (client-side preflight); server-side refusals arrive via create.error
   const [problems, setProblems] = useState<string[]>([])
@@ -306,10 +308,12 @@ function CreateDomainDialog({ open, onClose, existingNames, onCreated }: {
 
   // re-open with a clean form
   useEffect(() => {
+    pickSeqRef.current += 1
     if (open) {
       setName(''); setDisplay(''); setDescription(''); setFile(null)
       setFolder(null); setProblems([]); setMode('scaffold')
     }
+    return () => { pickSeqRef.current += 1 }
   }, [open])
 
   const MAX_FILES = 2000
@@ -318,10 +322,13 @@ function CreateDomainDialog({ open, onClose, existingNames, onCreated }: {
   /** Read a picked folder into zip entries, refusing selections that cannot
    *  be a domain package BEFORE any upload, with the exact reasons listed. */
   const pickFolder = async (files: FileList | null) => {
+    const seq = ++pickSeqRef.current
     setFile(null)
+    setFolder(null)
     setProblems([])
-    if (!files || !files.length) { setFolder(null); return }
+    if (!files || !files.length) return
     const { entries, root } = await folderEntries(files)
+    if (seq !== pickSeqRef.current) return
     const found: string[] = []
     if (!entries.some(e => e.path === 'ontology.yaml')) {
       found.push(t('domain.errNoManifest', { root: root || '…' }))
@@ -337,6 +344,7 @@ function CreateDomainDialog({ open, onClose, existingNames, onCreated }: {
   }
 
   const pickZip = (f: File | null) => {
+    pickSeqRef.current += 1
     setFolder(null)
     setProblems([])
     setFile(f)
